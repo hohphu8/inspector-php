@@ -1,0 +1,372 @@
+#include "inspectord/storage.hpp"
+
+#include <sqlite3.h>
+
+#include <cstdio>
+#include <cstring>
+
+namespace inspectord {
+
+namespace {
+
+constexpr const char* kSchemaSql = R"SQL(
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS traces (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    pid               INTEGER NOT NULL,
+    mode              INTEGER NOT NULL,
+    flags             INTEGER NOT NULL,
+    method            TEXT    NOT NULL,
+    uri               TEXT    NOT NULL,
+    wall_start_ns     INTEGER NOT NULL,
+    duration_ns       INTEGER NOT NULL,
+    peak_memory_bytes INTEGER NOT NULL,
+    symbol_count      INTEGER NOT NULL,
+    event_count       INTEGER NOT NULL,
+    dropped_events    INTEGER NOT NULL,
+    total_calls       INTEGER NOT NULL,
+    balanced          INTEGER NOT NULL,
+    incomplete        INTEGER NOT NULL,
+    fiber_switches    INTEGER NOT NULL,
+    top_symbol        TEXT    NOT NULL DEFAULT '',
+    top_self_ns       INTEGER NOT NULL DEFAULT 0,
+    raw_trace         BLOB    NOT NULL,
+    created_at        INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER))
+);
+
+CREATE INDEX IF NOT EXISTS idx_traces_wall_start ON traces(wall_start_ns DESC);
+CREATE INDEX IF NOT EXISTS idx_traces_uri ON traces(uri);
+
+CREATE TABLE IF NOT EXISTS trace_functions (
+    trace_id          INTEGER NOT NULL REFERENCES traces(id) ON DELETE CASCADE,
+    symbol_id         INTEGER NOT NULL,
+    name              TEXT    NOT NULL,
+    filename          TEXT    NOT NULL,
+    line              INTEGER NOT NULL,
+    call_count        INTEGER NOT NULL,
+    recursive_calls   INTEGER NOT NULL,
+    unwound_calls     INTEGER NOT NULL,
+    unclosed_calls    INTEGER NOT NULL DEFAULT 0,
+    wall_ns           INTEGER NOT NULL,
+    active_ns         INTEGER NOT NULL,
+    suspended_ns      INTEGER NOT NULL,
+    unobserved_ns     INTEGER NOT NULL DEFAULT 0,
+    observed_self_ns  INTEGER NOT NULL,
+    max_wall_ns       INTEGER NOT NULL,
+    incomplete        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_trace_functions_trace ON trace_functions(trace_id);
+)SQL";
+
+const inspector::Symbol* find_symbol(const inspector::TraceData& data, uint32_t id) noexcept {
+    if (id == 0 || id > data.symbols.size()) {
+        return nullptr;
+    }
+    if (data.symbols[id - 1].id == id) {
+        return &data.symbols[id - 1];
+    }
+    for (const auto& sym : data.symbols) {
+        if (sym.id == id) {
+            return &sym;
+        }
+    }
+    return nullptr;
+}
+
+class StmtGuard {
+public:
+    explicit StmtGuard(sqlite3_stmt* stmt = nullptr) noexcept : stmt_(stmt) {}
+    ~StmtGuard() {
+        if (stmt_ != nullptr) {
+            sqlite3_finalize(stmt_);
+        }
+    }
+
+    StmtGuard(const StmtGuard&) = delete;
+    StmtGuard& operator=(const StmtGuard&) = delete;
+
+    sqlite3_stmt* get() const noexcept { return stmt_; }
+    sqlite3_stmt** put() noexcept { return &stmt_; }
+
+private:
+    sqlite3_stmt* stmt_ = nullptr;
+};
+
+}  // namespace
+
+Storage::~Storage() {
+    close();
+}
+
+bool Storage::open(const std::string& db_path) {
+    close();
+
+    if (sqlite3_open(db_path.c_str(), &db_) != SQLITE_OK) {
+        std::fprintf(stderr, "inspectord: failed to open sqlite db %s: %s\n",
+                     db_path.c_str(),
+                     db_ != nullptr ? sqlite3_errmsg(db_) : "oom");
+        close();
+        return false;
+    }
+
+    if (!exec_sql(kSchemaSql)) {
+        close();
+        return false;
+    }
+
+    return true;
+}
+
+void Storage::close() noexcept {
+    if (db_ != nullptr) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+    }
+}
+
+bool Storage::exec_sql(const char* sql) const {
+    if (db_ == nullptr) {
+        return false;
+    }
+    char* errmsg = nullptr;
+    const int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &errmsg);
+    if (rc != SQLITE_OK) {
+        std::fprintf(stderr, "inspectord: sqlite error: %s\n", errmsg != nullptr ? errmsg : "unknown");
+        if (errmsg != nullptr) {
+            sqlite3_free(errmsg);
+        }
+        return false;
+    }
+    return true;
+}
+
+int64_t Storage::insert_trace(const inspector::TraceData& trace,
+                              const inspector::AnalysisResult& analysis,
+                              std::span<const uint8_t> raw_bytes) {
+    if (db_ == nullptr) {
+        return -1;
+    }
+
+    if (!exec_sql("BEGIN IMMEDIATE;")) {
+        return -1;
+    }
+
+    std::string top_symbol;
+    uint64_t top_self_ns = 0;
+    if (!analysis.hotspots.empty()) {
+        const auto& top = analysis.hotspots[0];
+        top_self_ns = top.observed_self_ns;
+        if (const auto* sym = find_symbol(trace, top.symbol_id); sym != nullptr) {
+            top_symbol = sym->name;
+        }
+    }
+
+    constexpr const char* kInsertTraceSql =
+        "INSERT INTO traces ("
+        "pid, mode, flags, method, uri, wall_start_ns, duration_ns, peak_memory_bytes, "
+        "symbol_count, event_count, dropped_events, total_calls, balanced, incomplete, "
+        "fiber_switches, top_symbol, top_self_ns, raw_trace"
+        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18);";
+
+    StmtGuard trace_stmt;
+    if (sqlite3_prepare_v2(db_, kInsertTraceSql, -1, trace_stmt.put(), nullptr) != SQLITE_OK) {
+        (void)exec_sql("ROLLBACK;");
+        return -1;
+    }
+
+    sqlite3_stmt* s = trace_stmt.get();
+    sqlite3_bind_int64(s, 1, static_cast<sqlite3_int64>(trace.header.pid));
+    sqlite3_bind_int(s, 2, static_cast<int>(trace.header.mode));
+    sqlite3_bind_int(s, 3, static_cast<int>(trace.header.flags));
+    sqlite3_bind_text(s, 4, trace.method.data(), static_cast<int>(trace.method.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(s, 5, trace.uri.data(), static_cast<int>(trace.uri.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(s, 6, static_cast<sqlite3_int64>(trace.header.wall_start_ns));
+    sqlite3_bind_int64(s, 7, static_cast<sqlite3_int64>(trace.header.duration_ns));
+    sqlite3_bind_int64(s, 8, static_cast<sqlite3_int64>(trace.header.peak_memory_bytes));
+    sqlite3_bind_int64(s, 9, static_cast<sqlite3_int64>(trace.header.symbol_count));
+    sqlite3_bind_int64(s, 10, static_cast<sqlite3_int64>(trace.header.event_count));
+    sqlite3_bind_int64(s, 11, static_cast<sqlite3_int64>(trace.header.dropped_events));
+    sqlite3_bind_int64(s, 12, static_cast<sqlite3_int64>(analysis.total_calls));
+    sqlite3_bind_int(s, 13, analysis.balanced ? 1 : 0);
+    sqlite3_bind_int(s, 14, analysis.incomplete ? 1 : 0);
+    sqlite3_bind_int64(s, 15, static_cast<sqlite3_int64>(analysis.fiber_switches));
+    sqlite3_bind_text(s, 16, top_symbol.data(), static_cast<int>(top_symbol.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(s, 17, static_cast<sqlite3_int64>(top_self_ns));
+    sqlite3_bind_blob(s, 18, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
+
+    if (sqlite3_step(s) != SQLITE_DONE) {
+        (void)exec_sql("ROLLBACK;");
+        return -1;
+    }
+
+    const int64_t trace_id = sqlite3_last_insert_rowid(db_);
+
+    if (!analysis.hotspots.empty()) {
+        constexpr const char* kInsertFnSql =
+            "INSERT INTO trace_functions ("
+            "trace_id, symbol_id, name, filename, line, call_count, recursive_calls, "
+            "unwound_calls, unclosed_calls, wall_ns, active_ns, suspended_ns, unobserved_ns, "
+            "observed_self_ns, max_wall_ns, incomplete"
+            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);";
+
+        StmtGuard fn_stmt;
+        if (sqlite3_prepare_v2(db_, kInsertFnSql, -1, fn_stmt.put(), nullptr) != SQLITE_OK) {
+            (void)exec_sql("ROLLBACK;");
+            return -1;
+        }
+
+        sqlite3_stmt* fs = fn_stmt.get();
+        for (const auto& hs : analysis.hotspots) {
+            const auto* sym = find_symbol(trace, hs.symbol_id);
+            const char* name = (sym != nullptr) ? sym->name.c_str() : "";
+            const char* filename = (sym != nullptr) ? sym->filename.c_str() : "";
+            const uint32_t line = (sym != nullptr) ? sym->line : 0;
+
+            sqlite3_reset(fs);
+            sqlite3_clear_bindings(fs);
+            sqlite3_bind_int64(fs, 1, trace_id);
+            sqlite3_bind_int64(fs, 2, static_cast<sqlite3_int64>(hs.symbol_id));
+            sqlite3_bind_text(fs, 3, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(fs, 4, filename, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(fs, 5, static_cast<sqlite3_int64>(line));
+            sqlite3_bind_int64(fs, 6, static_cast<sqlite3_int64>(hs.call_count));
+            sqlite3_bind_int64(fs, 7, static_cast<sqlite3_int64>(hs.recursive_calls));
+            sqlite3_bind_int64(fs, 8, static_cast<sqlite3_int64>(hs.unwound_calls));
+            sqlite3_bind_int64(fs, 9, static_cast<sqlite3_int64>(hs.unclosed_calls));
+            sqlite3_bind_int64(fs, 10, static_cast<sqlite3_int64>(hs.wall_ns));
+            sqlite3_bind_int64(fs, 11, static_cast<sqlite3_int64>(hs.active_ns));
+            sqlite3_bind_int64(fs, 12, static_cast<sqlite3_int64>(hs.suspended_ns));
+            sqlite3_bind_int64(fs, 13, static_cast<sqlite3_int64>(hs.unobserved_ns));
+            sqlite3_bind_int64(fs, 14, static_cast<sqlite3_int64>(hs.observed_self_ns));
+            sqlite3_bind_int64(fs, 15, static_cast<sqlite3_int64>(hs.max_wall_ns));
+            sqlite3_bind_int(fs, 16, hs.incomplete ? 1 : 0);
+
+            if (sqlite3_step(fs) != SQLITE_DONE) {
+                (void)exec_sql("ROLLBACK;");
+                return -1;
+            }
+        }
+    }
+
+    if (!exec_sql("COMMIT;")) {
+        (void)exec_sql("ROLLBACK;");
+        return -1;
+    }
+
+    return trace_id;
+}
+
+std::vector<StoredTraceSummary> Storage::list_traces(size_t limit) const {
+    std::vector<StoredTraceSummary> out;
+    if (db_ == nullptr) {
+        return out;
+    }
+
+    constexpr const char* kListSql =
+        "SELECT id, pid, mode, flags, method, uri, wall_start_ns, duration_ns, "
+        "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
+        "balanced, incomplete, fiber_switches, top_symbol, top_self_ns "
+        "FROM traces ORDER BY id DESC LIMIT ?1;";
+
+    StmtGuard stmt;
+    if (sqlite3_prepare_v2(db_, kListSql, -1, stmt.put(), nullptr) != SQLITE_OK) {
+        return out;
+    }
+
+    sqlite3_stmt* s = stmt.get();
+    sqlite3_bind_int64(s, 1, static_cast<sqlite3_int64>(limit));
+
+    while (sqlite3_step(s) == SQLITE_ROW) {
+        StoredTraceSummary row;
+        row.id = sqlite3_column_int64(s, 0);
+        row.pid = static_cast<uint32_t>(sqlite3_column_int64(s, 1));
+        row.mode = static_cast<uint8_t>(sqlite3_column_int(s, 2));
+        row.flags = static_cast<uint8_t>(sqlite3_column_int(s, 3));
+        const auto* method = reinterpret_cast<const char*>(sqlite3_column_text(s, 4));
+        const auto* uri = reinterpret_cast<const char*>(sqlite3_column_text(s, 5));
+        row.method = method != nullptr ? method : "";
+        row.uri = uri != nullptr ? uri : "";
+        row.wall_start_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 6));
+        row.duration_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 7));
+        row.peak_memory_bytes = static_cast<uint64_t>(sqlite3_column_int64(s, 8));
+        row.symbol_count = static_cast<uint32_t>(sqlite3_column_int64(s, 9));
+        row.event_count = static_cast<uint32_t>(sqlite3_column_int64(s, 10));
+        row.dropped_events = static_cast<uint64_t>(sqlite3_column_int64(s, 11));
+        row.total_calls = static_cast<uint64_t>(sqlite3_column_int64(s, 12));
+        row.balanced = sqlite3_column_int(s, 13) != 0;
+        row.incomplete = sqlite3_column_int(s, 14) != 0;
+        row.fiber_switches = static_cast<uint32_t>(sqlite3_column_int64(s, 15));
+        const auto* top_sym = reinterpret_cast<const char*>(sqlite3_column_text(s, 16));
+        row.top_symbol = top_sym != nullptr ? top_sym : "";
+        row.top_self_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 17));
+        out.push_back(std::move(row));
+    }
+
+    return out;
+}
+
+bool Storage::get_trace_blob(int64_t trace_id, std::vector<uint8_t>& out) const {
+    out.clear();
+    if (db_ == nullptr) {
+        return false;
+    }
+
+    constexpr const char* kBlobSql = "SELECT raw_trace FROM traces WHERE id = ?1;";
+    StmtGuard stmt;
+    if (sqlite3_prepare_v2(db_, kBlobSql, -1, stmt.put(), nullptr) != SQLITE_OK) {
+        return false;
+    }
+
+    sqlite3_stmt* s = stmt.get();
+    sqlite3_bind_int64(s, 1, trace_id);
+    if (sqlite3_step(s) != SQLITE_ROW) {
+        return false;
+    }
+
+    const auto* blob = static_cast<const uint8_t*>(sqlite3_column_blob(s, 0));
+    const int size = sqlite3_column_bytes(s, 0);
+    if (blob == nullptr || size <= 0) {
+        return false;
+    }
+
+    out.assign(blob, blob + size);
+    return true;
+}
+
+int64_t Storage::count_traces() const {
+    if (db_ == nullptr) {
+        return -1;
+    }
+    StmtGuard stmt;
+    if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM traces;", -1, stmt.put(), nullptr) != SQLITE_OK) {
+        return -1;
+    }
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+        return -1;
+    }
+    return sqlite3_column_int64(stmt.get(), 0);
+}
+
+int64_t Storage::count_functions(int64_t trace_id) const {
+    if (db_ == nullptr) {
+        return -1;
+    }
+    StmtGuard stmt;
+    if (sqlite3_prepare_v2(
+            db_, "SELECT COUNT(*) FROM trace_functions WHERE trace_id = ?1;", -1, stmt.put(), nullptr) !=
+        SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int64(stmt.get(), 1, trace_id);
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+        return -1;
+    }
+    return sqlite3_column_int64(stmt.get(), 0);
+}
+
+}  // namespace inspectord
