@@ -14,6 +14,7 @@ ZEND_BEGIN_MODULE_GLOBALS(inspector)
     bool enabled;
     char *mode;
     char *socket;
+    char *trace_dir;
     zend_long buffer_capacity;
 ZEND_END_MODULE_GLOBALS(inspector)
 

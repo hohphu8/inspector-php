@@ -3,6 +3,7 @@
 #endif
 
 #include "php.h"
+#include "SAPI.h"
 #include "ext/standard/info.h"
 #include "Zend/zend_observer.h"
 #include "php_inspector.h"
@@ -147,6 +148,8 @@ PHP_INI_BEGIN()
         OnUpdateString, mode, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.socket", "/tmp/php-inspector.sock", PHP_INI_SYSTEM | PHP_INI_PERDIR,
         OnUpdateString, socket, zend_inspector_globals, inspector_globals)
+    STD_PHP_INI_ENTRY("inspector.trace_dir", "", PHP_INI_SYSTEM | PHP_INI_PERDIR,
+        OnUpdateString, trace_dir, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.buffer_capacity", "65536", PHP_INI_SYSTEM,
         OnUpdateBufferCapacity, buffer_capacity, zend_inspector_globals, inspector_globals)
 PHP_INI_END()
@@ -159,6 +162,7 @@ static PHP_GINIT_FUNCTION(inspector)
     inspector_globals->enabled = false;
     inspector_globals->mode = NULL;
     inspector_globals->socket = NULL;
+    inspector_globals->trace_dir = NULL;
     inspector_globals->buffer_capacity = 65536;
 }
 
@@ -175,6 +179,7 @@ PHP_FUNCTION(inspector_status)
     add_assoc_bool(return_value, "observer_registered", g_observer_registered);
     add_assoc_string(return_value, "mode", inspector_mode_to_str(stats.mode));
     add_assoc_string(return_value, "socket", INSPECTOR_G(socket) ? INSPECTOR_G(socket) : "");
+    add_assoc_string(return_value, "trace_dir", INSPECTOR_G(trace_dir) ? INSPECTOR_G(trace_dir) : "");
     add_assoc_long(return_value, "buffer_capacity", (zend_long)stats.buffer_capacity);
     add_assoc_long(return_value, "event_size", (zend_long)stats.event_size);
     add_assoc_long(return_value, "request_count", (zend_long)stats.request_count);
@@ -253,7 +258,23 @@ PHP_RINIT_FUNCTION(inspector)
 
 PHP_RSHUTDOWN_FUNCTION(inspector)
 {
-    inspector_bridge_request_end();
+    inspector_request_meta_t meta;
+    meta.method = (SG(request_info).request_method != NULL)
+        ? SG(request_info).request_method
+        : "CLI";
+
+    if (SG(request_info).request_uri != NULL) {
+        meta.uri = SG(request_info).request_uri;
+    } else if (SG(request_info).path_translated != NULL) {
+        meta.uri = SG(request_info).path_translated;
+    } else {
+        meta.uri = "";
+    }
+
+    meta.trace_dir = INSPECTOR_G(trace_dir);
+    meta.peak_memory_bytes = (uint64_t)zend_memory_peak_usage(1);
+
+    inspector_bridge_request_end(&meta);
     return SUCCESS;
 }
 

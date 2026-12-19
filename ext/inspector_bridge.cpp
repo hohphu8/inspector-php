@@ -68,8 +68,21 @@ void inspector_bridge_request_begin(bool enabled, uint8_t mode) {
     g_runtime.on_request_begin(enabled, to_cpp_mode(mode));
 }
 
-void inspector_bridge_request_end(void) {
-    g_runtime.on_request_end();
+void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
+    inspector::RequestMeta cpp_meta{};
+    if (meta != nullptr) {
+        if (meta->method != nullptr) {
+            cpp_meta.method = meta->method;
+        }
+        if (meta->uri != nullptr) {
+            cpp_meta.uri = meta->uri;
+        }
+        if (meta->trace_dir != nullptr) {
+            cpp_meta.trace_dir = meta->trace_dir;
+        }
+        cpp_meta.peak_memory_bytes = meta->peak_memory_bytes;
+    }
+    g_runtime.on_request_end(cpp_meta);
 }
 
 bool inspector_bridge_is_active(void) {

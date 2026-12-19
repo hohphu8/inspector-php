@@ -48,10 +48,17 @@ uint8_t inspector_mode_from_str(const char *mode);
 const char *inspector_mode_to_str(uint8_t mode);
 const char *inspector_event_type_to_str(uint8_t type);
 
+typedef struct inspector_request_meta_t {
+    const char *method;
+    const char *uri;
+    const char *trace_dir;
+    uint64_t peak_memory_bytes;
+} inspector_request_meta_t;
+
 bool inspector_bridge_init(uint32_t buffer_capacity);
 void inspector_bridge_shutdown(void);
 void inspector_bridge_request_begin(bool enabled, uint8_t mode);
-void inspector_bridge_request_end(void);
+void inspector_bridge_request_end(const inspector_request_meta_t *meta);
 
 bool inspector_bridge_is_active(void);
 uint32_t inspector_bridge_lookup_symbol(uintptr_t func_ptr);
