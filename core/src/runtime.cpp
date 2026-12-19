@@ -184,10 +184,22 @@ void Runtime::mark_incomplete() noexcept {
 }
 
 Runtime::FiberStack* Runtime::find_or_create_fiber(uintptr_t ctx) noexcept {
-    for (auto& fs : fiber_stacks_) {
-        if (fs.ctx == ctx) {
-            return &fs;
+    FiberStack* free_slot = nullptr;
+    for (size_t i = 0; i < fiber_stacks_.size(); ++i) {
+        auto& slot = fiber_stacks_[i];
+        if (slot.ctx == ctx) {
+            return &slot;
         }
+        if (i > 0 && free_slot == nullptr && slot.ctx == 0) {
+            free_slot = &slot;
+        }
+    }
+
+    if (free_slot != nullptr) {
+        free_slot->ctx = ctx;
+        free_slot->fiber_id = next_fiber_id_++;
+        free_slot->frames.clear();
+        return free_slot;
     }
 
     try {

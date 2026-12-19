@@ -79,6 +79,7 @@ public:
     [[nodiscard]] const EventBuffer& buffer() const noexcept { return buffer_; }
     [[nodiscard]] const SymbolTable& symbols() const noexcept { return symbols_; }
     [[nodiscard]] const std::string& last_trace_path() const noexcept { return last_trace_path_; }
+    [[nodiscard]] size_t fiber_slot_count() const noexcept { return fiber_stacks_.size(); }
 
 private:
     struct Frame {
