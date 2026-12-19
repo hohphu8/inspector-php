@@ -25,6 +25,7 @@ struct CallNode {
     uint64_t wall_ns = 0;
     uint64_t active_ns = 0;
     uint64_t suspended_ns = 0;
+    uint64_t unobserved_ns = 0;
     uint64_t observed_self_ns = 0;
     std::vector<uint32_t> children;
 };
@@ -34,11 +35,14 @@ struct FunctionSummary {
     uint64_t call_count = 0;
     uint64_t recursive_calls = 0;
     uint64_t unwound_calls = 0;
+    uint64_t unclosed_calls = 0;
     uint64_t wall_ns = 0;
     uint64_t active_ns = 0;
     uint64_t suspended_ns = 0;
+    uint64_t unobserved_ns = 0;
     uint64_t observed_self_ns = 0;
     uint64_t max_wall_ns = 0;
+    bool incomplete = false;
 };
 
 struct AnalysisResult {
@@ -48,6 +52,8 @@ struct AnalysisResult {
     uint32_t mismatched_ends = 0;
     uint32_t fiber_switches = 0;
     uint64_t total_calls = 0;
+    uint64_t last_observed_ns = 0;
+    uint64_t unobserved_tail_ns = 0;
     std::vector<CallNode> nodes;
     std::vector<uint32_t> root_nodes;
     std::vector<FunctionSummary> hotspots;

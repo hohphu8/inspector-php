@@ -29,7 +29,8 @@ AnalysisResult analyze_trace(const TraceData& trace) {
     uint32_t active_fiber = 0;
     uint64_t last_switch_ts = 0;
     uint64_t last_ts = 0;
-    uint64_t max_ts = trace.header.duration_ns;
+    uint64_t last_observed_ts = 0;
+    uint64_t request_end_ts = trace.header.duration_ns;
 
     auto current_fiber_active_ns = [&](uint32_t fiber_id, uint64_t ts) -> uint64_t {
         if (fiber_id == active_fiber && ts >= last_switch_ts) {
@@ -43,8 +44,11 @@ AnalysisResult analyze_trace(const TraceData& trace) {
     for (const Event& ev : trace.events) {
         const uint64_t ts = std::max(ev.timestamp_ns, last_ts);
         last_ts = ts;
-        if (ts > max_ts) {
-            max_ts = ts;
+        if (ts > request_end_ts) {
+            request_end_ts = ts;
+        }
+        if (ev.type != EventType::RequestEnd) {
+            last_observed_ts = ts;
         }
 
         switch (ev.type) {
@@ -140,10 +144,15 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         }
     }
 
-    // Flush active clock for the final active fiber up to max_ts before closing unclosed frames.
-    if (max_ts >= last_switch_ts) {
-        fibers[active_fiber].active_clock_ns += (max_ts - last_switch_ts);
-        last_switch_ts = max_ts;
+    result.last_observed_ns = last_observed_ts;
+    result.unobserved_tail_ns =
+        (request_end_ts > last_observed_ts) ? (request_end_ts - last_observed_ts) : 0;
+
+    // Close unclosed frames at the last observed event timestamp rather than
+    // request_end_ts so unobserved time after truncation never inflates self time.
+    if (last_observed_ts >= last_switch_ts) {
+        fibers[active_fiber].active_clock_ns += (last_observed_ts - last_switch_ts);
+        last_switch_ts = last_observed_ts;
     }
 
     for (size_t fid = 0; fid < fibers.size(); ++fid) {
@@ -153,9 +162,10 @@ AnalysisResult analyze_trace(const TraceData& trace) {
             fstate.open_nodes.pop_back();
 
             CallNode& node = result.nodes[node_id];
+            const uint64_t close_ts = std::max(last_observed_ts, node.start_ns);
             node.unclosed = true;
-            node.end_ns = std::max(max_ts, node.start_ns);
-            node.wall_ns = node.end_ns - node.start_ns;
+            node.end_ns = close_ts;
+            node.wall_ns = close_ts - node.start_ns;
             node.active_ns = (fstate.active_clock_ns >= node.start_active_ns)
                                  ? (fstate.active_clock_ns - node.start_active_ns)
                                  : 0;
@@ -163,6 +173,7 @@ AnalysisResult analyze_trace(const TraceData& trace) {
                 node.active_ns = node.wall_ns;
             }
             node.suspended_ns = node.wall_ns - node.active_ns;
+            node.unobserved_ns = (request_end_ts > close_ts) ? (request_end_ts - close_ts) : 0;
 
             ++result.unclosed_frames;
             result.balanced = false;
@@ -170,7 +181,7 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         }
     }
 
-    // Compute observed self time (from active_ns) and aggregate per-symbol metrics.
+    // Compute observed self time (from observed active_ns) and aggregate per-symbol metrics.
     std::unordered_map<uint32_t, FunctionSummary> by_symbol;
     by_symbol.reserve(trace.symbols.size());
 
@@ -192,9 +203,14 @@ AnalysisResult analyze_trace(const TraceData& trace) {
             summary.wall_ns += node.wall_ns;
             summary.active_ns += node.active_ns;
             summary.suspended_ns += node.suspended_ns;
+            summary.unobserved_ns += node.unobserved_ns;
         }
         if ((node.flags & static_cast<uint8_t>(EventFlags::Unwound)) != 0) {
             ++summary.unwound_calls;
+        }
+        if (node.unclosed) {
+            ++summary.unclosed_calls;
+            summary.incomplete = true;
         }
         summary.observed_self_ns += node.observed_self_ns;
         if (node.wall_ns > summary.max_wall_ns) {

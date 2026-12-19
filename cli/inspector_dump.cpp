@@ -80,12 +80,13 @@ void print_hotspots(const inspector::TraceData& data,
     const double total_ns =
         (data.header.duration_ns > 0) ? static_cast<double>(data.header.duration_ns) : 1.0;
 
-    std::printf("\n%-8s %-6s %-11s %-11s %-11s %-12s %-7s %s\n",
+    std::printf("\n%-8s %-6s %-11s %-11s %-11s %-11s %-12s %-7s %s\n",
                 "CALLS",
                 "REC",
                 "WALL(ms)",
                 "ACTIVE(ms)",
                 "SUSP(ms)",
+                "UNOBS(ms)",
                 "OBS_SELF(ms)",
                 "SELF%",
                 "SYMBOL");
@@ -101,18 +102,21 @@ void print_hotspots(const inspector::TraceData& data,
         const double wall_ms = static_cast<double>(hs.wall_ns) / 1'000'000.0;
         const double active_ms = static_cast<double>(hs.active_ns) / 1'000'000.0;
         const double susp_ms = static_cast<double>(hs.suspended_ns) / 1'000'000.0;
+        const double unobs_ms = static_cast<double>(hs.unobserved_ns) / 1'000'000.0;
         const double self_ms = static_cast<double>(hs.observed_self_ns) / 1'000'000.0;
         const double self_pct = (static_cast<double>(hs.observed_self_ns) * 100.0) / total_ns;
 
-        std::printf("%-8" PRIu64 " %-6" PRIu64 " %-11.3f %-11.3f %-11.3f %-12.3f %-6.1f%% %s\n",
+        std::printf("%-8" PRIu64 " %-6" PRIu64 " %-11.3f %-11.3f %-11.3f %-11.3f %-12.3f %-6.1f%% %s%s\n",
                     hs.call_count,
                     hs.recursive_calls,
                     wall_ms,
                     active_ms,
                     susp_ms,
+                    unobs_ms,
                     self_ms,
                     self_pct,
-                    name);
+                    name,
+                    hs.incomplete ? " [incomplete]" : "");
     }
 
     if (data.header.mode == 0 && count > 0) {
@@ -157,7 +161,8 @@ void print_tree_node(const inspector::TraceData& data,
         std::printf(" [unwound]");
     }
     if (node.unclosed) {
-        std::printf(" [unclosed]");
+        const double unobs_ms = static_cast<double>(node.unobserved_ns) / 1'000'000.0;
+        std::printf(" [unclosed unobs=%.3fms]", unobs_ms);
     }
     std::printf("\n");
 
