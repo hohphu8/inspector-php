@@ -23,6 +23,7 @@ $db = $base . '.db';
 $script = $base . '.php';
 
 @unlink($sock);
+@unlink($sock . '.lock');
 @unlink($db);
 @unlink($db . '-wal');
 @unlink($db . '-shm');
@@ -40,23 +41,25 @@ $descriptors = [
     1 => ['pipe', 'w'],
     2 => ['pipe', 'w'],
 ];
-$cmd = sprintf(
-    '%s --socket %s --db %s --quiet',
-    escapeshellarg($daemonBin),
-    escapeshellarg($sock),
-    escapeshellarg($db)
+$proc = proc_open(
+    [$daemonBin, '--socket', $sock, '--db', $db, '--quiet'],
+    $descriptors,
+    $pipes
 );
-$proc = proc_open($cmd, $descriptors, $pipes);
 if (!is_resource($proc)) {
     die("failed to start inspectord\n");
 }
 
-// Wait for socket to appear (up to 2 seconds).
+// Wait until inspectord is actively accepting connections (up to 3 seconds).
 $ready = false;
-for ($i = 0; $i < 100; $i++) {
+for ($i = 0; $i < 150; $i++) {
     if (file_exists($sock)) {
-        $ready = true;
-        break;
+        $probe = @stream_socket_client('unix://' . $sock, $errno, $errstr, 0.1);
+        if (is_resource($probe)) {
+            fclose($probe);
+            $ready = true;
+            break;
+        }
     }
     usleep(20000);
 }
@@ -72,8 +75,21 @@ $phpCmd = sprintf(
 $out = shell_exec($phpCmd);
 var_dump($out);
 
-// Give inspectord a moment to flush SQLite commit, then terminate cleanly.
-usleep(100000);
+// Poll SQLite until the ingested trace is committed (bounded 3s timeout, no fixed sleep).
+$ingested = false;
+for ($i = 0; $i < 150; $i++) {
+    $cnt = trim((string) shell_exec(sprintf(
+        'sqlite3 %s "SELECT COUNT(*) FROM traces;" 2>/dev/null',
+        escapeshellarg($db)
+    )));
+    if ($cnt !== '' && (int) $cnt >= 1) {
+        $ingested = true;
+        break;
+    }
+    usleep(20000);
+}
+var_dump($ingested);
+
 proc_terminate($proc, 15);
 fclose($pipes[0]);
 fclose($pipes[1]);
@@ -97,6 +113,7 @@ $fnNames = trim((string) shell_exec(sprintf(
 echo $fnNames . "\n";
 
 @unlink($sock);
+@unlink($sock . '.lock');
 @unlink($db);
 @unlink($db . '-wal');
 @unlink($db . '-shm');
@@ -105,6 +122,7 @@ echo $fnNames . "\n";
 --EXPECT--
 bool(true)
 string(2) "60"
+bool(true)
 bool(true)
 bool(true)
 bool(true)

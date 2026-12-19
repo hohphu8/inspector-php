@@ -305,12 +305,20 @@ PHP_RINIT_FUNCTION(inspector)
 
 PHP_RSHUTDOWN_FUNCTION(inspector)
 {
-    inspector_request_meta_t meta;
-    meta.method = (SG(request_info).request_method != NULL)
-        ? SG(request_info).request_method
-        : "CLI";
+    char *env_uri = sapi_getenv("REQUEST_URI", sizeof("REQUEST_URI") - 1);
+    char *env_method = NULL;
 
-    if (SG(request_info).request_uri != NULL) {
+    inspector_request_meta_t meta;
+    if (SG(request_info).request_method != NULL && SG(request_info).request_method[0] != '\0') {
+        meta.method = SG(request_info).request_method;
+    } else {
+        env_method = sapi_getenv("REQUEST_METHOD", sizeof("REQUEST_METHOD") - 1);
+        meta.method = (env_method != NULL && env_method[0] != '\0') ? env_method : "CLI";
+    }
+
+    if (env_uri != NULL && env_uri[0] != '\0') {
+        meta.uri = env_uri;
+    } else if (SG(request_info).request_uri != NULL && SG(request_info).request_uri[0] != '\0') {
         meta.uri = SG(request_info).request_uri;
     } else if (SG(request_info).path_translated != NULL) {
         meta.uri = SG(request_info).path_translated;
@@ -324,6 +332,13 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
     meta.socket_timeout_ms = (int)INSPECTOR_G(socket_timeout_ms);
 
     inspector_bridge_request_end(&meta);
+
+    if (env_uri != NULL) {
+        efree(env_uri);
+    }
+    if (env_method != NULL) {
+        efree(env_method);
+    }
     return SUCCESS;
 }
 
