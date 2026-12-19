@@ -70,3 +70,10 @@ if ($totalLen <= 0) {
     exit(1);
 }
 printf("EXEC_MS=%.3f\n", ($t1 - $t0) / 1_000_000.0);
+if (function_exists('inspector_status')) {
+    $st = inspector_status();
+    printf("INSP_EVENTS=%d INSP_DROPPED=%d INSP_SYMS=%d\n",
+        $st['event_count'],
+        $st['dropped_count'],
+        $st['symbol_count']);
+}
