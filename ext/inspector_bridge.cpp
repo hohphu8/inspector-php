@@ -52,6 +52,8 @@ const char *inspector_event_type_to_str(uint8_t type) {
             return "query";
         case inspector::EventType::HttpRequest:
             return "http_request";
+        case inspector::EventType::FiberSwitch:
+            return "fiber_switch";
     }
     return "unknown";
 }
@@ -85,15 +87,15 @@ void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
     g_runtime.on_request_end(cpp_meta);
 }
 
-bool inspector_bridge_is_active(void) {
-    return g_runtime.is_request_active();
+bool inspector_bridge_is_func_tracing_active(void) {
+    return g_runtime.is_func_tracing_active();
 }
 
-uint32_t inspector_bridge_lookup_symbol(uintptr_t func_ptr) {
-    return g_runtime.lookup_symbol(func_ptr);
+uint32_t inspector_bridge_lookup_symbol(uintptr_t func_key) {
+    return g_runtime.lookup_symbol(func_key);
 }
 
-uint32_t inspector_bridge_intern_symbol(uintptr_t func_ptr,
+uint32_t inspector_bridge_intern_symbol(uintptr_t func_key,
                                         const char *class_name,
                                         size_t class_len,
                                         const char *func_name,
@@ -102,7 +104,7 @@ uint32_t inspector_bridge_intern_symbol(uintptr_t func_ptr,
                                         size_t filename_len,
                                         uint32_t line,
                                         uint8_t flags) {
-    return g_runtime.intern_symbol(func_ptr,
+    return g_runtime.intern_symbol(func_key,
                                    make_sv(class_name, class_len),
                                    make_sv(func_name, func_len),
                                    make_sv(filename, filename_len),
@@ -110,12 +112,24 @@ uint32_t inspector_bridge_intern_symbol(uintptr_t func_ptr,
                                    flags);
 }
 
-void inspector_bridge_func_begin(uint32_t symbol_id, uint8_t flags) {
-    g_runtime.on_func_begin(symbol_id, flags);
+void inspector_bridge_func_begin(uintptr_t frame_ptr, uint32_t symbol_id, uint8_t flags) {
+    g_runtime.on_func_begin(frame_ptr, symbol_id, flags);
 }
 
-void inspector_bridge_func_end(uint8_t extra_flags) {
-    g_runtime.on_func_end(extra_flags);
+void inspector_bridge_func_end(uintptr_t frame_ptr, uint8_t extra_flags) {
+    g_runtime.on_func_end(frame_ptr, extra_flags);
+}
+
+void inspector_bridge_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx) {
+    g_runtime.on_fiber_switch(from_ctx, to_ctx);
+}
+
+void inspector_bridge_fiber_destroy(uintptr_t ctx) {
+    g_runtime.on_fiber_destroy(ctx);
+}
+
+void inspector_bridge_mark_incomplete(void) {
+    g_runtime.mark_incomplete();
 }
 
 void inspector_bridge_get_stats(inspector_stats_t *out) {
@@ -131,7 +145,9 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     out->symbol_count = stats.symbol_count;
     out->buffer_capacity = stats.buffer_capacity;
     out->event_size = stats.event_size;
+    out->pid = stats.pid;
     out->active = stats.active;
+    out->incomplete = stats.incomplete;
     out->mode = (stats.mode == inspector::Mode::Deep) ? INSPECTOR_MODE_DEEP
                                                       : INSPECTOR_MODE_ALWAYS_ON;
 }
@@ -157,16 +173,19 @@ bool inspector_bridge_get_event(size_t index, inspector_event_view_t *out) {
     out->type = static_cast<uint8_t>(ev.type);
     out->flags = ev.flags;
 
-    if (const inspector::Symbol *sym = g_runtime.symbols().get(ev.symbol_id); sym != nullptr) {
-        out->name = sym->name.c_str();
-        out->filename = sym->filename.c_str();
-        out->line = sym->line;
-    } else {
-        out->name = "";
-        out->filename = "";
-        out->line = 0;
+    if (ev.type != inspector::EventType::FiberSwitch) {
+        if (const inspector::Symbol *sym = g_runtime.symbols().get(ev.symbol_id);
+            sym != nullptr) {
+            out->name = sym->name.c_str();
+            out->filename = sym->filename.c_str();
+            out->line = sym->line;
+            return true;
+        }
     }
 
+    out->name = "";
+    out->filename = "";
+    out->line = 0;
     return true;
 }
 

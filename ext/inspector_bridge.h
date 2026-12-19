@@ -29,7 +29,9 @@ typedef struct inspector_stats_t {
     uint64_t symbol_count;
     uint32_t buffer_capacity;
     uint32_t event_size;
+    uint32_t pid;
     bool active;
+    bool incomplete;
     uint8_t mode;
 } inspector_stats_t;
 
@@ -44,10 +46,6 @@ typedef struct inspector_event_view_t {
     uint32_t line;
 } inspector_event_view_t;
 
-uint8_t inspector_mode_from_str(const char *mode);
-const char *inspector_mode_to_str(uint8_t mode);
-const char *inspector_event_type_to_str(uint8_t type);
-
 typedef struct inspector_request_meta_t {
     const char *method;
     const char *uri;
@@ -55,14 +53,18 @@ typedef struct inspector_request_meta_t {
     uint64_t peak_memory_bytes;
 } inspector_request_meta_t;
 
+uint8_t inspector_mode_from_str(const char *mode);
+const char *inspector_mode_to_str(uint8_t mode);
+const char *inspector_event_type_to_str(uint8_t type);
+
 bool inspector_bridge_init(uint32_t buffer_capacity);
 void inspector_bridge_shutdown(void);
 void inspector_bridge_request_begin(bool enabled, uint8_t mode);
 void inspector_bridge_request_end(const inspector_request_meta_t *meta);
 
-bool inspector_bridge_is_active(void);
-uint32_t inspector_bridge_lookup_symbol(uintptr_t func_ptr);
-uint32_t inspector_bridge_intern_symbol(uintptr_t func_ptr,
+bool inspector_bridge_is_func_tracing_active(void);
+uint32_t inspector_bridge_lookup_symbol(uintptr_t func_key);
+uint32_t inspector_bridge_intern_symbol(uintptr_t func_key,
                                         const char *class_name,
                                         size_t class_len,
                                         const char *func_name,
@@ -71,8 +73,11 @@ uint32_t inspector_bridge_intern_symbol(uintptr_t func_ptr,
                                         size_t filename_len,
                                         uint32_t line,
                                         uint8_t flags);
-void inspector_bridge_func_begin(uint32_t symbol_id, uint8_t flags);
-void inspector_bridge_func_end(uint8_t extra_flags);
+void inspector_bridge_func_begin(uintptr_t frame_ptr, uint32_t symbol_id, uint8_t flags);
+void inspector_bridge_func_end(uintptr_t frame_ptr, uint8_t extra_flags);
+void inspector_bridge_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx);
+void inspector_bridge_fiber_destroy(uintptr_t ctx);
+void inspector_bridge_mark_incomplete(void);
 
 void inspector_bridge_get_stats(inspector_stats_t *out);
 size_t inspector_bridge_event_count(void);

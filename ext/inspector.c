@@ -37,7 +37,7 @@ static bool inspector_is_vendor_file(const zend_string *filename)
 
 static void inspector_on_fcall_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!inspector_bridge_is_active())) {
+    if (UNEXPECTED(!inspector_bridge_is_func_tracing_active())) {
         return;
     }
 
@@ -46,11 +46,16 @@ static void inspector_on_fcall_begin(zend_execute_data *ex)
         return;
     }
 
-    const uint8_t flags = (func->type == ZEND_INTERNAL_FUNCTION)
-        ? INSPECTOR_FLAG_INTERNAL
-        : INSPECTOR_FLAG_NONE;
+    const bool is_internal = (func->type == ZEND_INTERNAL_FUNCTION);
+    const uint8_t flags = is_internal ? INSPECTOR_FLAG_INTERNAL : INSPECTOR_FLAG_NONE;
 
-    const uintptr_t key = (uintptr_t)func;
+    /* For userland functions and closures, op_array.opcodes is unique per
+     * declaration and remains stable for the request/OPcache lifetime, avoiding
+     * address reuse collisions when zend_closure instances are freed. */
+    const uintptr_t key = ZEND_USER_CODE(func->type)
+        ? (uintptr_t)func->op_array.opcodes
+        : (uintptr_t)func;
+
     uint32_t symbol_id = inspector_bridge_lookup_symbol(key);
 
     if (UNEXPECTED(symbol_id == 0)) {
@@ -83,16 +88,17 @@ static void inspector_on_fcall_begin(zend_execute_data *ex)
             line,
             flags);
         if (UNEXPECTED(symbol_id == 0)) {
+            inspector_bridge_mark_incomplete();
             return;
         }
     }
 
-    inspector_bridge_func_begin(symbol_id, flags);
+    inspector_bridge_func_begin((uintptr_t)ex, symbol_id, flags);
 }
 
 static void inspector_on_fcall_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!inspector_bridge_is_active())) {
+    if (UNEXPECTED(!inspector_bridge_is_func_tracing_active())) {
         return;
     }
 
@@ -100,7 +106,20 @@ static void inspector_on_fcall_end(zend_execute_data *ex, zval *retval)
         ? INSPECTOR_FLAG_UNWOUND
         : INSPECTOR_FLAG_NONE;
 
-    inspector_bridge_func_end(extra_flags);
+    inspector_bridge_func_end((uintptr_t)ex, extra_flags);
+}
+
+static void inspector_on_fiber_switch(zend_fiber_context *from, zend_fiber_context *to)
+{
+    if (UNEXPECTED(!inspector_bridge_is_func_tracing_active())) {
+        return;
+    }
+    inspector_bridge_fiber_switch((uintptr_t)from, (uintptr_t)to);
+}
+
+static void inspector_on_fiber_destroy(zend_fiber_context *destroying)
+{
+    inspector_bridge_fiber_destroy((uintptr_t)destroying);
 }
 
 static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *ex)
@@ -142,9 +161,9 @@ static PHP_INI_MH(OnUpdateBufferCapacity)
 }
 
 PHP_INI_BEGIN()
-    STD_PHP_INI_BOOLEAN("inspector.enabled", "0", PHP_INI_SYSTEM | PHP_INI_PERDIR,
+    STD_PHP_INI_BOOLEAN("inspector.enabled", "0", PHP_INI_SYSTEM,
         OnUpdateBool, enabled, zend_inspector_globals, inspector_globals)
-    STD_PHP_INI_ENTRY("inspector.mode", "always_on", PHP_INI_SYSTEM | PHP_INI_PERDIR,
+    STD_PHP_INI_ENTRY("inspector.mode", "always_on", PHP_INI_SYSTEM,
         OnUpdateString, mode, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.socket", "/tmp/php-inspector.sock", PHP_INI_SYSTEM | PHP_INI_PERDIR,
         OnUpdateString, socket, zend_inspector_globals, inspector_globals)
@@ -176,10 +195,12 @@ PHP_FUNCTION(inspector_status)
     array_init(return_value);
     add_assoc_bool(return_value, "enabled", INSPECTOR_G(enabled));
     add_assoc_bool(return_value, "active", stats.active);
+    add_assoc_bool(return_value, "incomplete", stats.incomplete);
     add_assoc_bool(return_value, "observer_registered", g_observer_registered);
     add_assoc_string(return_value, "mode", inspector_mode_to_str(stats.mode));
     add_assoc_string(return_value, "socket", INSPECTOR_G(socket) ? INSPECTOR_G(socket) : "");
     add_assoc_string(return_value, "trace_dir", INSPECTOR_G(trace_dir) ? INSPECTOR_G(trace_dir) : "");
+    add_assoc_long(return_value, "pid", (zend_long)stats.pid);
     add_assoc_long(return_value, "buffer_capacity", (zend_long)stats.buffer_capacity);
     add_assoc_long(return_value, "event_size", (zend_long)stats.event_size);
     add_assoc_long(return_value, "request_count", (zend_long)stats.request_count);
@@ -231,6 +252,8 @@ PHP_MINIT_FUNCTION(inspector)
     g_observer_registered = false;
     if (INSPECTOR_G(enabled)) {
         zend_observer_fcall_register(inspector_observer_init);
+        zend_observer_fiber_switch_register(inspector_on_fiber_switch);
+        zend_observer_fiber_destroy_register(inspector_on_fiber_destroy);
         g_observer_registered = true;
     }
 
