@@ -8,8 +8,9 @@ Goal: keep runtime overhead low enough that the extension can stay enabled durin
 
 - `core/`: C++20 runtime library (no Zend dependency). Built with CMake as a static PIC library (`libinspector_core.a`).
 - `cli/`: C++20 CLI tools (`inspector-dump`) for reading `.itrace` files.
-- `daemon/`: C++20 `inspectord` Unix socket collector and SQLite storage.
-- `benchmarks/`: C++ core microbenchmarks and 6-configuration PHP benchmark suite.
+- `daemon/`: C++20 `inspectord` Unix socket collector, SQLite WAL storage, and embedded HTTP/SSE server.
+- `ui/`: Zero-dependency DevTools Web UI (realtime request list, Canvas timeline/flame graph, hotspots, call tree).
+- `benchmarks/`: C++ core microbenchmarks, PHP overhead suite, and CK07 multi-worker PHP-FPM harness.
 - `ext/`: PHP extension (`inspector.so`). Thin C layer for Zend Engine hooks, bridged to `core/` via a `noexcept` `extern "C"` boundary.
 - `docs/`: checkpoint notes and benchmark logs.
 
@@ -66,3 +67,4 @@ php8.4 -d extension=ext/modules/inspector.so -d inspector.enabled=1 -r 'var_dump
 - [CK05](docs/ck05.md): Overhead benchmarks across 6 configurations and hot-path bridge optimization
 - [CK06](docs/ck06.md): Non-blocking Unix domain socket transport, epoll `inspectord`, and SQLite storage
 - [CK07](docs/ck07.md): Multi-worker PHP-FPM + OPcache integrity, backpressure, batched SQLite ingest, and 1/4/8/16 worker benchmarks
+- [CK08-CK09](docs/ck08.md): Embedded HTTP/SSE API and DevTools Web UI (realtime list, Canvas timeline/flame graph, hotspots, call tree)
