@@ -1,4 +1,5 @@
 add_library(inspector_core STATIC
+    src/analyzer.cpp
     src/runtime.cpp
     src/symbol_table.cpp
     src/trace_codec.cpp

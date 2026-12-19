@@ -1,0 +1,53 @@
+#pragma once
+
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+#include "inspector/trace_format.hpp"
+
+namespace inspector {
+
+inline constexpr uint32_t kNoParent = std::numeric_limits<uint32_t>::max();
+
+struct CallNode {
+    uint32_t node_id = 0;
+    uint32_t parent_id = kNoParent;
+    uint32_t symbol_id = 0;
+    uint32_t fiber_id = 0;
+    uint16_t depth = 0;
+    uint8_t flags = 0;
+    bool recursive = false;
+    bool unclosed = false;
+    uint64_t start_ns = 0;
+    uint64_t end_ns = 0;
+    uint64_t inclusive_ns = 0;
+    uint64_t observed_self_ns = 0;
+    std::vector<uint32_t> children;
+};
+
+struct FunctionSummary {
+    uint32_t symbol_id = 0;
+    uint64_t call_count = 0;
+    uint64_t recursive_calls = 0;
+    uint64_t unwound_calls = 0;
+    uint64_t inclusive_ns = 0;
+    uint64_t observed_self_ns = 0;
+    uint64_t max_inclusive_ns = 0;
+};
+
+struct AnalysisResult {
+    bool balanced = true;
+    bool incomplete = false;
+    uint32_t unclosed_frames = 0;
+    uint32_t mismatched_ends = 0;
+    uint32_t fiber_switches = 0;
+    uint64_t total_calls = 0;
+    std::vector<CallNode> nodes;
+    std::vector<uint32_t> root_nodes;
+    std::vector<FunctionSummary> hotspots;
+};
+
+AnalysisResult analyze_trace(const TraceData& trace);
+
+}  // namespace inspector

@@ -1,9 +1,13 @@
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#include <unistd.h>
 
+#include "inspector/analyzer.hpp"
 #include "inspector/clock.hpp"
 #include "inspector/event.hpp"
 #include "inspector/event_buffer.hpp"
@@ -91,7 +95,6 @@ void test_symbol_table_intern_grow_and_reset() {
     CHECK(table.get(0) == nullptr);
     CHECK(table.get(99) == nullptr);
 
-    // Insert enough keys to force multiple resizes and verify all lookups survive rehash.
     for (uint32_t i = 0; i < 200; ++i) {
         const uintptr_t ptr = 0x10000 + static_cast<uintptr_t>(i) * 64;
         const std::string name = "fn_" + std::to_string(i);
@@ -122,14 +125,15 @@ void test_runtime_lifecycle_and_calls() {
     CHECK(!rt.is_request_active());
     CHECK(rt.stats().request_count == 0);
     CHECK(rt.stats().event_count == 0);
-    rt.on_func_begin(1, 0);
-    rt.on_func_end(0);
+    rt.on_func_begin(0xA00, 1, 0);
+    rt.on_func_end(0xA00, 0);
     CHECK(rt.stats().event_count == 0);
     rt.on_request_end();
 
     // Enabled request with nested calls and unwound child.
     rt.on_request_begin(true, inspector::Mode::Deep);
     CHECK(rt.is_request_active());
+    CHECK(!rt.is_incomplete());
     CHECK(rt.stats().request_count == 1);
     CHECK(rt.stats().event_count == 1);
     CHECK(rt.stats().mode == inspector::Mode::Deep);
@@ -138,15 +142,14 @@ void test_runtime_lifecycle_and_calls() {
     const uint32_t inner = rt.intern_symbol(
         0x200, "", "array_sum", "", 0, static_cast<uint8_t>(inspector::EventFlags::Internal));
 
-    rt.on_func_begin(outer, 0);
-    rt.on_func_begin(inner, static_cast<uint8_t>(inspector::EventFlags::Internal));
-    rt.on_func_end(static_cast<uint8_t>(inspector::EventFlags::Unwound));
-    rt.on_func_end(0);
-    // Extra unbalanced end must be ignored safely.
-    rt.on_func_end(0);
+    rt.on_func_begin(0xA00, outer, 0);
+    rt.on_func_begin(0xB00, inner, static_cast<uint8_t>(inspector::EventFlags::Internal));
+    rt.on_func_end(0xB00, static_cast<uint8_t>(inspector::EventFlags::Unwound));
+    rt.on_func_end(0xA00, 0);
 
     rt.on_request_end();
     CHECK(!rt.is_request_active());
+    CHECK(!rt.is_incomplete());
     CHECK(rt.stats().event_count == 6);
     CHECK(rt.stats().symbol_count == 2);
     CHECK(rt.stats().dropped_count == 0);
@@ -175,6 +178,84 @@ void test_runtime_lifecycle_and_calls() {
     CHECK(!rt.is_initialized());
 }
 
+void test_incomplete_on_frame_mismatch() {
+    inspector::Runtime rt;
+    CHECK(rt.init(32));
+
+    rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+    const uint32_t s1 = rt.intern_symbol(0x100, "", "parent", "/app/a.php", 1, 0);
+    const uint32_t s2 = rt.intern_symbol(0x200, "", "child", "/app/a.php", 2, 0);
+
+    rt.on_func_begin(0xF1, s1, 0);
+    // Simulate a mismatched end (e.g. skipped begin due to OOM).
+    rt.on_func_end(0xF2, 0);
+    CHECK(rt.is_incomplete());
+    CHECK(!rt.is_func_tracing_active());
+
+    // Subsequent function calls in this request must be ignored cleanly.
+    const size_t count_after_mismatch = rt.buffer().size();
+    rt.on_func_begin(0xF3, s2, 0);
+    rt.on_func_end(0xF3, 0);
+    CHECK(rt.buffer().size() == count_after_mismatch);
+
+    rt.on_request_end();
+    rt.shutdown();
+}
+
+void test_fpm_fork_pid_refresh() {
+    inspector::Runtime rt;
+    CHECK(rt.init(32));
+
+    const std::string dir = "/tmp/inspector_fork_test_" + std::to_string(::getpid());
+    ::mkdir(dir.c_str(), 0755);
+
+    auto run_child = [&rt, &dir]() -> pid_t {
+        std::fflush(nullptr);
+        const pid_t child = ::fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+            const uint32_t sym = rt.intern_symbol(0x500, "", "worker_fn", "/app/w.php", 1, 0);
+            rt.on_func_begin(0x10, sym, 0);
+            rt.on_func_end(0x10, 0);
+            rt.on_request_end(inspector::RequestMeta{
+                .method = "GET",
+                .uri = "/worker",
+                .trace_dir = dir,
+                .peak_memory_bytes = 4096,
+            });
+            _exit(0);
+        }
+        return child;
+    };
+
+    const pid_t c1 = run_child();
+    const pid_t c2 = run_child();
+    CHECK(c1 != c2);
+
+    int st1 = 0;
+    int st2 = 0;
+    CHECK(::waitpid(c1, &st1, 0) == c1);
+    CHECK(::waitpid(c2, &st2, 0) == c2);
+    CHECK(WIFEXITED(st1) && WEXITSTATUS(st1) == 0);
+    CHECK(WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+
+    const std::string p1 = dir + "/trace_" + std::to_string(c1) + "_1.itrace";
+    const std::string p2 = dir + "/trace_" + std::to_string(c2) + "_1.itrace";
+
+    inspector::TraceData d1;
+    inspector::TraceData d2;
+    CHECK(inspector::read_trace_file(p1, d1));
+    CHECK(inspector::read_trace_file(p2, d2));
+    CHECK(d1.header.pid == static_cast<uint32_t>(c1));
+    CHECK(d2.header.pid == static_cast<uint32_t>(c2));
+
+    ::unlink(p1.c_str());
+    ::unlink(p2.c_str());
+    ::rmdir(dir.c_str());
+    rt.shutdown();
+}
+
 void test_monotonic_clock() {
     const uint64_t t1 = inspector::monotonic_now_ns();
     const uint64_t t2 = inspector::monotonic_now_ns();
@@ -190,10 +271,10 @@ void test_trace_codec_roundtrip_and_corruption() {
     rt.on_request_begin(true, inspector::Mode::AlwaysOn);
     const uint32_t s1 = rt.intern_symbol(0x111, "App\\Order", "checkout", "/app/Order.php", 25, 0);
     const uint32_t s2 = rt.intern_symbol(0x222, "", "compute", "/app/math.php", 8, 0);
-    rt.on_func_begin(s1, 0);
-    rt.on_func_begin(s2, 0);
-    rt.on_func_end(0);
-    rt.on_func_end(0);
+    rt.on_func_begin(0x10, s1, 0);
+    rt.on_func_begin(0x20, s2, 0);
+    rt.on_func_end(0x20, 0);
+    rt.on_func_end(0x10, 0);
     rt.on_request_end(inspector::RequestMeta{
         .method = "GET",
         .uri = "/practice/123",
@@ -232,24 +313,21 @@ void test_trace_codec_roundtrip_and_corruption() {
     CHECK(decoded.events[1].symbol_id == s1);
     CHECK(decoded.events[2].depth == 1);
 
-    // Reject truncated input.
     inspector::TraceData bad;
     CHECK(!inspector::deserialize_trace(std::span<const uint8_t>(bytes.data(), 10), bad));
     CHECK(!inspector::deserialize_trace(
         std::span<const uint8_t>(bytes.data(), bytes.size() - 1), bad));
 
-    // Reject bad magic.
     std::vector<uint8_t> bad_magic = bytes;
     bad_magic[0] = 'X';
     CHECK(!inspector::deserialize_trace(bad_magic, bad));
 
-    // Reject unsupported version.
     std::vector<uint8_t> bad_ver = bytes;
     bad_ver[8] = 99;
     CHECK(!inspector::deserialize_trace(bad_ver, bad));
 
-    // Verify file write/read round-trip in /tmp.
-    const std::string file_path = "/tmp/inspector_codec_test_" + std::to_string(::getpid()) + ".itrace";
+    const std::string file_path =
+        "/tmp/inspector_codec_test_" + std::to_string(::getpid()) + ".itrace";
     CHECK(inspector::write_trace_file(
         file_path, header, "POST", "/api/submit", rt.symbols(), rt.buffer().view()));
 
@@ -259,7 +337,107 @@ void test_trace_codec_roundtrip_and_corruption() {
     CHECK(from_file.uri == "/api/submit");
     CHECK(from_file.events.size() == 6);
     ::unlink(file_path.c_str());
+
     rt.shutdown();
+}
+
+void test_analyzer_recursion_fibers_and_truncation() {
+    // 1. Recursion: fact(3) [10..110] -> fact(2) [30..90] -> fact(1) [50..70]
+    // Expected: call_count=3, recursive_calls=2, inclusive_ns=100, observed_self_ns=100.
+    {
+        inspector::TraceData data;
+        data.header.duration_ns = 120;
+        data.symbols = {
+            inspector::Symbol{1, 10, 0, "fact", "/app/fact.php"},
+        };
+        data.events = {
+            {0, 0, 0, inspector::EventType::RequestBegin, 0},
+            {10, 1, 0, inspector::EventType::FuncBegin, 0},
+            {30, 1, 1, inspector::EventType::FuncBegin, 0},
+            {50, 1, 2, inspector::EventType::FuncBegin, 0},
+            {70, 1, 2, inspector::EventType::FuncEnd, 0},
+            {90, 1, 1, inspector::EventType::FuncEnd, 0},
+            {110, 1, 0, inspector::EventType::FuncEnd, 0},
+            {120, 0, 0, inspector::EventType::RequestEnd, 0},
+        };
+
+        const auto res = inspector::analyze_trace(data);
+        CHECK(res.balanced);
+        CHECK(!res.incomplete);
+        CHECK(res.total_calls == 3);
+        CHECK(res.root_nodes.size() == 1);
+        CHECK(res.hotspots.size() == 1);
+        CHECK(res.hotspots[0].call_count == 3);
+        CHECK(res.hotspots[0].recursive_calls == 2);
+        CHECK(res.hotspots[0].inclusive_ns == 100);
+        CHECK(res.hotspots[0].observed_self_ns == 100);
+        CHECK(res.hotspots[0].max_inclusive_ns == 100);
+    }
+
+    // 2. Interleaved Fibers: fiber 0 runs main_fn, switches to fiber 1 (fiber_fn),
+    // switches back to fiber 0 (helper_fn), resumes fiber 1, finishes both cleanly.
+    {
+        inspector::TraceData data;
+        data.header.duration_ns = 200;
+        data.symbols = {
+            inspector::Symbol{1, 1, 0, "main_fn", "/app/f.php"},
+            inspector::Symbol{2, 2, 0, "fiber_fn", "/app/f.php"},
+            inspector::Symbol{3, 3, 0, "helper_fn", "/app/f.php"},
+        };
+        data.events = {
+            {0, 0, 0, inspector::EventType::RequestBegin, 0},
+            {10, 1, 0, inspector::EventType::FuncBegin, 0},
+            {20, 1, 0, inspector::EventType::FiberSwitch, 0},
+            {30, 2, 0, inspector::EventType::FuncBegin, 0},
+            {50, 0, 1, inspector::EventType::FiberSwitch, 0},
+            {60, 3, 1, inspector::EventType::FuncBegin, 0},
+            {90, 3, 1, inspector::EventType::FuncEnd, 0},
+            {100, 1, 1, inspector::EventType::FiberSwitch, 0},
+            {130, 2, 0, inspector::EventType::FuncEnd, 0},
+            {140, 0, 1, inspector::EventType::FiberSwitch, 0},
+            {180, 1, 0, inspector::EventType::FuncEnd, 0},
+            {200, 0, 0, inspector::EventType::RequestEnd, 0},
+        };
+
+        const auto res = inspector::analyze_trace(data);
+        CHECK(res.balanced);
+        CHECK(!res.incomplete);
+        CHECK(res.fiber_switches == 4);
+        CHECK(res.root_nodes.size() == 2);  // main_fn on fiber 0, fiber_fn on fiber 1
+        CHECK(res.nodes[0].symbol_id == 1);
+        CHECK(res.nodes[0].fiber_id == 0);
+        CHECK(res.nodes[0].children.size() == 1);
+        CHECK(res.nodes[res.nodes[0].children[0]].symbol_id == 3);  // helper_fn is child of main_fn
+        CHECK(res.nodes[1].symbol_id == 2);
+        CHECK(res.nodes[1].fiber_id == 1);
+        CHECK(res.nodes[1].children.empty());  // helper_fn must NOT attach under fiber_fn
+    }
+
+    // 3. Truncated trace with unclosed frames.
+    {
+        inspector::TraceData data;
+        data.header.duration_ns = 500;
+        data.header.flags = static_cast<uint8_t>(inspector::TraceFlags::Truncated);
+        data.header.dropped_events = 5;
+        data.symbols = {
+            inspector::Symbol{1, 1, 0, "outer", "/app/t.php"},
+            inspector::Symbol{2, 2, 0, "inner", "/app/t.php"},
+        };
+        data.events = {
+            {0, 0, 0, inspector::EventType::RequestBegin, 0},
+            {10, 1, 0, inspector::EventType::FuncBegin, 0},
+            {20, 2, 1, inspector::EventType::FuncBegin, 0},
+        };
+
+        const auto res = inspector::analyze_trace(data);
+        CHECK(!res.balanced);
+        CHECK(res.incomplete);
+        CHECK(res.unclosed_frames == 2);
+        CHECK(res.nodes[0].unclosed);
+        CHECK(res.nodes[1].unclosed);
+        CHECK(res.nodes[0].end_ns == 500);
+        CHECK(res.nodes[1].inclusive_ns == 480);
+    }
 }
 
 }  // namespace
@@ -269,8 +447,11 @@ int main() {
     test_event_buffer_capacity_and_drop();
     test_symbol_table_intern_grow_and_reset();
     test_runtime_lifecycle_and_calls();
+    test_incomplete_on_frame_mismatch();
+    test_fpm_fork_pid_refresh();
     test_monotonic_clock();
     test_trace_codec_roundtrip_and_corruption();
+    test_analyzer_recursion_fibers_and_truncation();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }
