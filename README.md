@@ -7,6 +7,7 @@ Goal: keep runtime overhead low enough that the extension can stay enabled durin
 ## Layout
 
 - `core/`: C++20 runtime library (no Zend dependency). Built with CMake as a static PIC library (`libinspector_core.a`).
+- `cli/`: C++20 CLI tools (`inspector-dump`) for reading `.itrace` files.
 - `ext/`: PHP extension (`inspector.so`). Thin C layer for Zend Engine hooks, bridged to `core/` via a `noexcept` `extern "C"` boundary.
 - `docs/`: checkpoint notes and benchmark logs.
 
@@ -47,9 +48,11 @@ php8.4 -d extension=ext/modules/inspector.so -d inspector.enabled=1 -r 'var_dump
 | `inspector.enabled` | `0` | `SYSTEM \| PERDIR` | Enable event recording for requests |
 | `inspector.mode` | `always_on` | `SYSTEM \| PERDIR` | `always_on` or `deep` |
 | `inspector.socket` | `/tmp/php-inspector.sock` | `SYSTEM \| PERDIR` | Daemon Unix socket path |
+| `inspector.trace_dir` | `""` | `SYSTEM \| PERDIR` | Output directory for `.itrace` files (empty disables file dump) |
 | `inspector.buffer_capacity` | `65536` | `SYSTEM` | Pre-allocated event slots per worker (16 bytes each) |
 
 ## Checkpoints
 
 - [CK01](docs/ck01.md): C++20 core library and PHP 8.4 NTS extension skeleton
 - [CK02](docs/ck02.md): Zend Observer fcall hooks, selective filtering, and per-request SymbolTable
+- [CK03](docs/ck03.md): Binary trace format (.itrace), request metadata, and inspector-dump CLI
