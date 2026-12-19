@@ -1,5 +1,6 @@
 add_library(inspector_core STATIC
     src/runtime.cpp
+    src/symbol_table.cpp
 )
 
 target_include_directories(inspector_core
