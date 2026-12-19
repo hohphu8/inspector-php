@@ -6,6 +6,7 @@
 #include <limits>
 
 #include "inspector/clock.hpp"
+#include "inspector/socket_transport.hpp"
 #include "inspector/trace_format.hpp"
 
 namespace inspector {
@@ -43,6 +44,8 @@ bool Runtime::init(uint32_t buffer_capacity) noexcept {
     request_start_ns_ = 0;
     wall_start_ns_ = 0;
     last_request_duration_ns_ = 0;
+    socket_sent_count_ = 0;
+    socket_failed_count_ = 0;
     pid_ = static_cast<uint32_t>(::getpid());
     current_mode_ = Mode::AlwaysOn;
     request_active_ = false;
@@ -75,6 +78,8 @@ void Runtime::on_request_begin(bool enabled, Mode mode) noexcept {
     if (pid_ != current_pid) {
         pid_ = current_pid;
         request_count_ = 0;
+        socket_sent_count_ = 0;
+        socket_failed_count_ = 0;
     }
 
     buffer_.reset();
@@ -134,40 +139,60 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         .flags = end_flags,
     });
 
-    if (!meta.trace_dir.empty()) {
-        try {
-            std::string path(meta.trace_dir);
-            if (!path.empty() && path.back() != '/') {
-                path.push_back('/');
-            }
-            path.append("trace_");
-            path.append(std::to_string(pid_));
-            path.push_back('_');
-            path.append(std::to_string(request_count_));
-            path.append(".itrace");
+    const bool has_file_sink = !meta.trace_dir.empty();
+    const bool has_socket_sink = !meta.socket_path.empty();
 
-            uint8_t hdr_flags = static_cast<uint8_t>(TraceFlags::None);
-            if (truncated) {
-                hdr_flags |= static_cast<uint8_t>(TraceFlags::Truncated);
-            }
-            if (trace_incomplete_) {
-                hdr_flags |= static_cast<uint8_t>(TraceFlags::Incomplete);
-            }
+    if (has_file_sink || has_socket_sink) {
+        uint8_t hdr_flags = static_cast<uint8_t>(TraceFlags::None);
+        if (truncated) {
+            hdr_flags |= static_cast<uint8_t>(TraceFlags::Truncated);
+        }
+        if (trace_incomplete_) {
+            hdr_flags |= static_cast<uint8_t>(TraceFlags::Incomplete);
+        }
 
-            TraceHeader header{};
-            header.mode = static_cast<uint8_t>(current_mode_);
-            header.flags = hdr_flags;
-            header.pid = pid_;
-            header.wall_start_ns = wall_start_ns_;
-            header.duration_ns = elapsed;
-            header.peak_memory_bytes = meta.peak_memory_bytes;
-            header.dropped_events = buffer_.dropped();
+        TraceHeader header{};
+        header.mode = static_cast<uint8_t>(current_mode_);
+        header.flags = hdr_flags;
+        header.pid = pid_;
+        header.wall_start_ns = wall_start_ns_;
+        header.duration_ns = elapsed;
+        header.peak_memory_bytes = meta.peak_memory_bytes;
+        header.dropped_events = buffer_.dropped();
 
-            if (write_trace_file(path, header, meta.method, meta.uri, symbols_, buffer_.view())) {
-                last_trace_path_ = std::move(path);
+        if (has_file_sink) {
+            try {
+                std::string path(meta.trace_dir);
+                if (!path.empty() && path.back() != '/') {
+                    path.push_back('/');
+                }
+                path.append("trace_");
+                path.append(std::to_string(pid_));
+                path.push_back('_');
+                path.append(std::to_string(request_count_));
+                path.append(".itrace");
+
+                if (write_trace_file(
+                        path, header, meta.method, meta.uri, symbols_, buffer_.view())) {
+                    last_trace_path_ = std::move(path);
+                }
+            } catch (...) {
+                last_trace_path_.clear();
             }
-        } catch (...) {
-            last_trace_path_.clear();
+        }
+
+        if (has_socket_sink) {
+            if (send_trace_unix_socket(meta.socket_path,
+                                       header,
+                                       meta.method,
+                                       meta.uri,
+                                       symbols_,
+                                       buffer_.view(),
+                                       meta.socket_timeout_ms)) {
+                ++socket_sent_count_;
+            } else {
+                ++socket_failed_count_;
+            }
         }
     }
 
@@ -332,6 +357,8 @@ RuntimeStats Runtime::stats() const noexcept {
         .event_count = static_cast<uint64_t>(buffer_.size()),
         .dropped_count = buffer_.dropped(),
         .symbol_count = static_cast<uint64_t>(symbols_.size()),
+        .socket_sent_count = socket_sent_count_,
+        .socket_failed_count = socket_failed_count_,
         .buffer_capacity = static_cast<uint32_t>(buffer_.capacity()),
         .event_size = static_cast<uint32_t>(sizeof(Event)),
         .pid = pid_,

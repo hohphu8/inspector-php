@@ -21,7 +21,9 @@ struct RequestMeta {
     std::string_view method;
     std::string_view uri;
     std::string_view trace_dir;
+    std::string_view socket_path;
     uint64_t peak_memory_bytes = 0;
+    int socket_timeout_ms = 10;
 };
 
 struct RuntimeStats {
@@ -30,6 +32,8 @@ struct RuntimeStats {
     uint64_t event_count = 0;
     uint64_t dropped_count = 0;
     uint64_t symbol_count = 0;
+    uint64_t socket_sent_count = 0;
+    uint64_t socket_failed_count = 0;
     uint32_t buffer_capacity = 0;
     uint32_t event_size = sizeof(Event);
     uint32_t pid = 0;
@@ -107,6 +111,8 @@ private:
     uint64_t request_start_ns_ = 0;
     uint64_t wall_start_ns_ = 0;
     uint64_t last_request_duration_ns_ = 0;
+    uint64_t socket_sent_count_ = 0;
+    uint64_t socket_failed_count_ = 0;
     uint32_t pid_ = 0;
     Mode current_mode_ = Mode::AlwaysOn;
     bool initialized_ = false;

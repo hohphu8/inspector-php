@@ -51,7 +51,9 @@ typedef struct inspector_request_meta_t {
     const char *method;
     const char *uri;
     const char *trace_dir;
+    const char *socket_path;
     uint64_t peak_memory_bytes;
+    int socket_timeout_ms;
 } inspector_request_meta_t;
 
 uint8_t inspector_mode_from_str(const char *mode);

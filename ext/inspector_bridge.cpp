@@ -100,7 +100,11 @@ void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
         if (meta->trace_dir != nullptr) {
             cpp_meta.trace_dir = meta->trace_dir;
         }
+        if (meta->socket_path != nullptr) {
+            cpp_meta.socket_path = meta->socket_path;
+        }
         cpp_meta.peak_memory_bytes = meta->peak_memory_bytes;
+        cpp_meta.socket_timeout_ms = meta->socket_timeout_ms;
     }
     g_runtime.on_request_end(cpp_meta);
 }

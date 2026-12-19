@@ -16,6 +16,7 @@ ZEND_BEGIN_MODULE_GLOBALS(inspector)
     char *socket;
     char *trace_dir;
     zend_long buffer_capacity;
+    zend_long socket_timeout_ms;
 ZEND_END_MODULE_GLOBALS(inspector)
 
 ZEND_EXTERN_MODULE_GLOBALS(inspector)

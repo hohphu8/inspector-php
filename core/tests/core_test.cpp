@@ -222,6 +222,7 @@ void test_fpm_fork_pid_refresh() {
                 .method = "GET",
                 .uri = "/worker",
                 .trace_dir = dir,
+                .socket_path = "",
                 .peak_memory_bytes = 4096,
             });
             _exit(0);
@@ -279,6 +280,7 @@ void test_trace_codec_roundtrip_and_corruption() {
         .method = "GET",
         .uri = "/practice/123",
         .trace_dir = "",
+        .socket_path = "",
         .peak_memory_bytes = 24 * 1024 * 1024,
     });
 
@@ -467,31 +469,67 @@ void test_analyzer_recursion_fibers_and_truncation() {
         CHECK(res.nodes[1].suspended_ns == 50);
     }
 
-    // 4. Truncated trace with unclosed frames.
+    // 4. Truncated trace: 0ms ReqBegin, 1ms A begin, 2ms B begin, 3ms B end,
+    // 3..100ms dropped, 100ms ReqEnd.
+    // A must close at last observed event (3ms): wall=2ms, self=1ms, unobserved=97ms, incomplete=true.
+    // B must remain complete: wall=1ms, self=1ms, unobserved=0, incomplete=false.
     {
+        constexpr uint64_t ms = 1'000'000ULL;
         inspector::TraceData data;
-        data.header.duration_ns = 500;
+        data.header.duration_ns = 100 * ms;
         data.header.flags = static_cast<uint8_t>(inspector::TraceFlags::Truncated);
-        data.header.dropped_events = 5;
+        data.header.dropped_events = 500;
         data.symbols = {
-            inspector::Symbol{1, 1, 0, "outer", "/app/t.php"},
-            inspector::Symbol{2, 2, 0, "inner", "/app/t.php"},
+            inspector::Symbol{1, 1, 0, "func_a", "/app/t.php"},
+            inspector::Symbol{2, 2, 0, "func_b", "/app/t.php"},
         };
         data.events = {
             {0, 0, 0, inspector::EventType::RequestBegin, 0},
-            {10, 1, 0, inspector::EventType::FuncBegin, 0},
-            {20, 2, 1, inspector::EventType::FuncBegin, 0},
+            {1 * ms, 1, 0, inspector::EventType::FuncBegin, 0},
+            {2 * ms, 2, 1, inspector::EventType::FuncBegin, 0},
+            {3 * ms, 2, 1, inspector::EventType::FuncEnd, 0},
+            {100 * ms, 0, 0, inspector::EventType::RequestEnd,
+             static_cast<uint8_t>(inspector::EventFlags::Truncated)},
         };
 
         const auto res = inspector::analyze_trace(data);
         CHECK(!res.balanced);
         CHECK(res.incomplete);
-        CHECK(res.unclosed_frames == 2);
+        CHECK(res.unclosed_frames == 1);
+        CHECK(res.last_observed_ns == 3 * ms);
+        CHECK(res.unobserved_tail_ns == 97 * ms);
+
+        // Node 0 = func_a, Node 1 = func_b
         CHECK(res.nodes[0].unclosed);
-        CHECK(res.nodes[1].unclosed);
-        CHECK(res.nodes[0].end_ns == 500);
-        CHECK(res.nodes[1].wall_ns == 480);
-        CHECK(res.nodes[1].active_ns == 480);
+        CHECK(res.nodes[0].end_ns == 3 * ms);
+        CHECK(res.nodes[0].wall_ns == 2 * ms);
+        CHECK(res.nodes[0].active_ns == 2 * ms);
+        CHECK(res.nodes[0].observed_self_ns == 1 * ms);
+        CHECK(res.nodes[0].unobserved_ns == 97 * ms);
+
+        CHECK(!res.nodes[1].unclosed);
+        CHECK(res.nodes[1].wall_ns == 1 * ms);
+        CHECK(res.nodes[1].active_ns == 1 * ms);
+        CHECK(res.nodes[1].observed_self_ns == 1 * ms);
+        CHECK(res.nodes[1].unobserved_ns == 0);
+
+        // Verify per-symbol hotspot incomplete flag and separated unobserved_ns.
+        CHECK(res.hotspots.size() == 2);
+        const inspector::FunctionSummary* hs_a = nullptr;
+        const inspector::FunctionSummary* hs_b = nullptr;
+        for (const auto& h : res.hotspots) {
+            if (h.symbol_id == 1) hs_a = &h;
+            if (h.symbol_id == 2) hs_b = &h;
+        }
+        CHECK(hs_a != nullptr && hs_b != nullptr);
+        CHECK(hs_a->observed_self_ns == 1 * ms);
+        CHECK(hs_a->unobserved_ns == 97 * ms);
+        CHECK(hs_a->unclosed_calls == 1);
+        CHECK(hs_a->incomplete);
+        CHECK(hs_b->observed_self_ns == 1 * ms);
+        CHECK(hs_b->unobserved_ns == 0);
+        CHECK(hs_b->unclosed_calls == 0);
+        CHECK(!hs_b->incomplete);
     }
 }
 

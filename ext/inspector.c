@@ -168,6 +168,16 @@ static PHP_INI_MH(OnUpdateBufferCapacity)
     return SUCCESS;
 }
 
+static PHP_INI_MH(OnUpdateSocketTimeout)
+{
+    zend_long val = zend_ini_parse_quantity_warn(new_value, entry->name);
+    if (val < 1 || val > 5000) {
+        return FAILURE;
+    }
+    INSPECTOR_G(socket_timeout_ms) = val;
+    return SUCCESS;
+}
+
 PHP_INI_BEGIN()
     STD_PHP_INI_BOOLEAN("inspector.enabled", "0", PHP_INI_SYSTEM,
         OnUpdateBool, enabled, zend_inspector_globals, inspector_globals)
@@ -175,6 +185,8 @@ PHP_INI_BEGIN()
         OnUpdateString, mode, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.socket", "/tmp/php-inspector.sock", PHP_INI_SYSTEM | PHP_INI_PERDIR,
         OnUpdateString, socket, zend_inspector_globals, inspector_globals)
+    STD_PHP_INI_ENTRY("inspector.socket_timeout_ms", "10", PHP_INI_SYSTEM | PHP_INI_PERDIR,
+        OnUpdateSocketTimeout, socket_timeout_ms, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.trace_dir", "", PHP_INI_SYSTEM | PHP_INI_PERDIR,
         OnUpdateString, trace_dir, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.buffer_capacity", "65536", PHP_INI_SYSTEM,
@@ -191,6 +203,7 @@ static PHP_GINIT_FUNCTION(inspector)
     inspector_globals->socket = NULL;
     inspector_globals->trace_dir = NULL;
     inspector_globals->buffer_capacity = 65536;
+    inspector_globals->socket_timeout_ms = 10;
 }
 
 PHP_FUNCTION(inspector_status)
@@ -259,9 +272,12 @@ PHP_MINIT_FUNCTION(inspector)
 
     g_observer_registered = false;
     if (INSPECTOR_G(enabled)) {
+        const uint8_t mode = inspector_mode_from_str(INSPECTOR_G(mode));
         zend_observer_fcall_register(inspector_observer_init);
-        zend_observer_fiber_switch_register(inspector_on_fiber_switch);
-        zend_observer_fiber_destroy_register(inspector_on_fiber_destroy);
+        if (mode != INSPECTOR_MODE_OBSERVER_ONLY) {
+            zend_observer_fiber_switch_register(inspector_on_fiber_switch);
+            zend_observer_fiber_destroy_register(inspector_on_fiber_destroy);
+        }
         g_observer_registered = true;
     }
 
@@ -303,7 +319,9 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
     }
 
     meta.trace_dir = INSPECTOR_G(trace_dir);
+    meta.socket_path = INSPECTOR_G(socket);
     meta.peak_memory_bytes = (uint64_t)zend_memory_peak_usage(1);
+    meta.socket_timeout_ms = (int)INSPECTOR_G(socket_timeout_ms);
 
     inspector_bridge_request_end(&meta);
     return SUCCESS;
