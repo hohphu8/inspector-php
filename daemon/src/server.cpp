@@ -1,6 +1,8 @@
 #include "inspectord/server.hpp"
 
+#include <fcntl.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -17,6 +19,40 @@
 #include "inspector/trace_format.hpp"
 
 namespace inspectord {
+
+namespace {
+
+bool is_unix_socket_active(const std::string& socket_path) noexcept {
+    struct sockaddr_un probe_addr {};
+    if (socket_path.size() >= sizeof(probe_addr.sun_path)) {
+        return true;
+    }
+
+    const int probe_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (probe_fd < 0) {
+        return true;
+    }
+
+    probe_addr.sun_family = AF_UNIX;
+    std::memcpy(probe_addr.sun_path, socket_path.data(), socket_path.size());
+    probe_addr.sun_path[socket_path.size()] = '\0';
+
+    const socklen_t len =
+        static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + socket_path.size() + 1);
+    const int rc =
+        ::connect(probe_fd, reinterpret_cast<const struct sockaddr*>(&probe_addr), len);
+    const int err = errno;
+    ::close(probe_fd);
+
+    if (rc == 0) {
+        return true;
+    }
+    // ECONNREFUSED or ENOENT means no live listener; anything else (EAGAIN, EINPROGRESS, EACCES)
+    // is treated conservatively as active/in-use.
+    return (err != ECONNREFUSED && err != ENOENT);
+}
+
+}  // namespace
 
 Server::Server(Storage& storage) noexcept : storage_(storage) {}
 
@@ -38,13 +74,41 @@ bool Server::start(const std::string& socket_path) {
         return false;
     }
 
-    // Refuse to overwrite non-socket files; clean up stale Unix socket safely.
+    // Acquire an exclusive non-blocking flock before inspecting or unlinking the socket
+    // so a second inspectord instance can never steal or unlink a live daemon's socket.
+    const std::string lock_path = socket_path + ".lock";
+    lock_fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (lock_fd_ < 0) {
+        std::fprintf(stderr,
+                     "inspectord: failed to open lock file %s: %s\n",
+                     lock_path.c_str(),
+                     std::strerror(errno));
+        return false;
+    }
+    if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+        std::fprintf(stderr,
+                     "inspectord: socket %s is already owned by another inspectord instance\n",
+                     socket_path.c_str());
+        ::close(lock_fd_);
+        lock_fd_ = -1;
+        return false;
+    }
+
+    // Refuse to overwrite non-socket files or actively listening sockets.
     struct stat st {};
     if (::lstat(socket_path.c_str(), &st) == 0) {
         if (!S_ISSOCK(st.st_mode)) {
             std::fprintf(stderr,
                          "inspectord: path exists and is not a Unix socket: %s\n",
                          socket_path.c_str());
+            stop();
+            return false;
+        }
+        if (is_unix_socket_active(socket_path)) {
+            std::fprintf(stderr,
+                         "inspectord: another process is actively listening on %s\n",
+                         socket_path.c_str());
+            stop();
             return false;
         }
         if (::unlink(socket_path.c_str()) != 0) {
@@ -52,6 +116,7 @@ bool Server::start(const std::string& socket_path) {
                          "inspectord: failed to unlink stale socket %s: %s\n",
                          socket_path.c_str(),
                          std::strerror(errno));
+            stop();
             return false;
         }
     }
@@ -59,6 +124,7 @@ bool Server::start(const std::string& socket_path) {
     listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listen_fd_ < 0) {
         std::fprintf(stderr, "inspectord: socket() failed: %s\n", std::strerror(errno));
+        stop();
         return false;
     }
 
@@ -78,12 +144,14 @@ bool Server::start(const std::string& socket_path) {
         return false;
     }
 
+    socket_path_ = socket_path;
+    owns_socket_ = true;
+
     // Allow local PHP-FPM workers (which may run as www-data) to connect.
     (void)::chmod(socket_path.c_str(), 0666);
 
-    if (::listen(listen_fd_, 128) != 0) {
+    if (::listen(listen_fd_, 512) != 0) {
         std::fprintf(stderr, "inspectord: listen() failed: %s\n", std::strerror(errno));
-        socket_path_ = socket_path;
         stop();
         return false;
     }
@@ -91,7 +159,6 @@ bool Server::start(const std::string& socket_path) {
     epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd_ < 0) {
         std::fprintf(stderr, "inspectord: epoll_create1() failed: %s\n", std::strerror(errno));
-        socket_path_ = socket_path;
         stop();
         return false;
     }
@@ -101,12 +168,10 @@ bool Server::start(const std::string& socket_path) {
     ev.data.fd = listen_fd_;
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, listen_fd_, &ev) != 0) {
         std::fprintf(stderr, "inspectord: epoll_ctl(listen) failed: %s\n", std::strerror(errno));
-        socket_path_ = socket_path;
         stop();
         return false;
     }
 
-    socket_path_ = socket_path;
     return true;
 }
 
@@ -125,9 +190,14 @@ void Server::stop() noexcept {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
-    if (!socket_path_.empty()) {
+    if (owns_socket_ && !socket_path_.empty()) {
         ::unlink(socket_path_.c_str());
-        socket_path_.clear();
+        owns_socket_ = false;
+    }
+    socket_path_.clear();
+    if (lock_fd_ >= 0) {
+        ::close(lock_fd_);
+        lock_fd_ = -1;
     }
 }
 
@@ -187,25 +257,45 @@ void Server::evict_idle_clients(uint64_t now_ns) noexcept {
     }
 }
 
-bool Server::ingest_payload(const std::vector<uint8_t>& payload) {
+bool Server::enqueue_payload(std::vector<uint8_t>&& payload) {
     inspector::TraceData trace;
     if (!inspector::deserialize_trace(payload, trace)) {
         ++stats_.invalid_frames;
         return false;
     }
 
-    const inspector::AnalysisResult analysis = inspector::analyze_trace(trace);
-    const int64_t trace_id = storage_.insert_trace(trace, analysis, payload);
-    if (trace_id < 0) {
-        ++stats_.storage_errors;
-        return false;
-    }
+    inspector::AnalysisResult analysis = inspector::analyze_trace(trace);
+    pending_batch_.push_back(PendingTrace{
+        .trace = std::move(trace),
+        .analysis = std::move(analysis),
+        .raw_bytes = std::move(payload),
+    });
 
-    ++stats_.ingested_traces;
-    if (on_ingest_) {
-        on_ingest_(trace_id, trace, analysis);
+    if (pending_batch_.size() >= kMaxBatchSize) {
+        flush_pending_batch();
     }
     return true;
+}
+
+void Server::flush_pending_batch() {
+    if (pending_batch_.empty()) {
+        return;
+    }
+
+    const auto ids = storage_.insert_traces_batch(pending_batch_);
+    if (ids.size() != pending_batch_.size()) {
+        stats_.storage_errors += pending_batch_.size();
+        pending_batch_.clear();
+        return;
+    }
+
+    stats_.ingested_traces += ids.size();
+    if (on_ingest_) {
+        for (size_t i = 0; i < ids.size(); ++i) {
+            on_ingest_(ids[i], pending_batch_[i].trace, pending_batch_[i].analysis);
+        }
+    }
+    pending_batch_.clear();
 }
 
 bool Server::handle_client_read(int fd) {
@@ -265,7 +355,7 @@ bool Server::handle_client_read(int fd) {
             conn.payload_read += static_cast<size_t>(n);
             conn.last_activity_ns = inspector::monotonic_now_ns();
             if (conn.payload_read == conn.expected_len) {
-                (void)ingest_payload(conn.payload);
+                (void)enqueue_payload(std::move(conn.payload));
                 conn.header_read = 0;
                 conn.expected_len = 0;
                 conn.payload_read = 0;
@@ -290,11 +380,12 @@ bool Server::handle_client_read(int fd) {
 }
 
 void Server::run(std::atomic<bool>& stop_flag) {
-    constexpr int kMaxEvents = 64;
+    constexpr int kMaxEvents = 128;
     struct epoll_event events[kMaxEvents];
 
     while (!stop_flag.load(std::memory_order_relaxed)) {
-        const int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, 100);
+        const int timeout_ms = pending_batch_.empty() ? 50 : 2;
+        const int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, timeout_ms);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -302,12 +393,18 @@ void Server::run(std::atomic<bool>& stop_flag) {
             break;
         }
 
+        // First accept any queued connections so listen backlog drains promptly.
+        for (int i = 0; i < n; ++i) {
+            if (events[i].data.fd == listen_fd_) {
+                accept_all();
+            }
+        }
+
         for (int i = 0; i < n; ++i) {
             const int fd = events[i].data.fd;
             const uint32_t ev_mask = events[i].events;
 
             if (fd == listen_fd_) {
-                accept_all();
                 continue;
             }
 
@@ -321,10 +418,16 @@ void Server::run(std::atomic<bool>& stop_flag) {
             }
         }
 
+        if (!pending_batch_.empty()) {
+            flush_pending_batch();
+        }
+
         if (!clients_.empty()) {
             evict_idle_clients(inspector::monotonic_now_ns());
         }
     }
+
+    flush_pending_batch();
 }
 
 }  // namespace inspectord

@@ -34,6 +34,12 @@ struct StoredTraceSummary {
     uint64_t top_self_ns = 0;
 };
 
+struct PendingTrace {
+    inspector::TraceData trace;
+    inspector::AnalysisResult analysis;
+    std::vector<uint8_t> raw_bytes;
+};
+
 class Storage {
 public:
     Storage() noexcept = default;
@@ -49,6 +55,10 @@ public:
     int64_t insert_trace(const inspector::TraceData& trace,
                          const inspector::AnalysisResult& analysis,
                          std::span<const uint8_t> raw_bytes);
+
+    // Inserts a batch of traces inside a single SQLite transaction for high
+    // multi-worker throughput. Returns inserted trace IDs (empty on failure).
+    std::vector<int64_t> insert_traces_batch(const std::vector<PendingTrace>& batch);
 
     [[nodiscard]] std::vector<StoredTraceSummary> list_traces(size_t limit = 50) const;
     [[nodiscard]] bool get_trace_blob(int64_t trace_id, std::vector<uint8_t>& out) const;

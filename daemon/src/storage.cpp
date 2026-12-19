@@ -148,22 +148,25 @@ bool Storage::exec_sql(const char* sql) const {
 int64_t Storage::insert_trace(const inspector::TraceData& trace,
                               const inspector::AnalysisResult& analysis,
                               std::span<const uint8_t> raw_bytes) {
-    if (db_ == nullptr) {
-        return -1;
+    PendingTrace item;
+    item.trace = trace;
+    item.analysis = analysis;
+    item.raw_bytes.assign(raw_bytes.begin(), raw_bytes.end());
+
+    std::vector<PendingTrace> batch;
+    batch.push_back(std::move(item));
+    const auto ids = insert_traces_batch(batch);
+    return ids.empty() ? -1 : ids[0];
+}
+
+std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace>& batch) {
+    std::vector<int64_t> ids;
+    if (db_ == nullptr || batch.empty()) {
+        return ids;
     }
 
     if (!exec_sql("BEGIN IMMEDIATE;")) {
-        return -1;
-    }
-
-    std::string top_symbol;
-    uint64_t top_self_ns = 0;
-    if (!analysis.hotspots.empty()) {
-        const auto& top = analysis.hotspots[0];
-        top_self_ns = top.observed_self_ns;
-        if (const auto* sym = find_symbol(trace, top.symbol_id); sym != nullptr) {
-            top_symbol = sym->name;
-        }
+        return ids;
     }
 
     constexpr const char* kInsertTraceSql =
@@ -173,54 +176,70 @@ int64_t Storage::insert_trace(const inspector::TraceData& trace,
         "fiber_switches, top_symbol, top_self_ns, raw_trace"
         ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18);";
 
+    constexpr const char* kInsertFnSql =
+        "INSERT INTO trace_functions ("
+        "trace_id, symbol_id, name, filename, line, call_count, recursive_calls, "
+        "unwound_calls, unclosed_calls, wall_ns, active_ns, suspended_ns, unobserved_ns, "
+        "observed_self_ns, max_wall_ns, incomplete"
+        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);";
+
     StmtGuard trace_stmt;
-    if (sqlite3_prepare_v2(db_, kInsertTraceSql, -1, trace_stmt.put(), nullptr) != SQLITE_OK) {
+    StmtGuard fn_stmt;
+    if (sqlite3_prepare_v2(db_, kInsertTraceSql, -1, trace_stmt.put(), nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, kInsertFnSql, -1, fn_stmt.put(), nullptr) != SQLITE_OK) {
         (void)exec_sql("ROLLBACK;");
-        return -1;
+        return ids;
     }
 
     sqlite3_stmt* s = trace_stmt.get();
-    sqlite3_bind_int64(s, 1, static_cast<sqlite3_int64>(trace.header.pid));
-    sqlite3_bind_int(s, 2, static_cast<int>(trace.header.mode));
-    sqlite3_bind_int(s, 3, static_cast<int>(trace.header.flags));
-    sqlite3_bind_text(s, 4, trace.method.data(), static_cast<int>(trace.method.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(s, 5, trace.uri.data(), static_cast<int>(trace.uri.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_int64(s, 6, static_cast<sqlite3_int64>(trace.header.wall_start_ns));
-    sqlite3_bind_int64(s, 7, static_cast<sqlite3_int64>(trace.header.duration_ns));
-    sqlite3_bind_int64(s, 8, static_cast<sqlite3_int64>(trace.header.peak_memory_bytes));
-    sqlite3_bind_int64(s, 9, static_cast<sqlite3_int64>(trace.header.symbol_count));
-    sqlite3_bind_int64(s, 10, static_cast<sqlite3_int64>(trace.header.event_count));
-    sqlite3_bind_int64(s, 11, static_cast<sqlite3_int64>(trace.header.dropped_events));
-    sqlite3_bind_int64(s, 12, static_cast<sqlite3_int64>(analysis.total_calls));
-    sqlite3_bind_int(s, 13, analysis.balanced ? 1 : 0);
-    sqlite3_bind_int(s, 14, analysis.incomplete ? 1 : 0);
-    sqlite3_bind_int64(s, 15, static_cast<sqlite3_int64>(analysis.fiber_switches));
-    sqlite3_bind_text(s, 16, top_symbol.data(), static_cast<int>(top_symbol.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_int64(s, 17, static_cast<sqlite3_int64>(top_self_ns));
-    sqlite3_bind_blob(s, 18, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
+    sqlite3_stmt* fs = fn_stmt.get();
+    ids.reserve(batch.size());
 
-    if (sqlite3_step(s) != SQLITE_DONE) {
-        (void)exec_sql("ROLLBACK;");
-        return -1;
-    }
+    for (const auto& item : batch) {
+        const auto& trace = item.trace;
+        const auto& analysis = item.analysis;
+        const auto& raw_bytes = item.raw_bytes;
 
-    const int64_t trace_id = sqlite3_last_insert_rowid(db_);
-
-    if (!analysis.hotspots.empty()) {
-        constexpr const char* kInsertFnSql =
-            "INSERT INTO trace_functions ("
-            "trace_id, symbol_id, name, filename, line, call_count, recursive_calls, "
-            "unwound_calls, unclosed_calls, wall_ns, active_ns, suspended_ns, unobserved_ns, "
-            "observed_self_ns, max_wall_ns, incomplete"
-            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);";
-
-        StmtGuard fn_stmt;
-        if (sqlite3_prepare_v2(db_, kInsertFnSql, -1, fn_stmt.put(), nullptr) != SQLITE_OK) {
-            (void)exec_sql("ROLLBACK;");
-            return -1;
+        std::string top_symbol;
+        uint64_t top_self_ns = 0;
+        if (!analysis.hotspots.empty()) {
+            const auto& top = analysis.hotspots[0];
+            top_self_ns = top.observed_self_ns;
+            if (const auto* sym = find_symbol(trace, top.symbol_id); sym != nullptr) {
+                top_symbol = sym->name;
+            }
         }
 
-        sqlite3_stmt* fs = fn_stmt.get();
+        sqlite3_reset(s);
+        sqlite3_clear_bindings(s);
+        sqlite3_bind_int64(s, 1, static_cast<sqlite3_int64>(trace.header.pid));
+        sqlite3_bind_int(s, 2, static_cast<int>(trace.header.mode));
+        sqlite3_bind_int(s, 3, static_cast<int>(trace.header.flags));
+        sqlite3_bind_text(s, 4, trace.method.data(), static_cast<int>(trace.method.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(s, 5, trace.uri.data(), static_cast<int>(trace.uri.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s, 6, static_cast<sqlite3_int64>(trace.header.wall_start_ns));
+        sqlite3_bind_int64(s, 7, static_cast<sqlite3_int64>(trace.header.duration_ns));
+        sqlite3_bind_int64(s, 8, static_cast<sqlite3_int64>(trace.header.peak_memory_bytes));
+        sqlite3_bind_int64(s, 9, static_cast<sqlite3_int64>(trace.header.symbol_count));
+        sqlite3_bind_int64(s, 10, static_cast<sqlite3_int64>(trace.header.event_count));
+        sqlite3_bind_int64(s, 11, static_cast<sqlite3_int64>(trace.header.dropped_events));
+        sqlite3_bind_int64(s, 12, static_cast<sqlite3_int64>(analysis.total_calls));
+        sqlite3_bind_int(s, 13, analysis.balanced ? 1 : 0);
+        sqlite3_bind_int(s, 14, analysis.incomplete ? 1 : 0);
+        sqlite3_bind_int64(s, 15, static_cast<sqlite3_int64>(analysis.fiber_switches));
+        sqlite3_bind_text(s, 16, top_symbol.data(), static_cast<int>(top_symbol.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s, 17, static_cast<sqlite3_int64>(top_self_ns));
+        sqlite3_bind_blob(s, 18, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
+
+        if (sqlite3_step(s) != SQLITE_DONE) {
+            (void)exec_sql("ROLLBACK;");
+            ids.clear();
+            return ids;
+        }
+
+        const int64_t trace_id = sqlite3_last_insert_rowid(db_);
+        ids.push_back(trace_id);
+
         for (const auto& hs : analysis.hotspots) {
             const auto* sym = find_symbol(trace, hs.symbol_id);
             const char* name = (sym != nullptr) ? sym->name.c_str() : "";
@@ -248,17 +267,19 @@ int64_t Storage::insert_trace(const inspector::TraceData& trace,
 
             if (sqlite3_step(fs) != SQLITE_DONE) {
                 (void)exec_sql("ROLLBACK;");
-                return -1;
+                ids.clear();
+                return ids;
             }
         }
     }
 
     if (!exec_sql("COMMIT;")) {
         (void)exec_sql("ROLLBACK;");
-        return -1;
+        ids.clear();
+        return ids;
     }
 
-    return trace_id;
+    return ids;
 }
 
 std::vector<StoredTraceSummary> Storage::list_traces(size_t limit) const {

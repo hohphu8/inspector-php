@@ -25,7 +25,8 @@ using IngestCallback = std::function<void(int64_t trace_id,
 
 class Server {
 public:
-    static constexpr size_t kMaxClients = 256;
+    static constexpr size_t kMaxClients = 512;
+    static constexpr size_t kMaxBatchSize = 64;
     static constexpr uint64_t kClientIdleTimeoutNs = 5'000'000'000ULL;
 
     explicit Server(Storage& storage) noexcept;
@@ -57,13 +58,17 @@ private:
     bool handle_client_read(int fd);
     void close_client(int fd) noexcept;
     void evict_idle_clients(uint64_t now_ns) noexcept;
-    bool ingest_payload(const std::vector<uint8_t>& payload);
+    bool enqueue_payload(std::vector<uint8_t>&& payload);
+    void flush_pending_batch();
 
     Storage& storage_;
     std::string socket_path_;
+    int lock_fd_ = -1;
     int listen_fd_ = -1;
     int epoll_fd_ = -1;
+    bool owns_socket_ = false;
     std::unordered_map<int, ClientConn> clients_;
+    std::vector<PendingTrace> pending_batch_;
     ServerStats stats_{};
     IngestCallback on_ingest_;
 };

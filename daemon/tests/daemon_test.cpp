@@ -1,4 +1,6 @@
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -6,11 +8,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "inspector/analyzer.hpp"
+#include "inspector/clock.hpp"
 #include "inspector/runtime.hpp"
 #include "inspector/socket_transport.hpp"
 #include "inspector/trace_format.hpp"
@@ -170,7 +174,88 @@ void test_server_concurrent_ingest() {
     CHECK(::lstat(sock_path.c_str(), &sb) != 0);
 
     storage.close();
+    ::unlink((sock_path + ".lock").c_str());
     remove_db_files(db_path);
+}
+
+void test_socket_ownership_prevents_hijack() {
+    const std::string base = "/tmp/inspectord_owner_test_" + std::to_string(::getpid());
+    const std::string sock_path = base + ".sock";
+    const std::string db1 = base + "_1.db";
+    const std::string db2 = base + "_2.db";
+    ::unlink(sock_path.c_str());
+    ::unlink((sock_path + ".lock").c_str());
+    remove_db_files(db1);
+    remove_db_files(db2);
+
+    inspectord::Storage s1;
+    inspectord::Storage s2;
+    CHECK(s1.open(db1));
+    CHECK(s2.open(db2));
+
+    inspectord::Server srv1(s1);
+    inspectord::Server srv2(s2);
+    CHECK(srv1.start(sock_path));
+
+    // Second daemon must fail to start and must NOT unlink srv1's active socket.
+    CHECK(!srv2.start(sock_path));
+
+    std::atomic<bool> stop_flag{false};
+    std::thread t([&]() { srv1.run(stop_flag); });
+
+    const auto raw = build_sample_payload(4001, "/still-alive");
+    CHECK(inspector::send_frame_unix_socket(sock_path, raw, 200));
+
+    for (int i = 0; i < 100 && s1.count_traces() < 1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    t.join();
+    srv1.stop();
+
+    CHECK(s1.count_traces() == 1);
+    CHECK(s2.count_traces() == 0);
+
+    s1.close();
+    s2.close();
+    ::unlink((sock_path + ".lock").c_str());
+    remove_db_files(db1);
+    remove_db_files(db2);
+}
+
+void test_backpressure_stalled_receiver() {
+    const std::string sock_path =
+        "/tmp/inspectord_stall_test_" + std::to_string(::getpid()) + ".sock";
+    ::unlink(sock_path.c_str());
+
+    const int lfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    CHECK(lfd >= 0);
+
+    // Shrink receive buffer and never call recv() so a large send hits EAGAIN backpressure.
+    int rcvbuf = 4096;
+    (void)::setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
+    const socklen_t len =
+        static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + sock_path.size() + 1);
+    CHECK(::bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), len) == 0);
+    CHECK(::listen(lfd, 1) == 0);
+
+    // 2 MiB payload guaranteed to exceed local AF_UNIX socket buffer when peer never reads.
+    std::vector<uint8_t> big(2U * 1024U * 1024U, 0x42);
+
+    const uint64_t t0 = inspector::monotonic_now_ns();
+    const bool ok = inspector::send_frame_unix_socket(sock_path, big, 25);
+    const uint64_t elapsed_ms = (inspector::monotonic_now_ns() - t0) / 1'000'000ULL;
+
+    CHECK(!ok);
+    CHECK(elapsed_ms < 250);
+
+    ::close(lfd);
+    ::unlink(sock_path.c_str());
 }
 
 }  // namespace
@@ -179,6 +264,8 @@ int main() {
     test_storage_roundtrip();
     test_socket_fail_open();
     test_server_concurrent_ingest();
+    test_socket_ownership_prevents_hijack();
+    test_backpressure_stalled_receiver();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }
