@@ -42,7 +42,7 @@ $descriptors = [
     2 => ['pipe', 'w'],
 ];
 $proc = proc_open(
-    [$daemonBin, '--socket', $sock, '--db', $db, '--quiet'],
+    [$daemonBin, '--socket', $sock, '--db', $db, '--no-http', '--quiet'],
     $descriptors,
     $pipes
 );

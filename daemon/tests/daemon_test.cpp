@@ -1,3 +1,5 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -18,6 +20,7 @@
 #include "inspector/runtime.hpp"
 #include "inspector/socket_transport.hpp"
 #include "inspector/trace_format.hpp"
+#include "inspectord/http_server.hpp"
 #include "inspectord/server.hpp"
 #include "inspectord/storage.hpp"
 
@@ -258,6 +261,183 @@ void test_backpressure_stalled_receiver() {
     ::unlink(sock_path.c_str());
 }
 
+std::string http_request_local(uint16_t port, const std::string& raw_req) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(fd >= 0);
+
+    struct timeval tv {};
+    tv.tv_sec = 2;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    CHECK(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    CHECK(::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    const ssize_t wn = ::send(fd, raw_req.data(), raw_req.size(), MSG_NOSIGNAL);
+    CHECK(wn == static_cast<ssize_t>(raw_req.size()));
+
+    std::string resp;
+    char buf[4096];
+    while (true) {
+        const ssize_t rn = ::recv(fd, buf, sizeof(buf), 0);
+        if (rn <= 0) {
+            break;
+        }
+        resp.append(buf, static_cast<size_t>(rn));
+    }
+    ::close(fd);
+    return resp;
+}
+
+void test_http_api_and_sse() {
+    const std::string db_path =
+        "/tmp/inspectord_http_test_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    inspectord::Storage writer;
+    CHECK(writer.open(db_path));
+
+    const auto raw = build_sample_payload(5001, "/practice/77");
+    inspector::TraceData trace;
+    CHECK(inspector::deserialize_trace(raw, trace));
+    const auto analysis = inspector::analyze_trace(trace);
+    const int64_t id = writer.insert_trace(trace, analysis, raw);
+    CHECK(id == 1);
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    CHECK(port > 0);
+
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    // 1. Health endpoint
+    const std::string health =
+        http_request_local(port, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(health.find("200 OK") != std::string::npos);
+    CHECK(health.find("\"traces\":1") != std::string::npos);
+
+    // 2. List traces with URI filter
+    const std::string list =
+        http_request_local(port, "GET /api/traces?uri=practice HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(list.find("200 OK") != std::string::npos);
+    CHECK(list.find("/practice/77") != std::string::npos);
+
+    // 2b. Verify very long URI, symbol name, and filename never truncate JSON output.
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(32));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const std::string long_file(400, 'f');
+        const std::string long_fn(300, 'n');
+        const std::string long_uri = "/" + std::string(600, 'u');
+        const uint32_t s = rt.intern_symbol(0x999, "App\\DeepNamespace", long_fn, long_file, 99, 0);
+        rt.on_func_begin(0x90, s, 0);
+        rt.on_func_end(0x90, 0);
+        rt.on_request_end();
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = 0;
+        hdr.pid = 5099;
+        hdr.duration_ns = rt.stats().last_request_duration_ns;
+        std::vector<uint8_t> long_raw;
+        CHECK(inspector::serialize_trace(hdr, "GET", long_uri, rt.symbols(), rt.buffer().view(), long_raw));
+        inspector::TraceData long_trace;
+        CHECK(inspector::deserialize_trace(long_raw, long_trace));
+        const int64_t lid = writer.insert_trace(long_trace, inspector::analyze_trace(long_trace), long_raw);
+        CHECK(lid == 2);
+        rt.shutdown();
+
+        const std::string long_detail = http_request_local(
+            port, "GET /api/traces/2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(long_detail.find("200 OK") != std::string::npos);
+        CHECK(long_detail.find(long_fn) != std::string::npos);
+        CHECK(long_detail.find(long_file) != std::string::npos);
+        CHECK(long_detail.find("\"incomplete\":false}]") != std::string::npos);
+
+        const std::string long_chrome = http_request_local(
+            port, "GET /api/traces/2/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(long_chrome.find("200 OK") != std::string::npos);
+        CHECK(long_chrome.find(long_file) != std::string::npos);
+        CHECK(long_chrome.find("]}\n") != std::string::npos);
+    }
+
+    // 3. Trace detail JSON (hotspots + call tree nodes + symbols)
+    const std::string detail =
+        http_request_local(port, "GET /api/traces/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(detail.find("200 OK") != std::string::npos);
+    CHECK(detail.find("App\\\\Ctrl::show") != std::string::npos);
+    CHECK(detail.find("\"nodes\":[") != std::string::npos);
+    CHECK(detail.find("\"hotspots\":[") != std::string::npos);
+
+    // 4. Chrome Trace export endpoint
+    const std::string chrome = http_request_local(
+        port, "GET /api/traces/1/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(chrome.find("200 OK") != std::string::npos);
+    CHECK(chrome.find("\"traceEvents\":[") != std::string::npos);
+
+    // 5. Missing trace returns 404
+    const std::string missing =
+        http_request_local(port, "GET /api/traces/999 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(missing.find("404 Not Found") != std::string::npos);
+
+    // 6. SSE stream receives live notification
+    const int sse_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(sse_fd >= 0);
+    struct timeval tv {};
+    tv.tv_sec = 2;
+    (void)::setsockopt(sse_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    CHECK(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    CHECK(::connect(sse_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+    const std::string sse_req = "GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    CHECK(::send(sse_fd, sse_req.data(), sse_req.size(), MSG_NOSIGNAL) ==
+          static_cast<ssize_t>(sse_req.size()));
+
+    std::string sse_buf;
+    char tmp[1024];
+    while (sse_buf.find(": connected") == std::string::npos) {
+        const ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), 0);
+        CHECK(n > 0);
+        sse_buf.append(tmp, static_cast<size_t>(n));
+    }
+
+    inspectord::StoredTraceSummary live_msg;
+    live_msg.id = 2;
+    live_msg.pid = 5002;
+    live_msg.method = "POST";
+    live_msg.uri = "/live/stream";
+    live_msg.total_calls = 5;
+    http.notify_trace(live_msg);
+
+    while (sse_buf.find("/live/stream") == std::string::npos) {
+        const ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), 0);
+        CHECK(n > 0);
+        sse_buf.append(tmp, static_cast<size_t>(n));
+    }
+    CHECK(sse_buf.find("event: trace") != std::string::npos);
+    ::close(sse_fd);
+
+    // 7. DELETE /api/traces clears DB
+    const std::string cleared =
+        http_request_local(port, "DELETE /api/traces HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cleared.find("200 OK") != std::string::npos);
+    CHECK(writer.count_traces() == 0);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    writer.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -266,6 +446,7 @@ int main() {
     test_server_concurrent_ingest();
     test_socket_ownership_prevents_hijack();
     test_backpressure_stalled_receiver();
+    test_http_api_and_sse();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

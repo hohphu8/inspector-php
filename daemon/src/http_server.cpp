@@ -1,0 +1,856 @@
+#include "inspectord/http_server.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string_view>
+
+#include "inspector/analyzer.hpp"
+#include "inspector/clock.hpp"
+#include "inspector/event.hpp"
+#include "inspector/trace_format.hpp"
+
+namespace inspectord {
+
+namespace {
+
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (const unsigned char c : s) {
+        switch (c) {
+            case '"':
+                out.append("\\\"");
+                break;
+            case '\\':
+                out.append("\\\\");
+                break;
+            case '\b':
+                out.append("\\b");
+                break;
+            case '\f':
+                out.append("\\f");
+                break;
+            case '\n':
+                out.append("\\n");
+                break;
+            case '\r':
+                out.append("\\r");
+                break;
+            case '\t':
+                out.append("\\t");
+                break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out.append(buf);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+const char* mode_str(uint8_t mode) noexcept {
+    if (mode == 1) {
+        return "deep";
+    }
+    if (mode == 2) {
+        return "observer_only";
+    }
+    return "always_on";
+}
+
+void append_json_string(std::string& out, std::string_view s) {
+    out.push_back('"');
+    out.append(json_escape(s));
+    out.push_back('"');
+}
+
+void append_json_double(std::string& out, double v) {
+    char num[64];
+    const int n = std::snprintf(num, sizeof(num), "%.3f", v);
+    if (n > 0) {
+        out.append(num, static_cast<size_t>(n));
+    }
+}
+
+std::string summary_to_json(const StoredTraceSummary& t) {
+    std::string out;
+    out.reserve(256 + t.method.size() + t.uri.size() + t.top_symbol.size());
+    out.append("{\"id\":");
+    out.append(std::to_string(t.id));
+    out.append(",\"pid\":");
+    out.append(std::to_string(t.pid));
+    out.append(",\"mode\":");
+    append_json_string(out, mode_str(t.mode));
+    out.append(",\"flags\":");
+    out.append(std::to_string(static_cast<unsigned>(t.flags)));
+    out.append(",\"method\":");
+    append_json_string(out, t.method);
+    out.append(",\"uri\":");
+    append_json_string(out, t.uri);
+    out.append(",\"wall_start_ns\":");
+    out.append(std::to_string(t.wall_start_ns));
+    out.append(",\"duration_ns\":");
+    out.append(std::to_string(t.duration_ns));
+    out.append(",\"peak_memory_bytes\":");
+    out.append(std::to_string(t.peak_memory_bytes));
+    out.append(",\"symbol_count\":");
+    out.append(std::to_string(t.symbol_count));
+    out.append(",\"event_count\":");
+    out.append(std::to_string(t.event_count));
+    out.append(",\"dropped_events\":");
+    out.append(std::to_string(t.dropped_events));
+    out.append(",\"total_calls\":");
+    out.append(std::to_string(t.total_calls));
+    out.append(",\"balanced\":");
+    out.append(t.balanced ? "true" : "false");
+    out.append(",\"incomplete\":");
+    out.append(t.incomplete ? "true" : "false");
+    out.append(",\"fiber_switches\":");
+    out.append(std::to_string(t.fiber_switches));
+    out.append(",\"top_symbol\":");
+    append_json_string(out, t.top_symbol);
+    out.append(",\"top_self_ns\":");
+    out.append(std::to_string(t.top_self_ns));
+    out.push_back('}');
+    return out;
+}
+
+std::string url_decode(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '+') {
+            out.push_back(' ');
+        } else if (in[i] == '%' && i + 2 < in.size()) {
+            auto hex_val = [](char ch) -> int {
+                if (ch >= '0' && ch <= '9') return ch - '0';
+                if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+                if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+                return -1;
+            };
+            const int hi = hex_val(in[i + 1]);
+            const int lo = hex_val(in[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+            out.push_back(in[i]);
+        } else {
+            out.push_back(in[i]);
+        }
+    }
+    return out;
+}
+
+std::string get_query_param(std::string_view query, std::string_view key) {
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        if (amp == std::string_view::npos) {
+            amp = query.size();
+        }
+        const std::string_view pair = query.substr(pos, amp - pos);
+        const size_t eq = pair.find('=');
+        if (eq != std::string_view::npos && pair.substr(0, eq) == key) {
+            return url_decode(pair.substr(eq + 1));
+        }
+        pos = (amp < query.size()) ? (amp + 1) : query.size();
+    }
+    return {};
+}
+
+bool send_all(int fd, const char* data, size_t len) noexcept {
+    size_t sent = 0;
+    while (sent < len) {
+        const ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+void send_http_response(int fd,
+                        int status_code,
+                        const char* status_text,
+                        const char* content_type,
+                        std::string_view body,
+                        const char* extra_headers = nullptr) {
+    char hdr[512];
+    const int n = std::snprintf(
+        hdr,
+        sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n"
+        "%s"
+        "\r\n",
+        status_code,
+        status_text,
+        content_type,
+        body.size(),
+        extra_headers != nullptr ? extra_headers : "");
+    if (n > 0) {
+        (void)send_all(fd, hdr, static_cast<size_t>(n));
+    }
+    if (!body.empty()) {
+        (void)send_all(fd, body.data(), body.size());
+    }
+}
+
+bool read_file_bytes(const std::string& path, std::string& out) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    out = oss.str();
+    return true;
+}
+
+const inspector::Symbol* find_symbol(const inspector::TraceData& data, uint32_t id) noexcept {
+    if (id == 0 || id > data.symbols.size()) {
+        return nullptr;
+    }
+    if (data.symbols[id - 1].id == id) {
+        return &data.symbols[id - 1];
+    }
+    for (const auto& sym : data.symbols) {
+        if (sym.id == id) {
+            return &sym;
+        }
+    }
+    return nullptr;
+}
+
+std::string build_trace_detail_json(const StoredTraceSummary& summary,
+                                    const inspector::TraceData& trace,
+                                    const inspector::AnalysisResult& analysis) {
+    std::string out;
+    out.reserve(4096 + analysis.nodes.size() * 128);
+
+    out.append("{\"summary\":");
+    out.append(summary_to_json(summary));
+
+    out.append(",\"analysis\":{");
+    {
+        char buf[256];
+        std::snprintf(buf,
+                      sizeof(buf),
+                      "\"balanced\":%s,\"incomplete\":%s,\"unclosed_frames\":%" PRIu32
+                      ",\"mismatched_ends\":%" PRIu32 ",\"fiber_switches\":%" PRIu32
+                      ",\"total_calls\":%" PRIu64 ",\"last_observed_ns\":%" PRIu64
+                      ",\"unobserved_tail_ns\":%" PRIu64,
+                      analysis.balanced ? "true" : "false",
+                      analysis.incomplete ? "true" : "false",
+                      analysis.unclosed_frames,
+                      analysis.mismatched_ends,
+                      analysis.fiber_switches,
+                      analysis.total_calls,
+                      analysis.last_observed_ns,
+                      analysis.unobserved_tail_ns);
+        out.append(buf);
+    }
+    out.append("},\"symbols\":{");
+
+    for (size_t i = 0; i < trace.symbols.size(); ++i) {
+        const auto& sym = trace.symbols[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        char idbuf[32];
+        std::snprintf(idbuf, sizeof(idbuf), "\"%" PRIu32 "\":", sym.id);
+        out.append(idbuf);
+        out.append("{\"name\":\"");
+        out.append(json_escape(sym.name));
+        out.append("\",\"filename\":\"");
+        out.append(json_escape(sym.filename));
+        char tail[96];
+        std::snprintf(tail, sizeof(tail), "\",\"line\":%" PRIu32 ",\"flags\":%u}", sym.line, sym.flags);
+        out.append(tail);
+    }
+
+    out.append("},\"hotspots\":[");
+    for (size_t i = 0; i < analysis.hotspots.size(); ++i) {
+        const auto& hs = analysis.hotspots[i];
+        const auto* sym = find_symbol(trace, hs.symbol_id);
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"symbol_id\":");
+        out.append(std::to_string(hs.symbol_id));
+        out.append(",\"name\":");
+        append_json_string(out, sym != nullptr ? std::string_view(sym->name) : std::string_view{});
+        out.append(",\"filename\":");
+        append_json_string(out,
+                           sym != nullptr ? std::string_view(sym->filename) : std::string_view{});
+        out.append(",\"line\":");
+        out.append(std::to_string(sym != nullptr ? sym->line : 0));
+        out.append(",\"call_count\":");
+        out.append(std::to_string(hs.call_count));
+        out.append(",\"recursive_calls\":");
+        out.append(std::to_string(hs.recursive_calls));
+        out.append(",\"unwound_calls\":");
+        out.append(std::to_string(hs.unwound_calls));
+        out.append(",\"unclosed_calls\":");
+        out.append(std::to_string(hs.unclosed_calls));
+        out.append(",\"wall_ns\":");
+        out.append(std::to_string(hs.wall_ns));
+        out.append(",\"active_ns\":");
+        out.append(std::to_string(hs.active_ns));
+        out.append(",\"suspended_ns\":");
+        out.append(std::to_string(hs.suspended_ns));
+        out.append(",\"unobserved_ns\":");
+        out.append(std::to_string(hs.unobserved_ns));
+        out.append(",\"observed_self_ns\":");
+        out.append(std::to_string(hs.observed_self_ns));
+        out.append(",\"max_wall_ns\":");
+        out.append(std::to_string(hs.max_wall_ns));
+        out.append(",\"incomplete\":");
+        out.append(hs.incomplete ? "true" : "false");
+        out.push_back('}');
+    }
+
+    out.append("],\"root_nodes\":[");
+    for (size_t i = 0; i < analysis.root_nodes.size(); ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append(std::to_string(analysis.root_nodes[i]));
+    }
+
+    out.append("],\"nodes\":[");
+    for (size_t i = 0; i < analysis.nodes.size(); ++i) {
+        const auto& node = analysis.nodes[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        char buf[384];
+        std::snprintf(
+            buf,
+            sizeof(buf),
+            "{\"id\":%" PRIu32 ",\"parent_id\":%" PRId64 ",\"symbol_id\":%" PRIu32
+            ",\"fiber_id\":%" PRIu32 ",\"depth\":%u,\"flags\":%u,\"recursive\":%s"
+            ",\"unclosed\":%s,\"start_ns\":%" PRIu64 ",\"end_ns\":%" PRIu64
+            ",\"wall_ns\":%" PRIu64 ",\"active_ns\":%" PRIu64 ",\"suspended_ns\":%" PRIu64
+            ",\"unobserved_ns\":%" PRIu64 ",\"observed_self_ns\":%" PRIu64 ",\"children\":[",
+            node.node_id,
+            node.parent_id == inspector::kNoParent ? int64_t{-1}
+                                                   : static_cast<int64_t>(node.parent_id),
+            node.symbol_id,
+            node.fiber_id,
+            static_cast<unsigned>(node.depth),
+            static_cast<unsigned>(node.flags),
+            node.recursive ? "true" : "false",
+            node.unclosed ? "true" : "false",
+            node.start_ns,
+            node.end_ns,
+            node.wall_ns,
+            node.active_ns,
+            node.suspended_ns,
+            node.unobserved_ns,
+            node.observed_self_ns);
+        out.append(buf);
+        for (size_t c = 0; c < node.children.size(); ++c) {
+            if (c > 0) {
+                out.push_back(',');
+            }
+            out.append(std::to_string(node.children[c]));
+        }
+        out.append("]}");
+    }
+
+    out.append("]}");
+    return out;
+}
+
+std::string build_chrome_trace_json(const inspector::TraceData& trace,
+                                    const inspector::AnalysisResult& analysis) {
+    std::string out;
+    out.reserve(256 + analysis.nodes.size() * 180);
+    out.append("{\"traceEvents\":[\n");
+    for (size_t i = 0; i < analysis.nodes.size(); ++i) {
+        const auto& node = analysis.nodes[i];
+        const auto* sym = find_symbol(trace, node.symbol_id);
+        const std::string_view name =
+            (sym != nullptr) ? std::string_view(sym->name) : std::string_view("<unknown>");
+        const std::string_view file =
+            (sym != nullptr) ? std::string_view(sym->filename) : std::string_view{};
+        const uint32_t line = (sym != nullptr) ? sym->line : 0;
+
+        out.append("  {\"name\":");
+        append_json_string(out, name);
+        out.append(",\"cat\":\"php\",\"ph\":\"X\",\"ts\":");
+        append_json_double(out, static_cast<double>(node.start_ns) / 1'000.0);
+        out.append(",\"dur\":");
+        append_json_double(out, static_cast<double>(node.wall_ns) / 1'000.0);
+        out.append(",\"pid\":");
+        out.append(std::to_string(trace.header.pid));
+        out.append(",\"tid\":");
+        out.append(std::to_string(node.fiber_id));
+        out.append(",\"args\":{\"file\":");
+        append_json_string(out, file);
+        out.append(",\"line\":");
+        out.append(std::to_string(line));
+        out.append(",\"active_us\":");
+        append_json_double(out, static_cast<double>(node.active_ns) / 1'000.0);
+        out.append(",\"suspended_us\":");
+        append_json_double(out, static_cast<double>(node.suspended_ns) / 1'000.0);
+        out.append(",\"unobserved_us\":");
+        append_json_double(out, static_cast<double>(node.unobserved_ns) / 1'000.0);
+        out.append(",\"self_us\":");
+        append_json_double(out, static_cast<double>(node.observed_self_ns) / 1'000.0);
+        out.append("}}");
+        if (i + 1 < analysis.nodes.size()) {
+            out.push_back(',');
+        }
+        out.push_back('\n');
+    }
+    out.append("]}\n");
+    return out;
+}
+
+}  // namespace
+
+HttpServer::~HttpServer() {
+    stop();
+}
+
+bool HttpServer::start(const std::string& host,
+                       uint16_t port,
+                       const std::string& db_path,
+                       const std::string& ui_dir) {
+    stop();
+
+    if (!storage_.open(db_path)) {
+        return false;
+    }
+
+    wakeup_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wakeup_fd_ < 0) {
+        stop();
+        return false;
+    }
+
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (listen_fd_ < 0) {
+        stop();
+        return false;
+    }
+
+    int opt = 1;
+    (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (host.empty() || host == "0.0.0.0") {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+        std::fprintf(stderr, "inspectord: invalid HTTP bind host: %s\n", host.c_str());
+        stop();
+        return false;
+    }
+
+    if (::bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        std::fprintf(stderr,
+                     "inspectord: HTTP bind(%s:%u) failed: %s\n",
+                     host.c_str(),
+                     static_cast<unsigned>(port),
+                     std::strerror(errno));
+        stop();
+        return false;
+    }
+
+    struct sockaddr_in bound {};
+    socklen_t bound_len = sizeof(bound);
+    if (::getsockname(listen_fd_, reinterpret_cast<struct sockaddr*>(&bound), &bound_len) == 0) {
+        bound_port_ = ntohs(bound.sin_port);
+    } else {
+        bound_port_ = port;
+    }
+
+    if (::listen(listen_fd_, 64) != 0) {
+        std::fprintf(stderr, "inspectord: HTTP listen() failed: %s\n", std::strerror(errno));
+        stop();
+        return false;
+    }
+
+    ui_dir_ = ui_dir;
+    return true;
+}
+
+void HttpServer::stop() noexcept {
+    for (const int fd : sse_clients_) {
+        ::close(fd);
+    }
+    sse_clients_.clear();
+
+    if (listen_fd_ >= 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+    if (wakeup_fd_ >= 0) {
+        ::close(wakeup_fd_);
+        wakeup_fd_ = -1;
+    }
+    bound_port_ = 0;
+    storage_.close();
+}
+
+void HttpServer::wakeup() noexcept {
+    if (wakeup_fd_ >= 0) {
+        const uint64_t one = 1;
+        const ssize_t rc = ::write(wakeup_fd_, &one, sizeof(one));
+        (void)rc;
+    }
+}
+
+void HttpServer::notify_trace(const StoredTraceSummary& summary) {
+    std::string msg = "event: trace\ndata: " + summary_to_json(summary) + "\n\n";
+    {
+        std::lock_guard<std::mutex> lock(sse_mu_);
+        if (pending_sse_.size() >= kMaxPendingEvents) {
+            pending_sse_.pop_front();
+        }
+        pending_sse_.push_back(std::move(msg));
+    }
+    wakeup();
+}
+
+void HttpServer::broadcast_pending_sse() {
+    std::deque<std::string> batch;
+    {
+        std::lock_guard<std::mutex> lock(sse_mu_);
+        batch.swap(pending_sse_);
+    }
+    if (batch.empty() || sse_clients_.empty()) {
+        return;
+    }
+
+    std::string combined;
+    for (const auto& msg : batch) {
+        combined.append(msg);
+    }
+
+    auto it = sse_clients_.begin();
+    while (it != sse_clients_.end()) {
+        const int fd = *it;
+        const ssize_t n =
+            ::send(fd, combined.data(), combined.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 || static_cast<size_t>(n) != combined.size()) {
+            ::close(fd);
+            it = sse_clients_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void HttpServer::send_sse_keepalive() {
+    if (sse_clients_.empty()) {
+        return;
+    }
+    constexpr const char kPing[] = ": ping\n\n";
+    auto it = sse_clients_.begin();
+    while (it != sse_clients_.end()) {
+        const int fd = *it;
+        const ssize_t n = ::send(fd, kPing, sizeof(kPing) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) {
+            ::close(fd);
+            it = sse_clients_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void HttpServer::handle_http_client(int fd) {
+    struct timeval tv {};
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    std::string req;
+    req.reserve(1024);
+    char buf[2048];
+    while (req.size() < kMaxHttpRequestBytes) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            break;
+        }
+        req.append(buf, static_cast<size_t>(n));
+        if (req.find("\r\n\r\n") != std::string::npos || req.find("\n\n") != std::string::npos) {
+            break;
+        }
+    }
+
+    const size_t line_end = req.find('\n');
+    if (line_end == std::string::npos) {
+        ::close(fd);
+        return;
+    }
+
+    std::string_view req_line(req.data(), line_end);
+    if (!req_line.empty() && req_line.back() == '\r') {
+        req_line.remove_suffix(1);
+    }
+
+    const size_t sp1 = req_line.find(' ');
+    if (sp1 == std::string_view::npos) {
+        send_http_response(fd, 400, "Bad Request", "application/json", "{\"error\":\"bad request\"}");
+        ::close(fd);
+        return;
+    }
+    const size_t sp2 = req_line.find(' ', sp1 + 1);
+    const std::string_view method = req_line.substr(0, sp1);
+    const std::string_view target =
+        (sp2 == std::string_view::npos) ? req_line.substr(sp1 + 1)
+                                        : req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+
+    const size_t qpos = target.find('?');
+    const std::string_view path = (qpos == std::string_view::npos) ? target : target.substr(0, qpos);
+    const std::string_view query =
+        (qpos == std::string_view::npos) ? std::string_view{} : target.substr(qpos + 1);
+
+    // Server-Sent Events stream for realtime request notifications.
+    if (method == "GET" && path == "/api/events") {
+        if (sse_clients_.size() >= kMaxSseClients) {
+            send_http_response(
+                fd, 503, "Service Unavailable", "application/json", "{\"error\":\"too many streams\"}");
+            ::close(fd);
+            return;
+        }
+        constexpr const char kSseHeader[] =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Connection: keep-alive\r\n"
+            "\r\n"
+            ": connected\n\n";
+        if (send_all(fd, kSseHeader, sizeof(kSseHeader) - 1)) {
+            sse_clients_.push_back(fd);
+            return;  // Keep fd open in sse_clients_
+        }
+        ::close(fd);
+        return;
+    }
+
+    if (method == "GET" && path == "/api/health") {
+        const int64_t count = storage_.count_traces();
+        char body[128];
+        std::snprintf(body, sizeof(body), "{\"status\":\"ok\",\"traces\":%" PRId64 "}", count);
+        send_http_response(fd, 200, "OK", "application/json", body);
+        ::close(fd);
+        return;
+    }
+
+    if (method == "DELETE" && path == "/api/traces") {
+        if (storage_.clear_traces()) {
+            send_http_response(fd, 200, "OK", "application/json", "{\"cleared\":true}");
+        } else {
+            send_http_response(
+                fd, 500, "Internal Server Error", "application/json", "{\"error\":\"clear failed\"}");
+        }
+        ::close(fd);
+        return;
+    }
+
+    if (method == "GET" && path == "/api/traces") {
+        size_t limit = 50;
+        const std::string limit_s = get_query_param(query, "limit");
+        if (!limit_s.empty()) {
+            const unsigned long v = std::strtoul(limit_s.c_str(), nullptr, 10);
+            if (v > 0 && v <= 500) {
+                limit = static_cast<size_t>(v);
+            }
+        }
+        int64_t after_id = 0;
+        const std::string after_s = get_query_param(query, "after_id");
+        if (!after_s.empty()) {
+            after_id = std::strtoll(after_s.c_str(), nullptr, 10);
+        }
+        const std::string uri_filter = get_query_param(query, "uri");
+
+        const auto traces = storage_.list_traces(limit, uri_filter, after_id);
+        std::string body = "{\"traces\":[";
+        for (size_t i = 0; i < traces.size(); ++i) {
+            if (i > 0) {
+                body.push_back(',');
+            }
+            body.append(summary_to_json(traces[i]));
+        }
+        body.append("]}");
+        send_http_response(fd, 200, "OK", "application/json", body);
+        ::close(fd);
+        return;
+    }
+
+    if (method == "GET" && path.starts_with("/api/traces/")) {
+        const std::string_view rest = path.substr(12);
+        const size_t slash = rest.find('/');
+        const std::string_view id_part =
+            (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+        const std::string_view sub_part =
+            (slash == std::string_view::npos) ? std::string_view{} : rest.substr(slash);
+
+        if (id_part.empty()) {
+            send_http_response(fd, 400, "Bad Request", "application/json", "{\"error\":\"missing id\"}");
+            ::close(fd);
+            return;
+        }
+        char* endp = nullptr;
+        const std::string id_str(id_part);
+        const int64_t trace_id = std::strtoll(id_str.c_str(), &endp, 10);
+        if (endp == nullptr || *endp != '\0' || trace_id <= 0) {
+            send_http_response(fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid id\"}");
+            ::close(fd);
+            return;
+        }
+
+        StoredTraceSummary summary;
+        std::vector<uint8_t> raw;
+        if (!storage_.get_trace_summary(trace_id, summary) || !storage_.get_trace_blob(trace_id, raw)) {
+            send_http_response(fd, 404, "Not Found", "application/json", "{\"error\":\"trace not found\"}");
+            ::close(fd);
+            return;
+        }
+
+        inspector::TraceData trace;
+        if (!inspector::deserialize_trace(raw, trace)) {
+            send_http_response(
+                fd, 500, "Internal Server Error", "application/json", "{\"error\":\"corrupt trace\"}");
+            ::close(fd);
+            return;
+        }
+        const inspector::AnalysisResult analysis = inspector::analyze_trace(trace);
+
+        if (sub_part.empty()) {
+            const std::string body = build_trace_detail_json(summary, trace, analysis);
+            send_http_response(fd, 200, "OK", "application/json", body);
+            ::close(fd);
+            return;
+        }
+        if (sub_part == "/chrome-trace") {
+            const std::string body = build_chrome_trace_json(trace, analysis);
+            char disp[128];
+            std::snprintf(disp,
+                          sizeof(disp),
+                          "Content-Disposition: attachment; filename=\"trace-%" PRId64 ".json\"\r\n",
+                          trace_id);
+            send_http_response(fd, 200, "OK", "application/json", body, disp);
+            ::close(fd);
+            return;
+        }
+    }
+
+    // Strict allowlisted static UI assets.
+    if (method == "GET" && (path == "/" || path == "/index.html" || path == "/app.js" || path == "/style.css")) {
+        const char* rel = "index.html";
+        const char* mime = "text/html; charset=utf-8";
+        if (path == "/app.js") {
+            rel = "app.js";
+            mime = "application/javascript; charset=utf-8";
+        } else if (path == "/style.css") {
+            rel = "style.css";
+            mime = "text/css; charset=utf-8";
+        }
+
+        std::string content;
+        if (!ui_dir_.empty() && read_file_bytes(ui_dir_ + "/" + rel, content)) {
+            send_http_response(fd, 200, "OK", mime, content);
+        } else if (std::strcmp(rel, "index.html") == 0) {
+            constexpr const char kFallback[] =
+                "<!doctype html><html><body><h1>inspector-php</h1>"
+                "<p>UI directory not found. Pass --ui-dir &lt;path-to-ui&gt; or query /api/traces.</p>"
+                "</body></html>";
+            send_http_response(fd, 200, "OK", mime, kFallback);
+        } else {
+            send_http_response(fd, 404, "Not Found", "text/plain", "not found");
+        }
+        ::close(fd);
+        return;
+    }
+
+    send_http_response(fd, 404, "Not Found", "application/json", "{\"error\":\"not found\"}");
+    ::close(fd);
+}
+
+void HttpServer::run(std::atomic<bool>& stop_flag) {
+    uint64_t last_ping_ns = inspector::monotonic_now_ns();
+
+    while (!stop_flag.load(std::memory_order_relaxed)) {
+        struct pollfd pfds[2];
+        pfds[0].fd = listen_fd_;
+        pfds[0].events = POLLIN;
+        pfds[1].fd = wakeup_fd_;
+        pfds[1].events = POLLIN;
+
+        const int rc = ::poll(pfds, 2, 200);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        if ((pfds[1].revents & POLLIN) != 0) {
+            uint64_t val = 0;
+            while (::read(wakeup_fd_, &val, sizeof(val)) > 0) {
+            }
+            broadcast_pending_sse();
+        }
+
+        if ((pfds[0].revents & POLLIN) != 0) {
+            while (true) {
+                const int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+                if (cfd < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                handle_http_client(cfd);
+            }
+        }
+
+        const uint64_t now = inspector::monotonic_now_ns();
+        if (now - last_ping_ns >= 15'000'000'000ULL) {
+            send_sse_keepalive();
+            last_ping_ns = now;
+        }
+    }
+}
+
+}  // namespace inspectord

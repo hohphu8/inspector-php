@@ -34,6 +34,24 @@ struct StoredTraceSummary {
     uint64_t top_self_ns = 0;
 };
 
+struct StoredFunctionRow {
+    uint32_t symbol_id = 0;
+    std::string name;
+    std::string filename;
+    uint32_t line = 0;
+    uint64_t call_count = 0;
+    uint64_t recursive_calls = 0;
+    uint64_t unwound_calls = 0;
+    uint64_t unclosed_calls = 0;
+    uint64_t wall_ns = 0;
+    uint64_t active_ns = 0;
+    uint64_t suspended_ns = 0;
+    uint64_t unobserved_ns = 0;
+    uint64_t observed_self_ns = 0;
+    uint64_t max_wall_ns = 0;
+    bool incomplete = false;
+};
+
 struct PendingTrace {
     inspector::TraceData trace;
     inspector::AnalysisResult analysis;
@@ -60,10 +78,14 @@ public:
     // multi-worker throughput. Returns inserted trace IDs (empty on failure).
     std::vector<int64_t> insert_traces_batch(const std::vector<PendingTrace>& batch);
 
-    [[nodiscard]] std::vector<StoredTraceSummary> list_traces(size_t limit = 50) const;
+    [[nodiscard]] std::vector<StoredTraceSummary> list_traces(
+        size_t limit = 50, std::string_view uri_filter = {}, int64_t after_id = 0) const;
+    [[nodiscard]] bool get_trace_summary(int64_t trace_id, StoredTraceSummary& out) const;
+    [[nodiscard]] std::vector<StoredFunctionRow> list_functions(int64_t trace_id) const;
     [[nodiscard]] bool get_trace_blob(int64_t trace_id, std::vector<uint8_t>& out) const;
     [[nodiscard]] int64_t count_traces() const;
     [[nodiscard]] int64_t count_functions(int64_t trace_id) const;
+    bool clear_traces();
 
 private:
     bool exec_sql(const char* sql) const;

@@ -2,6 +2,7 @@ find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(inspectord_lib STATIC
+    src/http_server.cpp
     src/server.cpp
     src/storage.cpp
 )

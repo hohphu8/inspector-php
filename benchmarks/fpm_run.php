@@ -100,7 +100,7 @@ function waitForTraceCount(string $db, int $expected, int $timeoutMs = 5000): in
  */
 function startDaemon(string $daemonBin, string $sock, string $db): array {
     // Use array argv to bypass /bin/sh so PID and signals target inspectord directly.
-    $argv = [$daemonBin, '--socket', $sock, '--db', $db, '--quiet'];
+    $argv = [$daemonBin, '--socket', $sock, '--db', $db, '--no-http', '--quiet'];
     $proc = proc_open($argv, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
     if (!is_resource($proc)) {
         throw new RuntimeException("Failed to start inspectord");

@@ -282,7 +282,39 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
     return ids;
 }
 
-std::vector<StoredTraceSummary> Storage::list_traces(size_t limit) const {
+namespace {
+
+StoredTraceSummary read_summary_row(sqlite3_stmt* s) {
+    StoredTraceSummary row;
+    row.id = sqlite3_column_int64(s, 0);
+    row.pid = static_cast<uint32_t>(sqlite3_column_int64(s, 1));
+    row.mode = static_cast<uint8_t>(sqlite3_column_int(s, 2));
+    row.flags = static_cast<uint8_t>(sqlite3_column_int(s, 3));
+    const auto* method = reinterpret_cast<const char*>(sqlite3_column_text(s, 4));
+    const auto* uri = reinterpret_cast<const char*>(sqlite3_column_text(s, 5));
+    row.method = method != nullptr ? method : "";
+    row.uri = uri != nullptr ? uri : "";
+    row.wall_start_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 6));
+    row.duration_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 7));
+    row.peak_memory_bytes = static_cast<uint64_t>(sqlite3_column_int64(s, 8));
+    row.symbol_count = static_cast<uint32_t>(sqlite3_column_int64(s, 9));
+    row.event_count = static_cast<uint32_t>(sqlite3_column_int64(s, 10));
+    row.dropped_events = static_cast<uint64_t>(sqlite3_column_int64(s, 11));
+    row.total_calls = static_cast<uint64_t>(sqlite3_column_int64(s, 12));
+    row.balanced = sqlite3_column_int(s, 13) != 0;
+    row.incomplete = sqlite3_column_int(s, 14) != 0;
+    row.fiber_switches = static_cast<uint32_t>(sqlite3_column_int64(s, 15));
+    const auto* top_sym = reinterpret_cast<const char*>(sqlite3_column_text(s, 16));
+    row.top_symbol = top_sym != nullptr ? top_sym : "";
+    row.top_self_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 17));
+    return row;
+}
+
+}  // namespace
+
+std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
+                                                     std::string_view uri_filter,
+                                                     int64_t after_id) const {
     std::vector<StoredTraceSummary> out;
     if (db_ == nullptr) {
         return out;
@@ -292,7 +324,10 @@ std::vector<StoredTraceSummary> Storage::list_traces(size_t limit) const {
         "SELECT id, pid, mode, flags, method, uri, wall_start_ns, duration_ns, "
         "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
         "balanced, incomplete, fiber_switches, top_symbol, top_self_ns "
-        "FROM traces ORDER BY id DESC LIMIT ?1;";
+        "FROM traces "
+        "WHERE (?2 = '' OR instr(lower(uri), lower(?2)) > 0) "
+        "  AND (?3 <= 0 OR id > ?3) "
+        "ORDER BY id DESC LIMIT ?1;";
 
     StmtGuard stmt;
     if (sqlite3_prepare_v2(db_, kListSql, -1, stmt.put(), nullptr) != SQLITE_OK) {
@@ -301,34 +336,92 @@ std::vector<StoredTraceSummary> Storage::list_traces(size_t limit) const {
 
     sqlite3_stmt* s = stmt.get();
     sqlite3_bind_int64(s, 1, static_cast<sqlite3_int64>(limit));
+    sqlite3_bind_text(s,
+                      2,
+                      uri_filter.empty() ? "" : uri_filter.data(),
+                      static_cast<int>(uri_filter.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(s, 3, after_id);
 
     while (sqlite3_step(s) == SQLITE_ROW) {
-        StoredTraceSummary row;
-        row.id = sqlite3_column_int64(s, 0);
-        row.pid = static_cast<uint32_t>(sqlite3_column_int64(s, 1));
-        row.mode = static_cast<uint8_t>(sqlite3_column_int(s, 2));
-        row.flags = static_cast<uint8_t>(sqlite3_column_int(s, 3));
-        const auto* method = reinterpret_cast<const char*>(sqlite3_column_text(s, 4));
-        const auto* uri = reinterpret_cast<const char*>(sqlite3_column_text(s, 5));
-        row.method = method != nullptr ? method : "";
-        row.uri = uri != nullptr ? uri : "";
-        row.wall_start_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 6));
-        row.duration_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 7));
-        row.peak_memory_bytes = static_cast<uint64_t>(sqlite3_column_int64(s, 8));
-        row.symbol_count = static_cast<uint32_t>(sqlite3_column_int64(s, 9));
-        row.event_count = static_cast<uint32_t>(sqlite3_column_int64(s, 10));
-        row.dropped_events = static_cast<uint64_t>(sqlite3_column_int64(s, 11));
-        row.total_calls = static_cast<uint64_t>(sqlite3_column_int64(s, 12));
-        row.balanced = sqlite3_column_int(s, 13) != 0;
-        row.incomplete = sqlite3_column_int(s, 14) != 0;
-        row.fiber_switches = static_cast<uint32_t>(sqlite3_column_int64(s, 15));
-        const auto* top_sym = reinterpret_cast<const char*>(sqlite3_column_text(s, 16));
-        row.top_symbol = top_sym != nullptr ? top_sym : "";
-        row.top_self_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 17));
-        out.push_back(std::move(row));
+        out.push_back(read_summary_row(s));
     }
 
     return out;
+}
+
+bool Storage::get_trace_summary(int64_t trace_id, StoredTraceSummary& out) const {
+    if (db_ == nullptr) {
+        return false;
+    }
+
+    constexpr const char* kOneSql =
+        "SELECT id, pid, mode, flags, method, uri, wall_start_ns, duration_ns, "
+        "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
+        "balanced, incomplete, fiber_switches, top_symbol, top_self_ns "
+        "FROM traces WHERE id = ?1;";
+
+    StmtGuard stmt;
+    if (sqlite3_prepare_v2(db_, kOneSql, -1, stmt.put(), nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt.get(), 1, trace_id);
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+        return false;
+    }
+    out = read_summary_row(stmt.get());
+    return true;
+}
+
+std::vector<StoredFunctionRow> Storage::list_functions(int64_t trace_id) const {
+    std::vector<StoredFunctionRow> out;
+    if (db_ == nullptr) {
+        return out;
+    }
+
+    constexpr const char* kFnSql =
+        "SELECT symbol_id, name, filename, line, call_count, recursive_calls, "
+        "unwound_calls, unclosed_calls, wall_ns, active_ns, suspended_ns, "
+        "unobserved_ns, observed_self_ns, max_wall_ns, incomplete "
+        "FROM trace_functions WHERE trace_id = ?1 "
+        "ORDER BY observed_self_ns DESC, active_ns DESC;";
+
+    StmtGuard stmt;
+    if (sqlite3_prepare_v2(db_, kFnSql, -1, stmt.put(), nullptr) != SQLITE_OK) {
+        return out;
+    }
+    sqlite3_bind_int64(stmt.get(), 1, trace_id);
+
+    sqlite3_stmt* s = stmt.get();
+    while (sqlite3_step(s) == SQLITE_ROW) {
+        StoredFunctionRow row;
+        row.symbol_id = static_cast<uint32_t>(sqlite3_column_int64(s, 0));
+        const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(s, 1));
+        const auto* filename = reinterpret_cast<const char*>(sqlite3_column_text(s, 2));
+        row.name = name != nullptr ? name : "";
+        row.filename = filename != nullptr ? filename : "";
+        row.line = static_cast<uint32_t>(sqlite3_column_int64(s, 3));
+        row.call_count = static_cast<uint64_t>(sqlite3_column_int64(s, 4));
+        row.recursive_calls = static_cast<uint64_t>(sqlite3_column_int64(s, 5));
+        row.unwound_calls = static_cast<uint64_t>(sqlite3_column_int64(s, 6));
+        row.unclosed_calls = static_cast<uint64_t>(sqlite3_column_int64(s, 7));
+        row.wall_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 8));
+        row.active_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 9));
+        row.suspended_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 10));
+        row.unobserved_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 11));
+        row.observed_self_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 12));
+        row.max_wall_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 13));
+        row.incomplete = sqlite3_column_int(s, 14) != 0;
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+bool Storage::clear_traces() {
+    if (db_ == nullptr) {
+        return false;
+    }
+    return exec_sql("DELETE FROM traces;");
 }
 
 bool Storage::get_trace_blob(int64_t trace_id, std::vector<uint8_t>& out) const {
