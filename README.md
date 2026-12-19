@@ -34,7 +34,9 @@ make test-core       # Run C++ unit tests
 make test-core-asan  # Run C++ unit tests with ASan and UBSan
 make ext             # Build ext/modules/inspector.so
 make test-ext        # Run PHPT test suite
+make test-fpm        # Run CK07 multi-worker PHP-FPM integrity and backpressure tests
 make bench           # Run C++ core microbenchmarks and PHP overhead benchmarks
+make bench-fpm       # Run CK07 PHP-FPM + OPcache multi-worker verification and benchmarks
 ```
 
 Load the extension manually:
@@ -63,3 +65,4 @@ php8.4 -d extension=ext/modules/inspector.so -d inspector.enabled=1 -r 'var_dump
 - [CK04](docs/ck04.md): Fork PID fix, closure/generator/fiber correctness, call tree analyzer, and CLI views
 - [CK05](docs/ck05.md): Overhead benchmarks across 6 configurations and hot-path bridge optimization
 - [CK06](docs/ck06.md): Non-blocking Unix domain socket transport, epoll `inspectord`, and SQLite storage
+- [CK07](docs/ck07.md): Multi-worker PHP-FPM + OPcache integrity, backpressure, batched SQLite ingest, and 1/4/8/16 worker benchmarks

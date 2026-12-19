@@ -4,7 +4,7 @@ PHP_CONFIG ?= php-config8.4
 BUILD_DIR ?= build
 ASAN_BUILD_DIR ?= build-asan
 
-.PHONY: all core ext ext-configure test test-core test-core-asan test-ext bench clean
+.PHONY: all core ext ext-configure test test-core test-core-asan test-ext test-fpm bench bench-fpm clean
 
 all: core ext
 
@@ -36,11 +36,17 @@ test-core-asan:
 test-ext: ext
 	$(MAKE) -C ext test NO_INTERACTION=1 TESTS=tests/
 
+test-fpm: all
+	$(PHP) benchmarks/fpm_run.php verify
+
 test: test-core test-core-asan test-ext
 
 bench: all
 	./$(BUILD_DIR)/benchmarks/inspector_core_bench
 	$(PHP) benchmarks/run.php
+
+bench-fpm: all
+	$(PHP) benchmarks/fpm_run.php all
 
 clean:
 	rm -rf $(BUILD_DIR) $(ASAN_BUILD_DIR)
