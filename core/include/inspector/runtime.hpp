@@ -14,6 +14,7 @@ namespace inspector {
 enum class Mode : uint8_t {
     AlwaysOn = 0,
     Deep = 1,
+    ObserverOnly = 2,
 };
 
 struct RequestMeta {

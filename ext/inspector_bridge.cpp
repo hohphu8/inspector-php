@@ -14,7 +14,13 @@ inspector::Runtime g_runtime;
 #endif
 
 inspector::Mode to_cpp_mode(uint8_t mode) noexcept {
-    return (mode == INSPECTOR_MODE_DEEP) ? inspector::Mode::Deep : inspector::Mode::AlwaysOn;
+    if (mode == INSPECTOR_MODE_DEEP) {
+        return inspector::Mode::Deep;
+    }
+    if (mode == INSPECTOR_MODE_OBSERVER_ONLY) {
+        return inspector::Mode::ObserverOnly;
+    }
+    return inspector::Mode::AlwaysOn;
 }
 
 std::string_view make_sv(const char *ptr, size_t len) noexcept {
@@ -26,14 +32,26 @@ std::string_view make_sv(const char *ptr, size_t len) noexcept {
 extern "C" {
 
 uint8_t inspector_mode_from_str(const char *mode) {
-    if (mode != nullptr && std::strcmp(mode, "deep") == 0) {
+    if (mode == nullptr) {
+        return INSPECTOR_MODE_ALWAYS_ON;
+    }
+    if (std::strcmp(mode, "deep") == 0) {
         return INSPECTOR_MODE_DEEP;
+    }
+    if (std::strcmp(mode, "observer_only") == 0) {
+        return INSPECTOR_MODE_OBSERVER_ONLY;
     }
     return INSPECTOR_MODE_ALWAYS_ON;
 }
 
 const char *inspector_mode_to_str(uint8_t mode) {
-    return (mode == INSPECTOR_MODE_DEEP) ? "deep" : "always_on";
+    if (mode == INSPECTOR_MODE_DEEP) {
+        return "deep";
+    }
+    if (mode == INSPECTOR_MODE_OBSERVER_ONLY) {
+        return "observer_only";
+    }
+    return "always_on";
 }
 
 const char *inspector_event_type_to_str(uint8_t type) {
@@ -89,6 +107,18 @@ void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
 
 bool inspector_bridge_is_func_tracing_active(void) {
     return g_runtime.is_func_tracing_active();
+}
+
+bool inspector_bridge_try_func_begin(uintptr_t frame_ptr, uintptr_t func_key, uint8_t flags) {
+    if (!g_runtime.is_func_tracing_active()) {
+        return true;
+    }
+    const uint32_t symbol_id = g_runtime.lookup_symbol(func_key);
+    if (symbol_id == 0) {
+        return false;
+    }
+    g_runtime.on_func_begin(frame_ptr, symbol_id, flags);
+    return true;
 }
 
 uint32_t inspector_bridge_lookup_symbol(uintptr_t func_key) {
@@ -148,8 +178,13 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     out->pid = stats.pid;
     out->active = stats.active;
     out->incomplete = stats.incomplete;
-    out->mode = (stats.mode == inspector::Mode::Deep) ? INSPECTOR_MODE_DEEP
-                                                      : INSPECTOR_MODE_ALWAYS_ON;
+    if (stats.mode == inspector::Mode::Deep) {
+        out->mode = INSPECTOR_MODE_DEEP;
+    } else if (stats.mode == inspector::Mode::ObserverOnly) {
+        out->mode = INSPECTOR_MODE_OBSERVER_ONLY;
+    } else {
+        out->mode = INSPECTOR_MODE_ALWAYS_ON;
+    }
 }
 
 size_t inspector_bridge_event_count(void) {

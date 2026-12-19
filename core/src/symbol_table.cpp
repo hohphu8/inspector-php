@@ -17,17 +17,6 @@ size_t next_power_of_two(size_t n) noexcept {
 
 }  // namespace
 
-size_t SymbolTable::hash_key(uintptr_t key) noexcept {
-    // SplitMix64 finalizer for well-distributed pointer hashing.
-    uint64_t x = static_cast<uint64_t>(key);
-    x ^= x >> 30;
-    x *= 0xbf58476d1ce4e5b9ULL;
-    x ^= x >> 27;
-    x *= 0x94d049bb133111ebULL;
-    x ^= x >> 31;
-    return static_cast<size_t>(x);
-}
-
 bool SymbolTable::reserve(size_t initial_slots) noexcept {
     try {
         const size_t cap = next_power_of_two(initial_slots);
@@ -48,26 +37,6 @@ void SymbolTable::reset() noexcept {
     std::fill(slots_.begin(), slots_.end(), Slot{});
     symbols_.clear();
     count_ = 0;
-}
-
-uint32_t SymbolTable::lookup(uintptr_t key) const noexcept {
-    if (key == 0 || slots_.empty()) {
-        return 0;
-    }
-
-    const size_t mask = slots_.size() - 1;
-    size_t idx = hash_key(key) & mask;
-
-    while (true) {
-        const Slot& slot = slots_[idx];
-        if (slot.key == key) {
-            return slot.id;
-        }
-        if (slot.key == 0) {
-            return 0;
-        }
-        idx = (idx + 1) & mask;
-    }
 }
 
 bool SymbolTable::grow() noexcept {

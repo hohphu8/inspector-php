@@ -12,6 +12,7 @@ extern "C" {
 enum {
     INSPECTOR_MODE_ALWAYS_ON = 0,
     INSPECTOR_MODE_DEEP = 1,
+    INSPECTOR_MODE_OBSERVER_ONLY = 2,
 };
 
 enum {
@@ -63,6 +64,7 @@ void inspector_bridge_request_begin(bool enabled, uint8_t mode);
 void inspector_bridge_request_end(const inspector_request_meta_t *meta);
 
 bool inspector_bridge_is_func_tracing_active(void);
+bool inspector_bridge_try_func_begin(uintptr_t frame_ptr, uintptr_t func_key, uint8_t flags);
 uint32_t inspector_bridge_lookup_symbol(uintptr_t func_key);
 uint32_t inspector_bridge_intern_symbol(uintptr_t func_key,
                                         const char *class_name,

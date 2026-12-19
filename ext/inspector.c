@@ -37,10 +37,6 @@ static bool inspector_is_vendor_file(const zend_string *filename)
 
 static void inspector_on_fcall_begin(zend_execute_data *ex)
 {
-    if (UNEXPECTED(!inspector_bridge_is_func_tracing_active())) {
-        return;
-    }
-
     const zend_function *func = ex->func;
     if (UNEXPECTED(func == NULL || func->common.function_name == NULL)) {
         return;
@@ -56,41 +52,41 @@ static void inspector_on_fcall_begin(zend_execute_data *ex)
         ? (uintptr_t)func->op_array.opcodes
         : (uintptr_t)func;
 
-    uint32_t symbol_id = inspector_bridge_lookup_symbol(key);
+    if (EXPECTED(inspector_bridge_try_func_begin((uintptr_t)ex, key, flags))) {
+        return;
+    }
 
+    const char *class_name = NULL;
+    size_t class_len = 0;
+    if (func->common.scope != NULL && func->common.scope->name != NULL) {
+        class_name = ZSTR_VAL(func->common.scope->name);
+        class_len = ZSTR_LEN(func->common.scope->name);
+    }
+
+    const char *func_name = ZSTR_VAL(func->common.function_name);
+    const size_t func_len = ZSTR_LEN(func->common.function_name);
+
+    const char *filename = NULL;
+    size_t filename_len = 0;
+    uint32_t line = 0;
+    if (ZEND_USER_CODE(func->type)) {
+        if (func->op_array.filename != NULL) {
+            filename = ZSTR_VAL(func->op_array.filename);
+            filename_len = ZSTR_LEN(func->op_array.filename);
+        }
+        line = func->op_array.line_start;
+    }
+
+    const uint32_t symbol_id = inspector_bridge_intern_symbol(
+        key,
+        class_name, class_len,
+        func_name, func_len,
+        filename, filename_len,
+        line,
+        flags);
     if (UNEXPECTED(symbol_id == 0)) {
-        const char *class_name = NULL;
-        size_t class_len = 0;
-        if (func->common.scope != NULL && func->common.scope->name != NULL) {
-            class_name = ZSTR_VAL(func->common.scope->name);
-            class_len = ZSTR_LEN(func->common.scope->name);
-        }
-
-        const char *func_name = ZSTR_VAL(func->common.function_name);
-        const size_t func_len = ZSTR_LEN(func->common.function_name);
-
-        const char *filename = NULL;
-        size_t filename_len = 0;
-        uint32_t line = 0;
-        if (ZEND_USER_CODE(func->type)) {
-            if (func->op_array.filename != NULL) {
-                filename = ZSTR_VAL(func->op_array.filename);
-                filename_len = ZSTR_LEN(func->op_array.filename);
-            }
-            line = func->op_array.line_start;
-        }
-
-        symbol_id = inspector_bridge_intern_symbol(
-            key,
-            class_name, class_len,
-            func_name, func_len,
-            filename, filename_len,
-            line,
-            flags);
-        if (UNEXPECTED(symbol_id == 0)) {
-            inspector_bridge_mark_incomplete();
-            return;
-        }
+        inspector_bridge_mark_incomplete();
+        return;
     }
 
     inspector_bridge_func_begin((uintptr_t)ex, symbol_id, flags);
@@ -98,15 +94,22 @@ static void inspector_on_fcall_begin(zend_execute_data *ex)
 
 static void inspector_on_fcall_end(zend_execute_data *ex, zval *retval)
 {
-    if (UNEXPECTED(!inspector_bridge_is_func_tracing_active())) {
-        return;
-    }
-
     const uint8_t extra_flags = (EG(exception) != NULL)
         ? INSPECTOR_FLAG_UNWOUND
         : INSPECTOR_FLAG_NONE;
 
     inspector_bridge_func_end((uintptr_t)ex, extra_flags);
+}
+
+static void inspector_noop_begin(zend_execute_data *ex)
+{
+    (void)ex;
+}
+
+static void inspector_noop_end(zend_execute_data *ex, zval *retval)
+{
+    (void)ex;
+    (void)retval;
 }
 
 static void inspector_on_fiber_switch(zend_fiber_context *from, zend_fiber_context *to)
@@ -136,6 +139,11 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
     }
 
     const uint8_t mode = inspector_mode_from_str(INSPECTOR_G(mode));
+    if (mode == INSPECTOR_MODE_OBSERVER_ONLY) {
+        handlers.begin = inspector_noop_begin;
+        handlers.end = inspector_noop_end;
+        return handlers;
+    }
     if (mode == INSPECTOR_MODE_ALWAYS_ON) {
         if (func->type == ZEND_INTERNAL_FUNCTION) {
             return handlers;
