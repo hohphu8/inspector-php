@@ -369,12 +369,56 @@ void test_analyzer_recursion_fibers_and_truncation() {
         CHECK(res.hotspots.size() == 1);
         CHECK(res.hotspots[0].call_count == 3);
         CHECK(res.hotspots[0].recursive_calls == 2);
-        CHECK(res.hotspots[0].inclusive_ns == 100);
+        CHECK(res.hotspots[0].wall_ns == 100);
+        CHECK(res.hotspots[0].active_ns == 100);
+        CHECK(res.hotspots[0].suspended_ns == 0);
         CHECK(res.hotspots[0].observed_self_ns == 100);
-        CHECK(res.hotspots[0].max_inclusive_ns == 100);
+        CHECK(res.hotspots[0].max_wall_ns == 100);
     }
 
-    // 2. Interleaved Fibers: fiber 0 runs main_fn, switches to fiber 1 (fiber_fn),
+    // 2. Interleaved Fibers with exact wall / active / suspended timing:
+    // Fiber A: [0..100], suspended [10..90] while Fiber B runs [10..90].
+    // Expected: A wall=100 active=20 suspended=80; B wall=80 active=80 suspended=0.
+    {
+        inspector::TraceData data;
+        data.header.duration_ns = 100;
+        data.symbols = {
+            inspector::Symbol{1, 1, 0, "fiber_a", "/app/f.php"},
+            inspector::Symbol{2, 2, 0, "fiber_b", "/app/f.php"},
+        };
+        data.events = {
+            {0, 0, 0, inspector::EventType::RequestBegin, 0},
+            {0, 1, 0, inspector::EventType::FuncBegin, 0},
+            {10, 1, 0, inspector::EventType::FiberSwitch, 0},
+            {10, 2, 0, inspector::EventType::FuncBegin, 0},
+            {90, 2, 0, inspector::EventType::FuncEnd, 0},
+            {90, 0, 1, inspector::EventType::FiberSwitch, 0},
+            {100, 1, 0, inspector::EventType::FuncEnd, 0},
+            {100, 0, 0, inspector::EventType::RequestEnd, 0},
+        };
+
+        const auto res = inspector::analyze_trace(data);
+        CHECK(res.balanced);
+        CHECK(!res.incomplete);
+        CHECK(res.fiber_switches == 2);
+        CHECK(res.nodes.size() == 2);
+
+        const auto& node_a = res.nodes[0];
+        const auto& node_b = res.nodes[1];
+        CHECK(node_a.symbol_id == 1);
+        CHECK(node_a.wall_ns == 100);
+        CHECK(node_a.active_ns == 20);
+        CHECK(node_a.suspended_ns == 80);
+        CHECK(node_a.observed_self_ns == 20);
+
+        CHECK(node_b.symbol_id == 2);
+        CHECK(node_b.wall_ns == 80);
+        CHECK(node_b.active_ns == 80);
+        CHECK(node_b.suspended_ns == 0);
+        CHECK(node_b.observed_self_ns == 80);
+    }
+
+    // 3. Interleaved Fibers parent-child isolation: fiber 0 runs main_fn, switches to fiber 1 (fiber_fn),
     // switches back to fiber 0 (helper_fn), resumes fiber 1, finishes both cleanly.
     {
         inspector::TraceData data;
@@ -407,13 +451,23 @@ void test_analyzer_recursion_fibers_and_truncation() {
         CHECK(res.nodes[0].symbol_id == 1);
         CHECK(res.nodes[0].fiber_id == 0);
         CHECK(res.nodes[0].children.size() == 1);
-        CHECK(res.nodes[res.nodes[0].children[0]].symbol_id == 3);  // helper_fn is child of main_fn
+        CHECK(res.nodes[res.nodes[0].children[0]].symbol_id == 3);
         CHECK(res.nodes[1].symbol_id == 2);
         CHECK(res.nodes[1].fiber_id == 1);
-        CHECK(res.nodes[1].children.empty());  // helper_fn must NOT attach under fiber_fn
+        CHECK(res.nodes[1].children.empty());
+        // main_fn wall=170 (10..180), suspended during [20..50] (30) and [100..140] (40) => active=100
+        CHECK(res.nodes[0].wall_ns == 170);
+        CHECK(res.nodes[0].active_ns == 100);
+        CHECK(res.nodes[0].suspended_ns == 70);
+        // helper_fn active=30 (60..90), so main_fn observed_self=100-30=70
+        CHECK(res.nodes[0].observed_self_ns == 70);
+        // fiber_fn wall=100 (30..130), suspended during [50..100] (50) => active=50
+        CHECK(res.nodes[1].wall_ns == 100);
+        CHECK(res.nodes[1].active_ns == 50);
+        CHECK(res.nodes[1].suspended_ns == 50);
     }
 
-    // 3. Truncated trace with unclosed frames.
+    // 4. Truncated trace with unclosed frames.
     {
         inspector::TraceData data;
         data.header.duration_ns = 500;
@@ -436,8 +490,40 @@ void test_analyzer_recursion_fibers_and_truncation() {
         CHECK(res.nodes[0].unclosed);
         CHECK(res.nodes[1].unclosed);
         CHECK(res.nodes[0].end_ns == 500);
-        CHECK(res.nodes[1].inclusive_ns == 480);
+        CHECK(res.nodes[1].wall_ns == 480);
+        CHECK(res.nodes[1].active_ns == 480);
     }
+}
+
+void test_fiber_slot_reuse() {
+    inspector::Runtime rt;
+    CHECK(rt.init(16384));
+    rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+
+    const uintptr_t main_ctx = 0x1000;
+    for (uint32_t i = 0; i < 2000; ++i) {
+        const uintptr_t child_ctx = 0x20000 + static_cast<uintptr_t>(i) * 64;
+        rt.on_fiber_switch(main_ctx, child_ctx);
+        rt.on_fiber_switch(child_ctx, main_ctx);
+        rt.on_fiber_destroy(child_ctx);
+    }
+
+    // Slot 0 = main fiber, slot 1 = reused child slot (no O(n^2) growth).
+    CHECK(rt.fiber_slot_count() == 2);
+    CHECK(!rt.is_incomplete());
+
+    // Verify monotonic distinct fiber_ids were emitted in FiberSwitch events.
+    const auto events = rt.buffer().view();
+    CHECK(events.size() == 4001);  // RequestBegin + 2000 * 2 switches
+    CHECK(events[1].type == inspector::EventType::FiberSwitch);
+    CHECK(events[1].symbol_id == 1);
+    CHECK(events[3].type == inspector::EventType::FiberSwitch);
+    CHECK(events[3].symbol_id == 2);
+    CHECK(events[3999].type == inspector::EventType::FiberSwitch);
+    CHECK(events[3999].symbol_id == 2000);
+
+    rt.on_request_end();
+    rt.shutdown();
 }
 
 }  // namespace
@@ -452,6 +538,7 @@ int main() {
     test_monotonic_clock();
     test_trace_codec_roundtrip_and_corruption();
     test_analyzer_recursion_fibers_and_truncation();
+    test_fiber_slot_reuse();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

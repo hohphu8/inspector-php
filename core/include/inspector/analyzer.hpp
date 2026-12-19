@@ -21,7 +21,10 @@ struct CallNode {
     bool unclosed = false;
     uint64_t start_ns = 0;
     uint64_t end_ns = 0;
-    uint64_t inclusive_ns = 0;
+    uint64_t start_active_ns = 0;
+    uint64_t wall_ns = 0;
+    uint64_t active_ns = 0;
+    uint64_t suspended_ns = 0;
     uint64_t observed_self_ns = 0;
     std::vector<uint32_t> children;
 };
@@ -31,9 +34,11 @@ struct FunctionSummary {
     uint64_t call_count = 0;
     uint64_t recursive_calls = 0;
     uint64_t unwound_calls = 0;
-    uint64_t inclusive_ns = 0;
+    uint64_t wall_ns = 0;
+    uint64_t active_ns = 0;
+    uint64_t suspended_ns = 0;
     uint64_t observed_self_ns = 0;
-    uint64_t max_inclusive_ns = 0;
+    uint64_t max_wall_ns = 0;
 };
 
 struct AnalysisResult {

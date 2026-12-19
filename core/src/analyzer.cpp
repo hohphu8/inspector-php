@@ -8,6 +8,7 @@ namespace inspector {
 namespace {
 
 struct FiberAnalysisState {
+    uint64_t active_clock_ns = 0;
     std::vector<uint32_t> open_nodes;
     std::unordered_map<uint32_t, uint32_t> active_symbol_depth;
 };
@@ -26,21 +27,36 @@ AnalysisResult analyze_trace(const TraceData& trace) {
 
     std::vector<FiberAnalysisState> fibers(1);
     uint32_t active_fiber = 0;
+    uint64_t last_switch_ts = 0;
+    uint64_t last_ts = 0;
     uint64_t max_ts = trace.header.duration_ns;
+
+    auto current_fiber_active_ns = [&](uint32_t fiber_id, uint64_t ts) -> uint64_t {
+        if (fiber_id == active_fiber && ts >= last_switch_ts) {
+            return fibers[fiber_id].active_clock_ns + (ts - last_switch_ts);
+        }
+        return fibers[fiber_id].active_clock_ns;
+    };
 
     result.nodes.reserve(trace.events.size() / 2);
 
     for (const Event& ev : trace.events) {
-        if (ev.timestamp_ns > max_ts) {
-            max_ts = ev.timestamp_ns;
+        const uint64_t ts = std::max(ev.timestamp_ns, last_ts);
+        last_ts = ts;
+        if (ts > max_ts) {
+            max_ts = ts;
         }
 
         switch (ev.type) {
             case EventType::FiberSwitch: {
+                if (ts >= last_switch_ts) {
+                    fibers[active_fiber].active_clock_ns += (ts - last_switch_ts);
+                }
                 active_fiber = ev.symbol_id;
                 if (active_fiber >= fibers.size()) {
                     fibers.resize(static_cast<size_t>(active_fiber) + 1);
                 }
+                last_switch_ts = ts;
                 ++result.fiber_switches;
                 break;
             }
@@ -63,7 +79,8 @@ AnalysisResult analyze_trace(const TraceData& trace) {
                 node.depth = ev.depth;
                 node.flags = ev.flags;
                 node.recursive = is_recursive;
-                node.start_ns = ev.timestamp_ns;
+                node.start_ns = ts;
+                node.start_active_ns = current_fiber_active_ns(active_fiber, ts);
 
                 result.nodes.push_back(std::move(node));
                 if (parent_id == kNoParent) {
@@ -101,8 +118,15 @@ AnalysisResult analyze_trace(const TraceData& trace) {
                     --it->second;
                 }
 
-                node.end_ns = std::max(ev.timestamp_ns, node.start_ns);
-                node.inclusive_ns = node.end_ns - node.start_ns;
+                const uint64_t end_active = current_fiber_active_ns(active_fiber, ts);
+                node.end_ns = std::max(ts, node.start_ns);
+                node.wall_ns = node.end_ns - node.start_ns;
+                node.active_ns =
+                    (end_active >= node.start_active_ns) ? (end_active - node.start_active_ns) : 0;
+                if (node.active_ns > node.wall_ns) {
+                    node.active_ns = node.wall_ns;
+                }
+                node.suspended_ns = node.wall_ns - node.active_ns;
                 node.flags = static_cast<uint8_t>(node.flags | ev.flags);
                 break;
             }
@@ -116,8 +140,14 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         }
     }
 
-    // Close any remaining open frames (e.g. due to buffer truncation or incomplete trace).
-    for (auto& fstate : fibers) {
+    // Flush active clock for the final active fiber up to max_ts before closing unclosed frames.
+    if (max_ts >= last_switch_ts) {
+        fibers[active_fiber].active_clock_ns += (max_ts - last_switch_ts);
+        last_switch_ts = max_ts;
+    }
+
+    for (size_t fid = 0; fid < fibers.size(); ++fid) {
+        auto& fstate = fibers[fid];
         while (!fstate.open_nodes.empty()) {
             const uint32_t node_id = fstate.open_nodes.back();
             fstate.open_nodes.pop_back();
@@ -125,7 +155,14 @@ AnalysisResult analyze_trace(const TraceData& trace) {
             CallNode& node = result.nodes[node_id];
             node.unclosed = true;
             node.end_ns = std::max(max_ts, node.start_ns);
-            node.inclusive_ns = node.end_ns - node.start_ns;
+            node.wall_ns = node.end_ns - node.start_ns;
+            node.active_ns = (fstate.active_clock_ns >= node.start_active_ns)
+                                 ? (fstate.active_clock_ns - node.start_active_ns)
+                                 : 0;
+            if (node.active_ns > node.wall_ns) {
+                node.active_ns = node.wall_ns;
+            }
+            node.suspended_ns = node.wall_ns - node.active_ns;
 
             ++result.unclosed_frames;
             result.balanced = false;
@@ -133,17 +170,17 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         }
     }
 
-    // Compute observed self time for every node and aggregate per-symbol metrics.
+    // Compute observed self time (from active_ns) and aggregate per-symbol metrics.
     std::unordered_map<uint32_t, FunctionSummary> by_symbol;
     by_symbol.reserve(trace.symbols.size());
 
     for (CallNode& node : result.nodes) {
-        uint64_t children_ns = 0;
+        uint64_t children_active_ns = 0;
         for (const uint32_t child_id : node.children) {
-            children_ns += result.nodes[child_id].inclusive_ns;
+            children_active_ns += result.nodes[child_id].active_ns;
         }
         node.observed_self_ns =
-            (node.inclusive_ns >= children_ns) ? (node.inclusive_ns - children_ns) : 0;
+            (node.active_ns >= children_active_ns) ? (node.active_ns - children_active_ns) : 0;
 
         FunctionSummary& summary = by_symbol[node.symbol_id];
         summary.symbol_id = node.symbol_id;
@@ -151,15 +188,17 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         if (node.recursive) {
             ++summary.recursive_calls;
         } else {
-            // Only accumulate inclusive time for non-recursive entries to avoid double counting.
-            summary.inclusive_ns += node.inclusive_ns;
+            // Only accumulate non-recursive entries to avoid double counting.
+            summary.wall_ns += node.wall_ns;
+            summary.active_ns += node.active_ns;
+            summary.suspended_ns += node.suspended_ns;
         }
         if ((node.flags & static_cast<uint8_t>(EventFlags::Unwound)) != 0) {
             ++summary.unwound_calls;
         }
         summary.observed_self_ns += node.observed_self_ns;
-        if (node.inclusive_ns > summary.max_inclusive_ns) {
-            summary.max_inclusive_ns = node.inclusive_ns;
+        if (node.wall_ns > summary.max_wall_ns) {
+            summary.max_wall_ns = node.wall_ns;
         }
     }
 
@@ -175,8 +214,8 @@ AnalysisResult analyze_trace(const TraceData& trace) {
                   if (a.observed_self_ns != b.observed_self_ns) {
                       return a.observed_self_ns > b.observed_self_ns;
                   }
-                  if (a.inclusive_ns != b.inclusive_ns) {
-                      return a.inclusive_ns > b.inclusive_ns;
+                  if (a.active_ns != b.active_ns) {
+                      return a.active_ns > b.active_ns;
                   }
                   return a.symbol_id < b.symbol_id;
               });
