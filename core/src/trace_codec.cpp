@@ -1,0 +1,284 @@
+#include "inspector/trace_format.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <limits>
+
+namespace inspector {
+
+namespace {
+
+constexpr size_t kMaxStringLen = std::numeric_limits<uint16_t>::max();
+
+void append_bytes(std::vector<uint8_t>& out, const void* data, size_t len) {
+    if (len == 0) {
+        return;
+    }
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    out.insert(out.end(), ptr, ptr + len);
+}
+
+bool write_all(int fd, const uint8_t* data, size_t len) noexcept {
+    size_t written = 0;
+    while (written < len) {
+        const ssize_t n = ::write(fd, data + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+}  // namespace
+
+bool serialize_trace(const TraceHeader& header_in,
+                     std::string_view method,
+                     std::string_view uri,
+                     const SymbolTable& symbols,
+                     std::span<const Event> events,
+                     std::vector<uint8_t>& out) noexcept {
+    try {
+        const size_t method_len = std::min(method.size(), kMaxStringLen);
+        const size_t uri_len = std::min(uri.size(), kMaxStringLen);
+
+        const auto& sym_list = symbols.symbols();
+        if (sym_list.size() > std::numeric_limits<uint32_t>::max() ||
+            events.size() > std::numeric_limits<uint32_t>::max()) {
+            return false;
+        }
+
+        TraceHeader header = header_in;
+        std::memcpy(header.magic, kTraceMagic, sizeof(kTraceMagic));
+        header.version = kTraceFormatVersion;
+        header.symbol_count = static_cast<uint32_t>(sym_list.size());
+        header.event_count = static_cast<uint32_t>(events.size());
+        header.method_len = static_cast<uint16_t>(method_len);
+        header.uri_len = static_cast<uint16_t>(uri_len);
+        header.reserved = 0;
+
+        size_t total_size = sizeof(TraceHeader) + method_len + uri_len;
+        for (const Symbol& sym : sym_list) {
+            total_size += sizeof(SymbolRecordHeader);
+            total_size += std::min(sym.name.size(), kMaxStringLen);
+            total_size += std::min(sym.filename.size(), kMaxStringLen);
+        }
+        total_size += events.size() * sizeof(Event);
+
+        out.clear();
+        out.reserve(total_size);
+
+        append_bytes(out, &header, sizeof(header));
+        append_bytes(out, method.data(), method_len);
+        append_bytes(out, uri.data(), uri_len);
+
+        for (const Symbol& sym : sym_list) {
+            const size_t name_len = std::min(sym.name.size(), kMaxStringLen);
+            const size_t filename_len = std::min(sym.filename.size(), kMaxStringLen);
+
+            SymbolRecordHeader rec{};
+            rec.id = sym.id;
+            rec.line = sym.line;
+            rec.name_len = static_cast<uint16_t>(name_len);
+            rec.filename_len = static_cast<uint16_t>(filename_len);
+            rec.flags = sym.flags;
+
+            append_bytes(out, &rec, sizeof(rec));
+            append_bytes(out, sym.name.data(), name_len);
+            append_bytes(out, sym.filename.data(), filename_len);
+        }
+
+        if (!events.empty()) {
+            append_bytes(out, events.data(), events.size() * sizeof(Event));
+        }
+
+        return true;
+    } catch (...) {
+        out.clear();
+        return false;
+    }
+}
+
+bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept {
+    try {
+        if (bytes.size() < sizeof(TraceHeader)) {
+            return false;
+        }
+
+        TraceHeader header{};
+        std::memcpy(&header, bytes.data(), sizeof(header));
+
+        if (std::memcmp(header.magic, kTraceMagic, sizeof(kTraceMagic)) != 0) {
+            return false;
+        }
+        if (header.version != kTraceFormatVersion) {
+            return false;
+        }
+
+        size_t pos = sizeof(TraceHeader);
+
+        if (bytes.size() - pos < header.method_len) {
+            return false;
+        }
+        std::string method(reinterpret_cast<const char*>(bytes.data() + pos), header.method_len);
+        pos += header.method_len;
+
+        if (bytes.size() - pos < header.uri_len) {
+            return false;
+        }
+        std::string uri(reinterpret_cast<const char*>(bytes.data() + pos), header.uri_len);
+        pos += header.uri_len;
+
+        std::vector<Symbol> symbols;
+        symbols.reserve(header.symbol_count);
+
+        for (uint32_t i = 0; i < header.symbol_count; ++i) {
+            if (bytes.size() - pos < sizeof(SymbolRecordHeader)) {
+                return false;
+            }
+            SymbolRecordHeader rec{};
+            std::memcpy(&rec, bytes.data() + pos, sizeof(rec));
+            pos += sizeof(rec);
+
+            if (bytes.size() - pos < rec.name_len) {
+                return false;
+            }
+            std::string name(reinterpret_cast<const char*>(bytes.data() + pos), rec.name_len);
+            pos += rec.name_len;
+
+            if (bytes.size() - pos < rec.filename_len) {
+                return false;
+            }
+            std::string filename(reinterpret_cast<const char*>(bytes.data() + pos),
+                                 rec.filename_len);
+            pos += rec.filename_len;
+
+            symbols.push_back(Symbol{
+                .id = rec.id,
+                .line = rec.line,
+                .flags = rec.flags,
+                .name = std::move(name),
+                .filename = std::move(filename),
+            });
+        }
+
+        const size_t events_bytes = static_cast<size_t>(header.event_count) * sizeof(Event);
+        if (header.event_count != 0 && events_bytes / sizeof(Event) != header.event_count) {
+            return false;
+        }
+        if (bytes.size() - pos != events_bytes) {
+            return false;
+        }
+
+        std::vector<Event> events(header.event_count);
+        if (events_bytes > 0) {
+            std::memcpy(events.data(), bytes.data() + pos, events_bytes);
+        }
+
+        out.header = header;
+        out.method = std::move(method);
+        out.uri = std::move(uri);
+        out.symbols = std::move(symbols);
+        out.events = std::move(events);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool write_trace_file(std::string_view path,
+                      const TraceHeader& header,
+                      std::string_view method,
+                      std::string_view uri,
+                      const SymbolTable& symbols,
+                      std::span<const Event> events) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+
+    std::vector<uint8_t> payload;
+    if (!serialize_trace(header, method, uri, symbols, events, payload)) {
+        return false;
+    }
+
+    try {
+        const std::string target(path);
+        const std::string tmp = target + ".tmp";
+
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            return false;
+        }
+
+        const bool ok = write_all(fd, payload.data(), payload.size());
+        const int close_rc = ::close(fd);
+        if (!ok || close_rc != 0) {
+            ::unlink(tmp.c_str());
+            return false;
+        }
+
+        if (::rename(tmp.c_str(), target.c_str()) != 0) {
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool read_trace_file(std::string_view path, TraceData& out) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+
+    try {
+        const std::string target(path);
+        const int fd = ::open(target.c_str(), O_RDONLY);
+        if (fd < 0) {
+            return false;
+        }
+
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+            ::close(fd);
+            return false;
+        }
+
+        std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+        size_t offset = 0;
+        while (offset < buf.size()) {
+            const ssize_t n = ::read(fd, buf.data() + offset, buf.size() - offset);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ::close(fd);
+                return false;
+            }
+            if (n == 0) {
+                break;
+            }
+            offset += static_cast<size_t>(n);
+        }
+        ::close(fd);
+
+        if (offset != buf.size()) {
+            return false;
+        }
+
+        return deserialize_trace(buf, out);
+    } catch (...) {
+        return false;
+    }
+}
+
+}  // namespace inspector

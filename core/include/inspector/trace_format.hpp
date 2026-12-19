@@ -1,0 +1,100 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+#include "inspector/event.hpp"
+#include "inspector/symbol_table.hpp"
+
+namespace inspector {
+
+inline constexpr uint8_t kTraceMagic[8] = {'I', 'N', 'S', 'P', 'T', 'R', 'C', '\0'};
+inline constexpr uint16_t kTraceFormatVersion = 1;
+
+enum class TraceFlags : uint8_t {
+    None = 0,
+    Truncated = 1U << 0,
+};
+
+struct TraceHeader {
+    uint8_t magic[8];
+    uint16_t version;
+    uint8_t mode;
+    uint8_t flags;
+    uint32_t pid;
+    uint64_t wall_start_ns;
+    uint64_t duration_ns;
+    uint64_t peak_memory_bytes;
+    uint64_t dropped_events;
+    uint32_t symbol_count;
+    uint32_t event_count;
+    uint16_t method_len;
+    uint16_t uri_len;
+    uint32_t reserved;
+};
+
+static_assert(sizeof(TraceHeader) == 64, "TraceHeader must be 64 bytes");
+static_assert(alignof(TraceHeader) == 8, "TraceHeader must be 8-byte aligned");
+static_assert(offsetof(TraceHeader, magic) == 0);
+static_assert(offsetof(TraceHeader, version) == 8);
+static_assert(offsetof(TraceHeader, mode) == 10);
+static_assert(offsetof(TraceHeader, flags) == 11);
+static_assert(offsetof(TraceHeader, pid) == 12);
+static_assert(offsetof(TraceHeader, wall_start_ns) == 16);
+static_assert(offsetof(TraceHeader, duration_ns) == 24);
+static_assert(offsetof(TraceHeader, peak_memory_bytes) == 32);
+static_assert(offsetof(TraceHeader, dropped_events) == 40);
+static_assert(offsetof(TraceHeader, symbol_count) == 48);
+static_assert(offsetof(TraceHeader, event_count) == 52);
+static_assert(offsetof(TraceHeader, method_len) == 56);
+static_assert(offsetof(TraceHeader, uri_len) == 58);
+static_assert(offsetof(TraceHeader, reserved) == 60);
+static_assert(std::is_trivially_copyable_v<TraceHeader>);
+static_assert(std::is_standard_layout_v<TraceHeader>);
+
+struct SymbolRecordHeader {
+    uint32_t id;
+    uint32_t line;
+    uint16_t name_len;
+    uint16_t filename_len;
+    uint8_t flags;
+    uint8_t reserved[3];
+};
+
+static_assert(sizeof(SymbolRecordHeader) == 16, "SymbolRecordHeader must be 16 bytes");
+static_assert(alignof(SymbolRecordHeader) == 4, "SymbolRecordHeader must be 4-byte aligned");
+static_assert(std::is_trivially_copyable_v<SymbolRecordHeader>);
+static_assert(std::is_standard_layout_v<SymbolRecordHeader>);
+
+struct TraceData {
+    TraceHeader header{};
+    std::string method;
+    std::string uri;
+    std::vector<Symbol> symbols;
+    std::vector<Event> events;
+};
+
+bool serialize_trace(const TraceHeader& header,
+                     std::string_view method,
+                     std::string_view uri,
+                     const SymbolTable& symbols,
+                     std::span<const Event> events,
+                     std::vector<uint8_t>& out) noexcept;
+
+bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept;
+
+bool write_trace_file(std::string_view path,
+                      const TraceHeader& header,
+                      std::string_view method,
+                      std::string_view uri,
+                      const SymbolTable& symbols,
+                      std::span<const Event> events) noexcept;
+
+bool read_trace_file(std::string_view path, TraceData& out) noexcept;
+
+}  // namespace inspector

@@ -2,12 +2,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unistd.h>
 
 #include "inspector/clock.hpp"
 #include "inspector/event.hpp"
 #include "inspector/event_buffer.hpp"
 #include "inspector/runtime.hpp"
 #include "inspector/symbol_table.hpp"
+#include "inspector/trace_format.hpp"
 
 #define CHECK(cond)                                                                        \
     do {                                                                                   \
@@ -178,6 +180,86 @@ void test_monotonic_clock() {
     const uint64_t t2 = inspector::monotonic_now_ns();
     CHECK(t1 > 0);
     CHECK(t2 >= t1);
+    CHECK(inspector::wall_now_ns() > 0);
+}
+
+void test_trace_codec_roundtrip_and_corruption() {
+    inspector::Runtime rt;
+    CHECK(rt.init(64));
+
+    rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+    const uint32_t s1 = rt.intern_symbol(0x111, "App\\Order", "checkout", "/app/Order.php", 25, 0);
+    const uint32_t s2 = rt.intern_symbol(0x222, "", "compute", "/app/math.php", 8, 0);
+    rt.on_func_begin(s1, 0);
+    rt.on_func_begin(s2, 0);
+    rt.on_func_end(0);
+    rt.on_func_end(0);
+    rt.on_request_end(inspector::RequestMeta{
+        .method = "GET",
+        .uri = "/practice/123",
+        .trace_dir = "",
+        .peak_memory_bytes = 24 * 1024 * 1024,
+    });
+
+    inspector::TraceHeader header{};
+    header.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+    header.pid = 4242;
+    header.wall_start_ns = 1700000000000000000ULL;
+    header.duration_ns = rt.stats().last_request_duration_ns;
+    header.peak_memory_bytes = 24 * 1024 * 1024;
+    header.dropped_events = 0;
+
+    std::vector<uint8_t> bytes;
+    CHECK(inspector::serialize_trace(
+        header, "GET", "/practice/123", rt.symbols(), rt.buffer().view(), bytes));
+
+    inspector::TraceData decoded;
+    CHECK(inspector::deserialize_trace(bytes, decoded));
+    CHECK(decoded.header.version == inspector::kTraceFormatVersion);
+    CHECK(decoded.header.pid == 4242);
+    CHECK(decoded.header.peak_memory_bytes == 24 * 1024 * 1024);
+    CHECK(decoded.header.symbol_count == 2);
+    CHECK(decoded.header.event_count == 6);
+    CHECK(decoded.method == "GET");
+    CHECK(decoded.uri == "/practice/123");
+    CHECK(decoded.symbols.size() == 2);
+    CHECK(decoded.symbols[0].name == "App\\Order::checkout");
+    CHECK(decoded.symbols[0].filename == "/app/Order.php");
+    CHECK(decoded.symbols[0].line == 25);
+    CHECK(decoded.symbols[1].name == "compute");
+    CHECK(decoded.events.size() == 6);
+    CHECK(decoded.events[1].type == inspector::EventType::FuncBegin);
+    CHECK(decoded.events[1].symbol_id == s1);
+    CHECK(decoded.events[2].depth == 1);
+
+    // Reject truncated input.
+    inspector::TraceData bad;
+    CHECK(!inspector::deserialize_trace(std::span<const uint8_t>(bytes.data(), 10), bad));
+    CHECK(!inspector::deserialize_trace(
+        std::span<const uint8_t>(bytes.data(), bytes.size() - 1), bad));
+
+    // Reject bad magic.
+    std::vector<uint8_t> bad_magic = bytes;
+    bad_magic[0] = 'X';
+    CHECK(!inspector::deserialize_trace(bad_magic, bad));
+
+    // Reject unsupported version.
+    std::vector<uint8_t> bad_ver = bytes;
+    bad_ver[8] = 99;
+    CHECK(!inspector::deserialize_trace(bad_ver, bad));
+
+    // Verify file write/read round-trip in /tmp.
+    const std::string file_path = "/tmp/inspector_codec_test_" + std::to_string(::getpid()) + ".itrace";
+    CHECK(inspector::write_trace_file(
+        file_path, header, "POST", "/api/submit", rt.symbols(), rt.buffer().view()));
+
+    inspector::TraceData from_file;
+    CHECK(inspector::read_trace_file(file_path, from_file));
+    CHECK(from_file.method == "POST");
+    CHECK(from_file.uri == "/api/submit");
+    CHECK(from_file.events.size() == 6);
+    ::unlink(file_path.c_str());
+    rt.shutdown();
 }
 
 }  // namespace
@@ -188,6 +270,7 @@ int main() {
     test_symbol_table_intern_grow_and_reset();
     test_runtime_lifecycle_and_calls();
     test_monotonic_clock();
+    test_trace_codec_roundtrip_and_corruption();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

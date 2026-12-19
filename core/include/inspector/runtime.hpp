@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -13,6 +14,13 @@ namespace inspector {
 enum class Mode : uint8_t {
     AlwaysOn = 0,
     Deep = 1,
+};
+
+struct RequestMeta {
+    std::string_view method;
+    std::string_view uri;
+    std::string_view trace_dir;
+    uint64_t peak_memory_bytes = 0;
 };
 
 struct RuntimeStats {
@@ -38,7 +46,7 @@ public:
     void shutdown() noexcept;
 
     void on_request_begin(bool enabled, Mode mode) noexcept;
-    void on_request_end() noexcept;
+    void on_request_end(const RequestMeta& meta = {}) noexcept;
 
     [[nodiscard]] uint32_t lookup_symbol(uintptr_t key) const noexcept {
         return symbols_.lookup(key);
@@ -61,6 +69,7 @@ public:
     [[nodiscard]] RuntimeStats stats() const noexcept;
     [[nodiscard]] const EventBuffer& buffer() const noexcept { return buffer_; }
     [[nodiscard]] const SymbolTable& symbols() const noexcept { return symbols_; }
+    [[nodiscard]] const std::string& last_trace_path() const noexcept { return last_trace_path_; }
 
 private:
     struct Frame {
@@ -71,9 +80,12 @@ private:
     EventBuffer buffer_;
     SymbolTable symbols_;
     std::vector<Frame> call_stack_;
+    std::string last_trace_path_;
     uint64_t request_count_ = 0;
     uint64_t request_start_ns_ = 0;
+    uint64_t wall_start_ns_ = 0;
     uint64_t last_request_duration_ns_ = 0;
+    uint32_t pid_ = 0;
     Mode current_mode_ = Mode::AlwaysOn;
     bool initialized_ = false;
     bool request_active_ = false;

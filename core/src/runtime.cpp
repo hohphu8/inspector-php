@@ -1,9 +1,12 @@
 #include "inspector/runtime.hpp"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <limits>
 
 #include "inspector/clock.hpp"
+#include "inspector/trace_format.hpp"
 
 namespace inspector {
 
@@ -22,6 +25,7 @@ bool Runtime::init(uint32_t buffer_capacity) noexcept {
     try {
         call_stack_.clear();
         call_stack_.reserve(kInitialCallStackReserve);
+        last_trace_path_.clear();
     } catch (...) {
         (void)buffer_.allocate(0);
         initialized_ = false;
@@ -30,7 +34,9 @@ bool Runtime::init(uint32_t buffer_capacity) noexcept {
 
     request_count_ = 0;
     request_start_ns_ = 0;
+    wall_start_ns_ = 0;
     last_request_duration_ns_ = 0;
+    pid_ = static_cast<uint32_t>(::getpid());
     current_mode_ = Mode::AlwaysOn;
     request_active_ = false;
     initialized_ = true;
@@ -42,6 +48,7 @@ void Runtime::shutdown() noexcept {
     symbols_.reset();
     call_stack_.clear();
     call_stack_.shrink_to_fit();
+    last_trace_path_.clear();
     request_active_ = false;
     initialized_ = false;
 }
@@ -54,16 +61,18 @@ void Runtime::on_request_begin(bool enabled, Mode mode) noexcept {
     buffer_.reset();
     symbols_.reset();
     call_stack_.clear();
+    last_trace_path_.clear();
     current_mode_ = mode;
     request_active_ = enabled;
     request_start_ns_ = 0;
+    wall_start_ns_ = 0;
 
     if (!enabled) {
         return;
     }
 
-    const uint64_t now = monotonic_now_ns();
-    request_start_ns_ = now;
+    wall_start_ns_ = wall_now_ns();
+    request_start_ns_ = monotonic_now_ns();
     ++request_count_;
 
     buffer_.push(Event{
@@ -75,7 +84,7 @@ void Runtime::on_request_begin(bool enabled, Mode mode) noexcept {
     });
 }
 
-void Runtime::on_request_end() noexcept {
+void Runtime::on_request_end(const RequestMeta& meta) noexcept {
     if (!initialized_ || !request_active_) {
         return;
     }
@@ -92,6 +101,36 @@ void Runtime::on_request_end() noexcept {
         .flags = buffer_.truncated() ? static_cast<uint8_t>(EventFlags::Truncated)
                                      : static_cast<uint8_t>(EventFlags::None),
     });
+
+    if (!meta.trace_dir.empty()) {
+        try {
+            std::string path(meta.trace_dir);
+            if (!path.empty() && path.back() != '/') {
+                path.push_back('/');
+            }
+            path.append("trace_");
+            path.append(std::to_string(pid_));
+            path.push_back('_');
+            path.append(std::to_string(request_count_));
+            path.append(".itrace");
+
+            TraceHeader header{};
+            header.mode = static_cast<uint8_t>(current_mode_);
+            header.flags = buffer_.truncated() ? static_cast<uint8_t>(TraceFlags::Truncated)
+                                               : static_cast<uint8_t>(TraceFlags::None);
+            header.pid = pid_;
+            header.wall_start_ns = wall_start_ns_;
+            header.duration_ns = elapsed;
+            header.peak_memory_bytes = meta.peak_memory_bytes;
+            header.dropped_events = buffer_.dropped();
+
+            if (write_trace_file(path, header, meta.method, meta.uri, symbols_, buffer_.view())) {
+                last_trace_path_ = std::move(path);
+            }
+        } catch (...) {
+            last_trace_path_.clear();
+        }
+    }
 
     call_stack_.clear();
     request_active_ = false;
