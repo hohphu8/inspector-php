@@ -1,1 +1,54 @@
 # inspector-php
+
+Local-first runtime inspector for PHP built as a C/C++20 extension and an external daemon.
+
+Goal: keep runtime overhead low enough that the extension can stay enabled during daily local development.
+
+## Layout
+
+- `core/`: C++20 runtime library (no Zend dependency). Built with CMake as a static PIC library (`libinspector_core.a`).
+- `ext/`: PHP extension (`inspector.so`). Thin C layer for Zend Engine hooks, bridged to `core/` via a `noexcept` `extern "C"` boundary.
+- `docs/`: checkpoint notes and benchmark logs.
+
+## Requirements
+
+- PHP 8.4 NTS with development headers (`php8.4-cli`, `php8.4-dev`)
+- C++20 compiler (`g++` >= 11 or `clang++` >= 14)
+- `cmake`, `ninja`, `make`, `autoconf`
+
+## Build and test
+
+```bash
+make all
+make test
+```
+
+Individual targets:
+
+```bash
+make core            # Build libinspector_core.a (RelWithDebInfo)
+make test-core       # Run C++ unit tests
+make test-core-asan  # Run C++ unit tests with ASan and UBSan
+make ext             # Build ext/modules/inspector.so
+make test-ext        # Run PHPT test suite
+```
+
+Load the extension manually:
+
+```bash
+php8.4 -d extension=ext/modules/inspector.so --ri inspector
+php8.4 -d extension=ext/modules/inspector.so -d inspector.enabled=1 -r 'var_dump(inspector_status());'
+```
+
+## INI directives
+
+| Directive | Default | Scope | Description |
+|---|---|---|---|
+| `inspector.enabled` | `0` | `SYSTEM \| PERDIR` | Enable event recording for requests |
+| `inspector.mode` | `always_on` | `SYSTEM \| PERDIR` | `always_on` or `deep` |
+| `inspector.socket` | `/tmp/php-inspector.sock` | `SYSTEM \| PERDIR` | Daemon Unix socket path |
+| `inspector.buffer_capacity` | `65536` | `SYSTEM` | Pre-allocated event slots per worker (16 bytes each) |
+
+## Checkpoints
+
+- [CK01](docs/ck01.md): C++20 core library and PHP 8.4 NTS extension skeleton
