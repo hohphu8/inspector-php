@@ -52,3 +52,4 @@ php8.4 -d extension=ext/modules/inspector.so -d inspector.enabled=1 -r 'var_dump
 ## Checkpoints
 
 - [CK01](docs/ck01.md): C++20 core library and PHP 8.4 NTS extension skeleton
+- [CK02](docs/ck02.md): Zend Observer fcall hooks, selective filtering, and per-request SymbolTable
