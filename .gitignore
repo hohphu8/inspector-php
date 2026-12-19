@@ -46,6 +46,7 @@ ext/tests/*.php
 ext/tests/*.sh
 
 # Misc
+*~
 *.swp
 *.swo
 .DS_Store

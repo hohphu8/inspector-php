@@ -1,0 +1,44 @@
+PHP ?= php8.4
+PHPIZE ?= phpize8.4
+PHP_CONFIG ?= php-config8.4
+BUILD_DIR ?= build
+ASAN_BUILD_DIR ?= build-asan
+
+.PHONY: all core ext ext-configure test test-core test-core-asan test-ext clean
+
+all: core ext
+
+core:
+	cmake -S . -B $(BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+	cmake --build $(BUILD_DIR)
+
+ext/Makefile: ext/config.m4
+	$(MAKE) core
+	cd ext && $(PHPIZE)
+	cd ext && ./configure --enable-inspector --with-php-config=$(PHP_CONFIG) --with-inspector-core-dir=$(CURDIR)/$(BUILD_DIR)/core
+
+ext-configure: core
+	cd ext && $(PHPIZE)
+	cd ext && ./configure --enable-inspector --with-php-config=$(PHP_CONFIG) --with-inspector-core-dir=$(CURDIR)/$(BUILD_DIR)/core
+
+ext: core ext/Makefile
+	if [ $(BUILD_DIR)/core/libinspector_core.a -nt ext/modules/inspector.so ]; then rm -f ext/inspector.la ext/modules/inspector.so; fi
+	$(MAKE) -C ext
+
+test-core: core
+	ctest --test-dir $(BUILD_DIR) --output-on-failure
+
+test-core-asan:
+	cmake -S . -B $(ASAN_BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=Debug -DINSPECTOR_ENABLE_SANITIZERS=ON
+	cmake --build $(ASAN_BUILD_DIR)
+	ctest --test-dir $(ASAN_BUILD_DIR) --output-on-failure
+
+test-ext: ext
+	$(MAKE) -C ext test NO_INTERACTION=1 TESTS=tests/
+
+test: test-core test-core-asan test-ext
+
+clean:
+	rm -rf $(BUILD_DIR) $(ASAN_BUILD_DIR)
+	if [ -f ext/Makefile ]; then $(MAKE) -C ext clean; fi
+	if [ -f ext/configure ]; then cd ext && $(PHPIZE) --clean; fi

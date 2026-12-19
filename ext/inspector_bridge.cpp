@@ -1,0 +1,67 @@
+#include "inspector_bridge.h"
+
+#include <cstring>
+
+#include "inspector/runtime.hpp"
+
+namespace {
+
+#ifdef ZTS
+thread_local inspector::Runtime g_runtime;
+#else
+inspector::Runtime g_runtime;
+#endif
+
+inspector::Mode to_cpp_mode(uint8_t mode) noexcept {
+    return (mode == INSPECTOR_MODE_DEEP) ? inspector::Mode::Deep : inspector::Mode::AlwaysOn;
+}
+
+}  // namespace
+
+extern "C" {
+
+uint8_t inspector_mode_from_str(const char *mode) {
+    if (mode != nullptr && std::strcmp(mode, "deep") == 0) {
+        return INSPECTOR_MODE_DEEP;
+    }
+    return INSPECTOR_MODE_ALWAYS_ON;
+}
+
+const char *inspector_mode_to_str(uint8_t mode) {
+    return (mode == INSPECTOR_MODE_DEEP) ? "deep" : "always_on";
+}
+
+bool inspector_bridge_init(uint32_t buffer_capacity) {
+    return g_runtime.init(buffer_capacity);
+}
+
+void inspector_bridge_shutdown(void) {
+    g_runtime.shutdown();
+}
+
+void inspector_bridge_request_begin(bool enabled, uint8_t mode) {
+    g_runtime.on_request_begin(enabled, to_cpp_mode(mode));
+}
+
+void inspector_bridge_request_end(void) {
+    g_runtime.on_request_end();
+}
+
+void inspector_bridge_get_stats(inspector_stats_t *out) {
+    if (out == nullptr) {
+        return;
+    }
+
+    const inspector::RuntimeStats stats = g_runtime.stats();
+    out->request_count = stats.request_count;
+    out->last_request_duration_ns = stats.last_request_duration_ns;
+    out->event_count = stats.event_count;
+    out->dropped_count = stats.dropped_count;
+    out->buffer_capacity = stats.buffer_capacity;
+    out->event_size = stats.event_size;
+    out->active = stats.active;
+    out->mode = (stats.mode == inspector::Mode::Deep) ? INSPECTOR_MODE_DEEP
+                                                      : INSPECTOR_MODE_ALWAYS_ON;
+}
+
+}  // extern "C"
