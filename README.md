@@ -45,8 +45,8 @@ php8.4 -d extension=ext/modules/inspector.so -d inspector.enabled=1 -r 'var_dump
 
 | Directive | Default | Scope | Description |
 |---|---|---|---|
-| `inspector.enabled` | `0` | `SYSTEM \| PERDIR` | Enable event recording for requests |
-| `inspector.mode` | `always_on` | `SYSTEM \| PERDIR` | `always_on` or `deep` |
+| `inspector.enabled` | `0` | `SYSTEM` | Enable event recording and Zend Observer registration |
+| `inspector.mode` | `always_on` | `SYSTEM` | `always_on` or `deep` |
 | `inspector.socket` | `/tmp/php-inspector.sock` | `SYSTEM \| PERDIR` | Daemon Unix socket path |
 | `inspector.trace_dir` | `""` | `SYSTEM \| PERDIR` | Output directory for `.itrace` files (empty disables file dump) |
 | `inspector.buffer_capacity` | `65536` | `SYSTEM` | Pre-allocated event slots per worker (16 bytes each) |
@@ -56,3 +56,4 @@ php8.4 -d extension=ext/modules/inspector.so -d inspector.enabled=1 -r 'var_dump
 - [CK01](docs/ck01.md): C++20 core library and PHP 8.4 NTS extension skeleton
 - [CK02](docs/ck02.md): Zend Observer fcall hooks, selective filtering, and per-request SymbolTable
 - [CK03](docs/ck03.md): Binary trace format (.itrace), request metadata, and inspector-dump CLI
+- [CK04](docs/ck04.md): Fork PID fix, closure/generator/fiber correctness, call tree analyzer, and CLI views
