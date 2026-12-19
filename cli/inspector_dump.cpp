@@ -1,7 +1,10 @@
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <string>
 #include <string_view>
 
+#include "inspector/analyzer.hpp"
 #include "inspector/event.hpp"
 #include "inspector/trace_format.hpp"
 
@@ -23,6 +26,8 @@ const char* event_type_str(inspector::EventType type) noexcept {
             return "QUERY";
         case inspector::EventType::HttpRequest:
             return "HTTP";
+        case inspector::EventType::FiberSwitch:
+            return "FIBER_SW";
     }
     return "UNKNOWN";
 }
@@ -46,28 +51,7 @@ const inspector::Symbol* find_symbol(const inspector::TraceData& data, uint32_t 
     return nullptr;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <trace.itrace> [--events]\n", argv[0]);
-        return 1;
-    }
-
-    const std::string_view path = argv[1];
-    bool print_events = false;
-    for (int i = 2; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--events") {
-            print_events = true;
-        }
-    }
-
-    inspector::TraceData data;
-    if (!inspector::read_trace_file(path, data)) {
-        std::fprintf(stderr, "Failed to read trace file: %s\n", argv[1]);
-        return 1;
-    }
-
+void print_summary(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
     const double duration_ms = static_cast<double>(data.header.duration_ns) / 1'000'000.0;
     const double peak_mib = static_cast<double>(data.header.peak_memory_bytes) / (1024.0 * 1024.0);
 
@@ -77,23 +61,259 @@ int main(int argc, char** argv) {
     std::printf("Duration: %.3f ms (%" PRIu64 " ns)\n", duration_ms, data.header.duration_ns);
     std::printf("Peak mem: %.2f MiB (%" PRIu64 " bytes)\n", peak_mib, data.header.peak_memory_bytes);
     std::printf("Symbols:  %" PRIu32 "\n", data.header.symbol_count);
-    std::printf("Events:   %" PRIu32 " (dropped: %" PRIu64 ")\n",
+    std::printf("Calls:    %" PRIu64 " (events: %" PRIu32 ", dropped: %" PRIu64 ")\n",
+                analysis.total_calls,
                 data.header.event_count,
                 data.header.dropped_events);
+    std::printf("Status:   %s (balanced=%s, unclosed=%" PRIu32 ", mismatched=%" PRIu32
+                ", fiber_switches=%" PRIu32 ")\n",
+                analysis.incomplete ? "incomplete" : "complete",
+                analysis.balanced ? "yes" : "no",
+                analysis.unclosed_frames,
+                analysis.mismatched_ends,
+                analysis.fiber_switches);
+}
 
-    if (print_events) {
-        std::printf("\n%-12s %-10s %-6s %-6s %s\n", "TIME(us)", "EVENT", "DEPTH", "FLAGS", "SYMBOL");
-        for (const inspector::Event& ev : data.events) {
-            const inspector::Symbol* sym = find_symbol(data, ev.symbol_id);
-            const char* name = (sym != nullptr) ? sym->name.c_str() : "-";
-            const double ts_us = static_cast<double>(ev.timestamp_ns) / 1'000.0;
-            std::printf("%-12.2f %-10s %-6u 0x%02x   %s\n",
+void print_hotspots(const inspector::TraceData& data,
+                    const inspector::AnalysisResult& analysis,
+                    size_t limit) {
+    const double total_ns =
+        (data.header.duration_ns > 0) ? static_cast<double>(data.header.duration_ns) : 1.0;
+
+    std::printf("\n%-8s %-6s %-12s %-12s %-7s %s\n",
+                "CALLS",
+                "REC",
+                "INCL(ms)",
+                "OBS_SELF(ms)",
+                "SELF%",
+                "SYMBOL");
+
+    const size_t count = (limit == 0) ? analysis.hotspots.size()
+                                      : std::min(limit, analysis.hotspots.size());
+
+    for (size_t i = 0; i < count; ++i) {
+        const inspector::FunctionSummary& hs = analysis.hotspots[i];
+        const inspector::Symbol* sym = find_symbol(data, hs.symbol_id);
+        const char* name = (sym != nullptr) ? sym->name.c_str() : "<unknown>";
+
+        const double incl_ms = static_cast<double>(hs.inclusive_ns) / 1'000'000.0;
+        const double self_ms = static_cast<double>(hs.observed_self_ns) / 1'000'000.0;
+        const double self_pct = (static_cast<double>(hs.observed_self_ns) * 100.0) / total_ns;
+
+        std::printf("%-8" PRIu64 " %-6" PRIu64 " %-12.3f %-12.3f %-6.1f%% %s\n",
+                    hs.call_count,
+                    hs.recursive_calls,
+                    incl_ms,
+                    self_ms,
+                    self_pct,
+                    name);
+    }
+
+    if (data.header.mode == 0 && count > 0) {
+        std::printf("\nNote: always_on mode filters internal and vendor calls; OBS_SELF includes filtered callees.\n");
+    }
+}
+
+void print_tree_node(const inspector::TraceData& data,
+                     const inspector::AnalysisResult& analysis,
+                     uint32_t node_id,
+                     size_t indent) {
+    const inspector::CallNode& node = analysis.nodes[node_id];
+    const inspector::Symbol* sym = find_symbol(data, node.symbol_id);
+    const char* name = (sym != nullptr) ? sym->name.c_str() : "<unknown>";
+
+    for (size_t i = 0; i < indent; ++i) {
+        std::printf("  ");
+    }
+
+    const double incl_ms = static_cast<double>(node.inclusive_ns) / 1'000'000.0;
+    const double self_ms = static_cast<double>(node.observed_self_ns) / 1'000'000.0;
+
+    std::printf("%s  incl=%.3fms self=%.3fms", name, incl_ms, self_ms);
+    if (node.fiber_id > 0) {
+        std::printf(" [fiber=%" PRIu32 "]", node.fiber_id);
+    }
+    if ((node.flags & static_cast<uint8_t>(inspector::EventFlags::Internal)) != 0) {
+        std::printf(" [internal]");
+    }
+    if ((node.flags & static_cast<uint8_t>(inspector::EventFlags::Unwound)) != 0) {
+        std::printf(" [unwound]");
+    }
+    if (node.unclosed) {
+        std::printf(" [unclosed]");
+    }
+    std::printf("\n");
+
+    for (const uint32_t child_id : node.children) {
+        print_tree_node(data, analysis, child_id, indent + 1);
+    }
+}
+
+void print_events(const inspector::TraceData& data) {
+    std::printf("\n%-12s %-10s %-6s %-6s %s\n", "TIME(us)", "EVENT", "DEPTH", "FLAGS", "SYMBOL");
+    for (const inspector::Event& ev : data.events) {
+        const double ts_us = static_cast<double>(ev.timestamp_ns) / 1'000.0;
+        if (ev.type == inspector::EventType::FiberSwitch) {
+            std::printf("%-12.2f %-10s %-6u 0x%02x   fiber=%" PRIu32 "\n",
                         ts_us,
                         event_type_str(ev.type),
                         static_cast<unsigned>(ev.depth),
                         static_cast<unsigned>(ev.flags),
-                        name);
+                        ev.symbol_id);
+            continue;
         }
+        const inspector::Symbol* sym = find_symbol(data, ev.symbol_id);
+        const char* name = (sym != nullptr) ? sym->name.c_str() : "-";
+        std::printf("%-12.2f %-10s %-6u 0x%02x   %s\n",
+                    ts_us,
+                    event_type_str(ev.type),
+                    static_cast<unsigned>(ev.depth),
+                    static_cast<unsigned>(ev.flags),
+                    name);
+    }
+}
+
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (const char c : s) {
+        switch (c) {
+            case '"':
+                out.append("\\\"");
+                break;
+            case '\\':
+                out.append("\\\\");
+                break;
+            case '\n':
+                out.append("\\n");
+                break;
+            case '\r':
+                out.append("\\r");
+                break;
+            case '\t':
+                out.append("\\t");
+                break;
+            default:
+                out.push_back(c);
+                break;
+        }
+    }
+    return out;
+}
+
+bool write_chrome_trace(const char* out_path,
+                        const inspector::TraceData& data,
+                        const inspector::AnalysisResult& analysis) {
+    FILE* fp = std::fopen(out_path, "wb");
+    if (fp == nullptr) {
+        return false;
+    }
+
+    std::fprintf(fp, "{\"traceEvents\":[\n");
+    for (size_t i = 0; i < analysis.nodes.size(); ++i) {
+        const inspector::CallNode& node = analysis.nodes[i];
+        const inspector::Symbol* sym = find_symbol(data, node.symbol_id);
+        const std::string name = json_escape(sym != nullptr ? sym->name : "<unknown>");
+        const std::string file = json_escape(sym != nullptr ? sym->filename : "");
+        const uint32_t line = (sym != nullptr) ? sym->line : 0;
+
+        const double ts_us = static_cast<double>(node.start_ns) / 1'000.0;
+        const double dur_us = static_cast<double>(node.inclusive_ns) / 1'000.0;
+
+        std::fprintf(fp,
+                     "  {\"name\":\"%s\",\"cat\":\"php\",\"ph\":\"X\",\"ts\":%.3f,\"dur\":%.3f,"
+                     "\"pid\":%" PRIu32 ",\"tid\":%" PRIu32
+                     ",\"args\":{\"file\":\"%s\",\"line\":%" PRIu32 ",\"self_us\":%.3f}}%s\n",
+                     name.c_str(),
+                     ts_us,
+                     dur_us,
+                     data.header.pid,
+                     node.fiber_id,
+                     file.c_str(),
+                     line,
+                     static_cast<double>(node.observed_self_ns) / 1'000.0,
+                     (i + 1 < analysis.nodes.size()) ? "," : "");
+    }
+    std::fprintf(fp, "]}\n");
+
+    return std::fclose(fp) == 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(
+            stderr,
+            "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--events] [--chrome-trace <out.json>]\n",
+            argv[0]);
+        return 1;
+    }
+
+    const std::string_view path = argv[1];
+    bool show_summary = false;
+    bool show_tree = false;
+    bool show_hotspots = false;
+    bool show_events = false;
+    const char* chrome_trace_path = nullptr;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--summary") {
+            show_summary = true;
+        } else if (arg == "--tree") {
+            show_tree = true;
+        } else if (arg == "--hotspots") {
+            show_hotspots = true;
+        } else if (arg == "--events") {
+            show_events = true;
+        } else if (arg == "--chrome-trace" && i + 1 < argc) {
+            chrome_trace_path = argv[++i];
+        } else {
+            std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
+    if (!show_summary && !show_tree && !show_hotspots && !show_events &&
+        chrome_trace_path == nullptr) {
+        show_summary = true;
+    }
+
+    inspector::TraceData data;
+    if (!inspector::read_trace_file(path, data)) {
+        std::fprintf(stderr, "Failed to read trace file: %s\n", argv[1]);
+        return 1;
+    }
+
+    const inspector::AnalysisResult analysis = inspector::analyze_trace(data);
+
+    if (show_summary) {
+        print_summary(data, analysis);
+        if (!show_hotspots && !analysis.hotspots.empty()) {
+            print_hotspots(data, analysis, 10);
+        }
+    }
+    if (show_hotspots) {
+        print_hotspots(data, analysis, 0);
+    }
+    if (show_tree) {
+        std::printf("\nCall Tree:\n");
+        for (const uint32_t root_id : analysis.root_nodes) {
+            print_tree_node(data, analysis, root_id, 0);
+        }
+    }
+    if (show_events) {
+        print_events(data);
+    }
+    if (chrome_trace_path != nullptr) {
+        if (!write_chrome_trace(chrome_trace_path, data, analysis)) {
+            std::fprintf(stderr, "Failed to write Chrome Trace JSON: %s\n", chrome_trace_path);
+            return 1;
+        }
+        std::printf("Wrote Chrome Trace JSON to %s (%zu spans)\n",
+                    chrome_trace_path,
+                    analysis.nodes.size());
     }
 
     return 0;
