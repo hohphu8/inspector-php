@@ -80,10 +80,12 @@ void print_hotspots(const inspector::TraceData& data,
     const double total_ns =
         (data.header.duration_ns > 0) ? static_cast<double>(data.header.duration_ns) : 1.0;
 
-    std::printf("\n%-8s %-6s %-12s %-12s %-7s %s\n",
+    std::printf("\n%-8s %-6s %-11s %-11s %-11s %-12s %-7s %s\n",
                 "CALLS",
                 "REC",
-                "INCL(ms)",
+                "WALL(ms)",
+                "ACTIVE(ms)",
+                "SUSP(ms)",
                 "OBS_SELF(ms)",
                 "SELF%",
                 "SYMBOL");
@@ -96,14 +98,18 @@ void print_hotspots(const inspector::TraceData& data,
         const inspector::Symbol* sym = find_symbol(data, hs.symbol_id);
         const char* name = (sym != nullptr) ? sym->name.c_str() : "<unknown>";
 
-        const double incl_ms = static_cast<double>(hs.inclusive_ns) / 1'000'000.0;
+        const double wall_ms = static_cast<double>(hs.wall_ns) / 1'000'000.0;
+        const double active_ms = static_cast<double>(hs.active_ns) / 1'000'000.0;
+        const double susp_ms = static_cast<double>(hs.suspended_ns) / 1'000'000.0;
         const double self_ms = static_cast<double>(hs.observed_self_ns) / 1'000'000.0;
         const double self_pct = (static_cast<double>(hs.observed_self_ns) * 100.0) / total_ns;
 
-        std::printf("%-8" PRIu64 " %-6" PRIu64 " %-12.3f %-12.3f %-6.1f%% %s\n",
+        std::printf("%-8" PRIu64 " %-6" PRIu64 " %-11.3f %-11.3f %-11.3f %-12.3f %-6.1f%% %s\n",
                     hs.call_count,
                     hs.recursive_calls,
-                    incl_ms,
+                    wall_ms,
+                    active_ms,
+                    susp_ms,
                     self_ms,
                     self_pct,
                     name);
@@ -126,10 +132,21 @@ void print_tree_node(const inspector::TraceData& data,
         std::printf("  ");
     }
 
-    const double incl_ms = static_cast<double>(node.inclusive_ns) / 1'000'000.0;
+    const double wall_ms = static_cast<double>(node.wall_ns) / 1'000'000.0;
+    const double active_ms = static_cast<double>(node.active_ns) / 1'000'000.0;
+    const double susp_ms = static_cast<double>(node.suspended_ns) / 1'000'000.0;
     const double self_ms = static_cast<double>(node.observed_self_ns) / 1'000'000.0;
 
-    std::printf("%s  incl=%.3fms self=%.3fms", name, incl_ms, self_ms);
+    if (node.suspended_ns > 0) {
+        std::printf("%s  wall=%.3fms active=%.3fms susp=%.3fms self=%.3fms",
+                    name,
+                    wall_ms,
+                    active_ms,
+                    susp_ms,
+                    self_ms);
+    } else {
+        std::printf("%s  wall=%.3fms self=%.3fms", name, wall_ms, self_ms);
+    }
     if (node.fiber_id > 0) {
         std::printf(" [fiber=%" PRIu32 "]", node.fiber_id);
     }
@@ -218,12 +235,13 @@ bool write_chrome_trace(const char* out_path,
         const uint32_t line = (sym != nullptr) ? sym->line : 0;
 
         const double ts_us = static_cast<double>(node.start_ns) / 1'000.0;
-        const double dur_us = static_cast<double>(node.inclusive_ns) / 1'000.0;
+        const double dur_us = static_cast<double>(node.wall_ns) / 1'000.0;
 
         std::fprintf(fp,
                      "  {\"name\":\"%s\",\"cat\":\"php\",\"ph\":\"X\",\"ts\":%.3f,\"dur\":%.3f,"
                      "\"pid\":%" PRIu32 ",\"tid\":%" PRIu32
-                     ",\"args\":{\"file\":\"%s\",\"line\":%" PRIu32 ",\"self_us\":%.3f}}%s\n",
+                     ",\"args\":{\"file\":\"%s\",\"line\":%" PRIu32
+                     ",\"active_us\":%.3f,\"suspended_us\":%.3f,\"self_us\":%.3f}}%s\n",
                      name.c_str(),
                      ts_us,
                      dur_us,
@@ -231,6 +249,8 @@ bool write_chrome_trace(const char* out_path,
                      node.fiber_id,
                      file.c_str(),
                      line,
+                     static_cast<double>(node.active_ns) / 1'000.0,
+                     static_cast<double>(node.suspended_ns) / 1'000.0,
                      static_cast<double>(node.observed_self_ns) / 1'000.0,
                      (i + 1 < analysis.nodes.size()) ? "," : "");
     }
