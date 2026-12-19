@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PHP Inspector DevTools</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-name">inspector-php</span>
+      <span id="sse-badge" class="badge badge-muted">connecting</span>
+    </div>
+    <div class="topbar-actions">
+      <input id="filter-uri" type="search" placeholder="Filter by URI..." autocomplete="off">
+      <button id="btn-refresh" class="btn">Refresh</button>
+      <button id="btn-clear" class="btn btn-danger">Clear</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <span>Requests</span>
+        <span id="req-count" class="muted">0</span>
+      </div>
+      <div id="trace-list" class="trace-list"></div>
+    </aside>
+
+    <section class="detail">
+      <div id="empty-state" class="empty-state">
+        <p>Select a request on the left or execute a PHP request with <code>inspector.enabled=1</code>.</p>
+      </div>
+
+      <div id="trace-view" class="trace-view hidden">
+        <div class="detail-header">
+          <div>
+            <div class="detail-title">
+              <span id="d-method" class="method-tag">GET</span>
+              <span id="d-uri" class="uri-text">/</span>
+            </div>
+            <div id="d-meta" class="muted meta-line"></div>
+          </div>
+          <div class="detail-actions">
+            <a id="btn-perfetto" class="btn" href="#" download>Export Perfetto JSON</a>
+          </div>
+        </div>
+
+        <div id="kpi-strip" class="kpi-strip"></div>
+
+        <nav class="tabs">
+          <button class="tab active" data-tab="flame">Timeline / Flame Graph</button>
+          <button class="tab" data-tab="hotspots">Hotspots</button>
+          <button class="tab" data-tab="tree">Call Tree</button>
+        </nav>
+
+        <div id="tab-flame" class="tab-panel active">
+          <div class="flame-toolbar">
+            <span id="zoom-info" class="muted">Full request</span>
+            <button id="btn-reset-zoom" class="btn btn-sm">Reset Zoom</button>
+          </div>
+          <div class="flame-wrap">
+            <canvas id="flame-canvas"></canvas>
+            <div id="flame-tooltip" class="tooltip hidden"></div>
+          </div>
+        </div>
+
+        <div id="tab-hotspots" class="tab-panel">
+          <div id="hotspots-note" class="notice hidden"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th data-sort="call_count" class="num">Calls</th>
+                  <th data-sort="recursive_calls" class="num">Rec</th>
+                  <th data-sort="wall_ns" class="num">Wall (ms)</th>
+                  <th data-sort="active_ns" class="num">Active (ms)</th>
+                  <th data-sort="suspended_ns" class="num">Susp (ms)</th>
+                  <th data-sort="unobserved_ns" class="num">Unobs (ms)</th>
+                  <th data-sort="observed_self_ns" class="num sorted">Obs Self (ms)</th>
+                  <th class="num">Self %</th>
+                  <th>Symbol</th>
+                </tr>
+              </thead>
+              <tbody id="hotspots-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="tab-tree" class="tab-panel">
+          <div class="flame-toolbar">
+            <span id="tree-info" class="muted">0 nodes</span>
+            <div class="topbar-actions">
+              <button id="btn-tree-expand-roots" class="btn btn-sm">Expand Roots</button>
+              <button id="btn-tree-collapse-all" class="btn btn-sm">Collapse All</button>
+            </div>
+          </div>
+          <div id="tree-viewport" class="tree-viewport">
+            <div id="tree-spacer" class="tree-spacer">
+              <div id="tree-rows" class="tree-rows"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
