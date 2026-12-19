@@ -4,13 +4,131 @@
 
 #include "php.h"
 #include "ext/standard/info.h"
+#include "Zend/zend_observer.h"
 #include "php_inspector.h"
 #include "inspector_arginfo.h"
 #include "inspector_bridge.h"
 
 #include <limits.h>
+#include <string.h>
 
 ZEND_DECLARE_MODULE_GLOBALS(inspector)
+
+static bool g_observer_registered = false;
+
+static bool inspector_is_own_function(const zend_function *func)
+{
+    if (func->type != ZEND_INTERNAL_FUNCTION || func->common.function_name == NULL) {
+        return false;
+    }
+    const zend_string *name = func->common.function_name;
+    return ZSTR_LEN(name) >= 10 && memcmp(ZSTR_VAL(name), "inspector_", 10) == 0;
+}
+
+static bool inspector_is_vendor_file(const zend_string *filename)
+{
+    if (filename == NULL || ZSTR_LEN(filename) == 0) {
+        return false;
+    }
+    const char *path = ZSTR_VAL(filename);
+    return strstr(path, "/vendor/") != NULL || strstr(path, "\\vendor\\") != NULL;
+}
+
+static void inspector_on_fcall_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!inspector_bridge_is_active())) {
+        return;
+    }
+
+    const zend_function *func = ex->func;
+    if (UNEXPECTED(func == NULL || func->common.function_name == NULL)) {
+        return;
+    }
+
+    const uint8_t flags = (func->type == ZEND_INTERNAL_FUNCTION)
+        ? INSPECTOR_FLAG_INTERNAL
+        : INSPECTOR_FLAG_NONE;
+
+    const uintptr_t key = (uintptr_t)func;
+    uint32_t symbol_id = inspector_bridge_lookup_symbol(key);
+
+    if (UNEXPECTED(symbol_id == 0)) {
+        const char *class_name = NULL;
+        size_t class_len = 0;
+        if (func->common.scope != NULL && func->common.scope->name != NULL) {
+            class_name = ZSTR_VAL(func->common.scope->name);
+            class_len = ZSTR_LEN(func->common.scope->name);
+        }
+
+        const char *func_name = ZSTR_VAL(func->common.function_name);
+        const size_t func_len = ZSTR_LEN(func->common.function_name);
+
+        const char *filename = NULL;
+        size_t filename_len = 0;
+        uint32_t line = 0;
+        if (ZEND_USER_CODE(func->type)) {
+            if (func->op_array.filename != NULL) {
+                filename = ZSTR_VAL(func->op_array.filename);
+                filename_len = ZSTR_LEN(func->op_array.filename);
+            }
+            line = func->op_array.line_start;
+        }
+
+        symbol_id = inspector_bridge_intern_symbol(
+            key,
+            class_name, class_len,
+            func_name, func_len,
+            filename, filename_len,
+            line,
+            flags);
+        if (UNEXPECTED(symbol_id == 0)) {
+            return;
+        }
+    }
+
+    inspector_bridge_func_begin(symbol_id, flags);
+}
+
+static void inspector_on_fcall_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!inspector_bridge_is_active())) {
+        return;
+    }
+
+    const uint8_t extra_flags = (EG(exception) != NULL)
+        ? INSPECTOR_FLAG_UNWOUND
+        : INSPECTOR_FLAG_NONE;
+
+    inspector_bridge_func_end(extra_flags);
+}
+
+static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *ex)
+{
+    zend_observer_fcall_handlers handlers = {NULL, NULL};
+    const zend_function *func = ex->func;
+
+    if (func == NULL || func->common.function_name == NULL) {
+        return handlers;
+    }
+
+    if (inspector_is_own_function(func)) {
+        return handlers;
+    }
+
+    const uint8_t mode = inspector_mode_from_str(INSPECTOR_G(mode));
+    if (mode == INSPECTOR_MODE_ALWAYS_ON) {
+        if (func->type == ZEND_INTERNAL_FUNCTION) {
+            return handlers;
+        }
+        if (ZEND_USER_CODE(func->type) && inspector_is_vendor_file(func->op_array.filename)) {
+            return handlers;
+        }
+    }
+
+    handlers.begin = inspector_on_fcall_begin;
+    handlers.end = inspector_on_fcall_end;
+    return handlers;
+}
 
 static PHP_INI_MH(OnUpdateBufferCapacity)
 {
@@ -54,6 +172,7 @@ PHP_FUNCTION(inspector_status)
     array_init(return_value);
     add_assoc_bool(return_value, "enabled", INSPECTOR_G(enabled));
     add_assoc_bool(return_value, "active", stats.active);
+    add_assoc_bool(return_value, "observer_registered", g_observer_registered);
     add_assoc_string(return_value, "mode", inspector_mode_to_str(stats.mode));
     add_assoc_string(return_value, "socket", INSPECTOR_G(socket) ? INSPECTOR_G(socket) : "");
     add_assoc_long(return_value, "buffer_capacity", (zend_long)stats.buffer_capacity);
@@ -61,6 +180,34 @@ PHP_FUNCTION(inspector_status)
     add_assoc_long(return_value, "request_count", (zend_long)stats.request_count);
     add_assoc_long(return_value, "event_count", (zend_long)stats.event_count);
     add_assoc_long(return_value, "dropped_count", (zend_long)stats.dropped_count);
+    add_assoc_long(return_value, "symbol_count", (zend_long)stats.symbol_count);
+}
+
+PHP_FUNCTION(inspector_events)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    const size_t count = inspector_bridge_event_count();
+    array_init_size(return_value, (uint32_t)count);
+
+    for (size_t i = 0; i < count; ++i) {
+        inspector_event_view_t ev;
+        if (!inspector_bridge_get_event(i, &ev)) {
+            break;
+        }
+
+        zval item;
+        array_init_size(&item, 8);
+        add_assoc_string(&item, "type", inspector_event_type_to_str(ev.type));
+        add_assoc_string(&item, "name", ev.name ? ev.name : "");
+        add_assoc_string(&item, "filename", ev.filename ? ev.filename : "");
+        add_assoc_long(&item, "line", (zend_long)ev.line);
+        add_assoc_long(&item, "symbol_id", (zend_long)ev.symbol_id);
+        add_assoc_long(&item, "depth", (zend_long)ev.depth);
+        add_assoc_long(&item, "flags", (zend_long)ev.flags);
+        add_assoc_long(&item, "timestamp_ns", (zend_long)ev.timestamp_ns);
+        add_next_index_zval(return_value, &item);
+    }
 }
 
 PHP_MINIT_FUNCTION(inspector)
@@ -76,12 +223,19 @@ PHP_MINIT_FUNCTION(inspector)
         return FAILURE;
     }
 
+    g_observer_registered = false;
+    if (INSPECTOR_G(enabled)) {
+        zend_observer_fcall_register(inspector_observer_init);
+        g_observer_registered = true;
+    }
+
     return SUCCESS;
 }
 
 PHP_MSHUTDOWN_FUNCTION(inspector)
 {
     inspector_bridge_shutdown();
+    g_observer_registered = false;
     UNREGISTER_INI_ENTRIES();
     return SUCCESS;
 }
@@ -115,6 +269,7 @@ PHP_MINFO_FUNCTION(inspector)
     php_info_print_table_row(2, "inspector support", "enabled");
     php_info_print_table_row(2, "inspector version", PHP_INSPECTOR_VERSION);
     php_info_print_table_row(2, "event struct size", event_size_buf);
+    php_info_print_table_row(2, "observer registered", g_observer_registered ? "yes" : "no");
     php_info_print_table_end();
 
     DISPLAY_INI_ENTRIES();

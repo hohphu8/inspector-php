@@ -2,6 +2,7 @@
 #define INSPECTOR_BRIDGE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -13,25 +14,62 @@ enum {
     INSPECTOR_MODE_DEEP = 1,
 };
 
+enum {
+    INSPECTOR_FLAG_NONE = 0,
+    INSPECTOR_FLAG_INTERNAL = 1U << 0,
+    INSPECTOR_FLAG_UNWOUND = 1U << 1,
+    INSPECTOR_FLAG_TRUNCATED = 1U << 2,
+};
+
 typedef struct inspector_stats_t {
     uint64_t request_count;
     uint64_t last_request_duration_ns;
     uint64_t event_count;
     uint64_t dropped_count;
+    uint64_t symbol_count;
     uint32_t buffer_capacity;
     uint32_t event_size;
     bool active;
     uint8_t mode;
 } inspector_stats_t;
 
+typedef struct inspector_event_view_t {
+    uint64_t timestamp_ns;
+    uint32_t symbol_id;
+    uint16_t depth;
+    uint8_t type;
+    uint8_t flags;
+    const char *name;
+    const char *filename;
+    uint32_t line;
+} inspector_event_view_t;
+
 uint8_t inspector_mode_from_str(const char *mode);
 const char *inspector_mode_to_str(uint8_t mode);
+const char *inspector_event_type_to_str(uint8_t type);
 
 bool inspector_bridge_init(uint32_t buffer_capacity);
 void inspector_bridge_shutdown(void);
 void inspector_bridge_request_begin(bool enabled, uint8_t mode);
 void inspector_bridge_request_end(void);
+
+bool inspector_bridge_is_active(void);
+uint32_t inspector_bridge_lookup_symbol(uintptr_t func_ptr);
+uint32_t inspector_bridge_intern_symbol(uintptr_t func_ptr,
+                                        const char *class_name,
+                                        size_t class_len,
+                                        const char *func_name,
+                                        size_t func_len,
+                                        const char *filename,
+                                        size_t filename_len,
+                                        uint32_t line,
+                                        uint8_t flags);
+void inspector_bridge_func_begin(uint32_t symbol_id, uint8_t flags);
+void inspector_bridge_func_end(uint8_t extra_flags);
+
 void inspector_bridge_get_stats(inspector_stats_t *out);
+size_t inspector_bridge_event_count(void);
+bool inspector_bridge_get_event(size_t index, inspector_event_view_t *out);
 
 #ifdef __cplusplus
 }
