@@ -9,6 +9,7 @@ option(INSPECTOR_ENABLE_SANITIZERS "Enable ASan and UBSan for C++ targets" OFF)
 option(INSPECTOR_BUILD_TESTS "Build C++ unit tests" ON)
 
 add_subdirectory(core)
+add_subdirectory(cli)
 
 if(INSPECTOR_BUILD_TESTS)
     enable_testing()
