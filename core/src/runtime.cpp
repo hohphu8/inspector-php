@@ -23,8 +23,15 @@ bool Runtime::init(uint32_t buffer_capacity) noexcept {
     }
 
     try {
-        call_stack_.clear();
-        call_stack_.reserve(kInitialCallStackReserve);
+        fiber_stacks_.clear();
+        fiber_stacks_.reserve(8);
+        FiberStack main_stack{};
+        main_stack.ctx = 0;
+        main_stack.fiber_id = 0;
+        main_stack.frames.reserve(kInitialCallStackReserve);
+        fiber_stacks_.push_back(std::move(main_stack));
+        active_fiber_index_ = 0;
+        next_fiber_id_ = 1;
         last_trace_path_.clear();
     } catch (...) {
         (void)buffer_.allocate(0);
@@ -39,6 +46,7 @@ bool Runtime::init(uint32_t buffer_capacity) noexcept {
     pid_ = static_cast<uint32_t>(::getpid());
     current_mode_ = Mode::AlwaysOn;
     request_active_ = false;
+    trace_incomplete_ = false;
     initialized_ = true;
     return true;
 }
@@ -46,10 +54,13 @@ bool Runtime::init(uint32_t buffer_capacity) noexcept {
 void Runtime::shutdown() noexcept {
     (void)buffer_.allocate(0);
     symbols_.reset();
-    call_stack_.clear();
-    call_stack_.shrink_to_fit();
+    fiber_stacks_.clear();
+    fiber_stacks_.shrink_to_fit();
+    active_fiber_index_ = 0;
+    next_fiber_id_ = 1;
     last_trace_path_.clear();
     request_active_ = false;
+    trace_incomplete_ = false;
     initialized_ = false;
 }
 
@@ -58,12 +69,28 @@ void Runtime::on_request_begin(bool enabled, Mode mode) noexcept {
         return;
     }
 
+    // PHP-FPM forks workers after MINIT; refresh PID per request so workers
+    // never collide on trace filenames or request counters.
+    const auto current_pid = static_cast<uint32_t>(::getpid());
+    if (pid_ != current_pid) {
+        pid_ = current_pid;
+        request_count_ = 0;
+    }
+
     buffer_.reset();
     symbols_.reset();
-    call_stack_.clear();
+    if (!fiber_stacks_.empty()) {
+        fiber_stacks_.resize(1);
+        fiber_stacks_[0].ctx = 0;
+        fiber_stacks_[0].fiber_id = 0;
+        fiber_stacks_[0].frames.clear();
+    }
+    active_fiber_index_ = 0;
+    next_fiber_id_ = 1;
     last_trace_path_.clear();
     current_mode_ = mode;
     request_active_ = enabled;
+    trace_incomplete_ = false;
     request_start_ns_ = 0;
     wall_start_ns_ = 0;
 
@@ -93,13 +120,18 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
     const uint64_t elapsed = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
     last_request_duration_ns_ = elapsed;
 
+    const bool truncated = buffer_.truncated();
+    uint8_t end_flags = static_cast<uint8_t>(EventFlags::None);
+    if (truncated || trace_incomplete_) {
+        end_flags |= static_cast<uint8_t>(EventFlags::Truncated);
+    }
+
     buffer_.push(Event{
         .timestamp_ns = elapsed,
         .symbol_id = 0,
         .depth = 0,
         .type = EventType::RequestEnd,
-        .flags = buffer_.truncated() ? static_cast<uint8_t>(EventFlags::Truncated)
-                                     : static_cast<uint8_t>(EventFlags::None),
+        .flags = end_flags,
     });
 
     if (!meta.trace_dir.empty()) {
@@ -114,10 +146,17 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
             path.append(std::to_string(request_count_));
             path.append(".itrace");
 
+            uint8_t hdr_flags = static_cast<uint8_t>(TraceFlags::None);
+            if (truncated) {
+                hdr_flags |= static_cast<uint8_t>(TraceFlags::Truncated);
+            }
+            if (trace_incomplete_) {
+                hdr_flags |= static_cast<uint8_t>(TraceFlags::Incomplete);
+            }
+
             TraceHeader header{};
             header.mode = static_cast<uint8_t>(current_mode_);
-            header.flags = buffer_.truncated() ? static_cast<uint8_t>(TraceFlags::Truncated)
-                                               : static_cast<uint8_t>(TraceFlags::None);
+            header.flags = hdr_flags;
             header.pid = pid_;
             header.wall_start_ns = wall_start_ns_;
             header.duration_ns = elapsed;
@@ -132,22 +171,99 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         }
     }
 
-    call_stack_.clear();
+    if (!fiber_stacks_.empty()) {
+        fiber_stacks_.resize(1);
+        fiber_stacks_[0].frames.clear();
+    }
+    active_fiber_index_ = 0;
     request_active_ = false;
 }
 
-void Runtime::on_func_begin(uint32_t symbol_id, uint8_t flags) noexcept {
-    if (!request_active_) {
+void Runtime::mark_incomplete() noexcept {
+    trace_incomplete_ = true;
+}
+
+Runtime::FiberStack* Runtime::find_or_create_fiber(uintptr_t ctx) noexcept {
+    for (auto& fs : fiber_stacks_) {
+        if (fs.ctx == ctx) {
+            return &fs;
+        }
+    }
+
+    try {
+        FiberStack fs{};
+        fs.ctx = ctx;
+        fs.fiber_id = next_fiber_id_++;
+        fs.frames.reserve(64);
+        fiber_stacks_.push_back(std::move(fs));
+        return &fiber_stacks_.back();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void Runtime::on_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx) noexcept {
+    if (!is_func_tracing_active() || fiber_stacks_.empty()) {
         return;
     }
 
-    const size_t depth = call_stack_.size();
+    // Bind main fiber context on the first switch out of main.
+    if (fiber_stacks_[0].ctx == 0 && from_ctx != 0) {
+        fiber_stacks_[0].ctx = from_ctx;
+    }
+
+    FiberStack* target = find_or_create_fiber(to_ctx);
+    if (target == nullptr) {
+        mark_incomplete();
+        return;
+    }
+
+    active_fiber_index_ = static_cast<size_t>(target - fiber_stacks_.data());
+    const uint16_t clamped_depth = static_cast<uint16_t>(
+        std::min<size_t>(target->frames.size(), std::numeric_limits<uint16_t>::max()));
+
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t elapsed = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+
+    buffer_.push(Event{
+        .timestamp_ns = elapsed,
+        .symbol_id = target->fiber_id,
+        .depth = clamped_depth,
+        .type = EventType::FiberSwitch,
+        .flags = static_cast<uint8_t>(EventFlags::None),
+    });
+}
+
+void Runtime::on_fiber_destroy(uintptr_t ctx) noexcept {
+    if (!request_active_ || ctx == 0 || fiber_stacks_.size() <= 1) {
+        return;
+    }
+
+    // Keep index 0 (main fiber); only clear destroyed child fiber stacks.
+    for (size_t i = 1; i < fiber_stacks_.size(); ++i) {
+        if (fiber_stacks_[i].ctx == ctx) {
+            fiber_stacks_[i].frames.clear();
+            fiber_stacks_[i].ctx = 0;
+            return;
+        }
+    }
+}
+
+void Runtime::on_func_begin(uintptr_t frame_ptr, uint32_t symbol_id, uint8_t flags) noexcept {
+    if (!is_func_tracing_active() || fiber_stacks_.empty()) {
+        return;
+    }
+
+    auto& frames = fiber_stacks_[active_fiber_index_].frames;
+    const size_t depth = frames.size();
     const uint16_t clamped_depth = static_cast<uint16_t>(
         std::min<size_t>(depth, std::numeric_limits<uint16_t>::max()));
 
     try {
-        call_stack_.push_back(Frame{symbol_id, flags});
+        frames.push_back(Frame{frame_ptr, symbol_id, flags});
     } catch (...) {
+        // Stop function tracing for this request to prevent shadow stack desync.
+        mark_incomplete();
         return;
     }
 
@@ -163,15 +279,25 @@ void Runtime::on_func_begin(uint32_t symbol_id, uint8_t flags) noexcept {
     });
 }
 
-void Runtime::on_func_end(uint8_t extra_flags) noexcept {
-    if (!request_active_ || call_stack_.empty()) {
+void Runtime::on_func_end(uintptr_t frame_ptr, uint8_t extra_flags) noexcept {
+    if (!is_func_tracing_active() || fiber_stacks_.empty()) {
         return;
     }
 
-    const Frame frame = call_stack_.back();
-    call_stack_.pop_back();
+    auto& frames = fiber_stacks_[active_fiber_index_].frames;
+    if (frames.empty()) {
+        mark_incomplete();
+        return;
+    }
 
-    const size_t depth = call_stack_.size();
+    const Frame frame = frames.back();
+    if (frame_ptr != 0 && frame.frame_ptr != 0 && frame.frame_ptr != frame_ptr) {
+        mark_incomplete();
+        return;
+    }
+    frames.pop_back();
+
+    const size_t depth = frames.size();
     const uint16_t clamped_depth = static_cast<uint16_t>(
         std::min<size_t>(depth, std::numeric_limits<uint16_t>::max()));
 
@@ -196,7 +322,9 @@ RuntimeStats Runtime::stats() const noexcept {
         .symbol_count = static_cast<uint64_t>(symbols_.size()),
         .buffer_capacity = static_cast<uint32_t>(buffer_.capacity()),
         .event_size = static_cast<uint32_t>(sizeof(Event)),
+        .pid = pid_,
         .active = request_active_,
+        .incomplete = trace_incomplete_,
         .mode = current_mode_,
     };
 }

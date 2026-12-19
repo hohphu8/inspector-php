@@ -31,7 +31,9 @@ struct RuntimeStats {
     uint64_t symbol_count = 0;
     uint32_t buffer_capacity = 0;
     uint32_t event_size = sizeof(Event);
+    uint32_t pid = 0;
     bool active = false;
+    bool incomplete = false;
     Mode mode = Mode::AlwaysOn;
 };
 
@@ -61,11 +63,18 @@ public:
         return symbols_.intern(key, class_name, func_name, filename, line, flags);
     }
 
-    void on_func_begin(uint32_t symbol_id, uint8_t flags) noexcept;
-    void on_func_end(uint8_t extra_flags) noexcept;
+    void on_func_begin(uintptr_t frame_ptr, uint32_t symbol_id, uint8_t flags) noexcept;
+    void on_func_end(uintptr_t frame_ptr, uint8_t extra_flags) noexcept;
+    void on_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx) noexcept;
+    void on_fiber_destroy(uintptr_t ctx) noexcept;
+    void mark_incomplete() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool is_request_active() const noexcept { return request_active_; }
+    [[nodiscard]] bool is_func_tracing_active() const noexcept {
+        return request_active_ && !trace_incomplete_;
+    }
+    [[nodiscard]] bool is_incomplete() const noexcept { return trace_incomplete_; }
     [[nodiscard]] RuntimeStats stats() const noexcept;
     [[nodiscard]] const EventBuffer& buffer() const noexcept { return buffer_; }
     [[nodiscard]] const SymbolTable& symbols() const noexcept { return symbols_; }
@@ -73,13 +82,24 @@ public:
 
 private:
     struct Frame {
+        uintptr_t frame_ptr;
         uint32_t symbol_id;
         uint8_t flags;
     };
 
+    struct FiberStack {
+        uintptr_t ctx = 0;
+        uint32_t fiber_id = 0;
+        std::vector<Frame> frames;
+    };
+
+    FiberStack* find_or_create_fiber(uintptr_t ctx) noexcept;
+
     EventBuffer buffer_;
     SymbolTable symbols_;
-    std::vector<Frame> call_stack_;
+    std::vector<FiberStack> fiber_stacks_;
+    size_t active_fiber_index_ = 0;
+    uint32_t next_fiber_id_ = 1;
     std::string last_trace_path_;
     uint64_t request_count_ = 0;
     uint64_t request_start_ns_ = 0;
@@ -89,6 +109,7 @@ private:
     Mode current_mode_ = Mode::AlwaysOn;
     bool initialized_ = false;
     bool request_active_ = false;
+    bool trace_incomplete_ = false;
 };
 
 }  // namespace inspector

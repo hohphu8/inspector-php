@@ -14,6 +14,7 @@ enum class EventType : uint8_t {
     Exception = 5,
     Query = 6,
     HttpRequest = 7,
+    FiberSwitch = 8,
 };
 
 enum class EventFlags : uint8_t {

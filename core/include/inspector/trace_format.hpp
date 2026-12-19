@@ -19,6 +19,7 @@ inline constexpr uint16_t kTraceFormatVersion = 1;
 enum class TraceFlags : uint8_t {
     None = 0,
     Truncated = 1U << 0,
+    Incomplete = 1U << 1,
 };
 
 struct TraceHeader {
