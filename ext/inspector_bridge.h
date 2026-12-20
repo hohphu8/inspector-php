@@ -26,6 +26,7 @@ enum {
     INSPECTOR_QUERY_OP_QUERY = 0,
     INSPECTOR_QUERY_OP_EXEC = 1,
     INSPECTOR_QUERY_OP_EXECUTE = 2,
+    INSPECTOR_QUERY_OP_PREPARE = 3,
 };
 
 typedef struct inspector_stats_t {
@@ -104,7 +105,14 @@ void inspector_bridge_fiber_destroy(uintptr_t ctx);
 void inspector_bridge_mark_incomplete(void);
 
 void inspector_bridge_pdo_prepare_begin(uintptr_t frame_ptr, const char *sql, size_t sql_len);
-void inspector_bridge_pdo_prepare_end(uintptr_t frame_ptr, uint32_t stmt_obj_handle);
+void inspector_bridge_pdo_prepare_end(uintptr_t frame_ptr,
+                                      uint32_t stmt_obj_handle,
+                                      bool is_error,
+                                      const char *origin_file,
+                                      size_t origin_file_len,
+                                      uint32_t origin_line,
+                                      const char *origin_func,
+                                      size_t origin_func_len);
 void inspector_bridge_pdo_query_begin(uintptr_t frame_ptr,
                                       uint8_t op,
                                       const char *sql,

@@ -26,4 +26,4 @@ var_dump($status['incomplete']);
 int(6)
 int(6)
 bool(true)
-bool(false)
+bool(true)

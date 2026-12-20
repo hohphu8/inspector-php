@@ -84,6 +84,8 @@ const char *inspector_query_op_to_str(uint8_t op) {
             return "exec";
         case inspector::QueryOp::Execute:
             return "execute";
+        case inspector::QueryOp::Prepare:
+            return "prepare";
     }
     return "unknown";
 }
@@ -182,8 +184,20 @@ void inspector_bridge_pdo_prepare_begin(uintptr_t frame_ptr, const char *sql, si
     g_runtime.on_pdo_prepare_begin(frame_ptr, make_sv(sql, sql_len));
 }
 
-void inspector_bridge_pdo_prepare_end(uintptr_t frame_ptr, uint32_t stmt_obj_handle) {
-    g_runtime.on_pdo_prepare_end(frame_ptr, stmt_obj_handle);
+void inspector_bridge_pdo_prepare_end(uintptr_t frame_ptr,
+                                      uint32_t stmt_obj_handle,
+                                      bool is_error,
+                                      const char *origin_file,
+                                      size_t origin_file_len,
+                                      uint32_t origin_line,
+                                      const char *origin_func,
+                                      size_t origin_func_len) {
+    g_runtime.on_pdo_prepare_end(frame_ptr,
+                                 stmt_obj_handle,
+                                 is_error,
+                                 make_sv(origin_file, origin_file_len),
+                                 origin_line,
+                                 make_sv(origin_func, origin_func_len));
 }
 
 void inspector_bridge_pdo_query_begin(uintptr_t frame_ptr,

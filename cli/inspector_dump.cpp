@@ -110,9 +110,22 @@ void print_queries(const inspector::TraceData& data, const inspector::AnalysisRe
         std::printf("\nSQL Timeline:\n");
         std::printf("%-10s %-10s %-8s %s\n", "START(ms)", "DUR(ms)", "OP", "SQL");
         for (const auto& q : data.queries) {
-            const char* op_s = (q.op == inspector::QueryOp::Exec)
-                                   ? "exec"
-                                   : (q.op == inspector::QueryOp::Execute ? "execute" : "query");
+            const char* op_s = "query";
+            switch (q.op) {
+                case inspector::QueryOp::Exec:
+                    op_s = "exec";
+                    break;
+                case inspector::QueryOp::Execute:
+                    op_s = "execute";
+                    break;
+                case inspector::QueryOp::Prepare:
+                    op_s = "prepare";
+                    break;
+                case inspector::QueryOp::Query:
+                default:
+                    op_s = "query";
+                    break;
+            }
             std::printf("%-10.3f %-10.3f %-8s %s\n",
                         static_cast<double>(q.start_ns) / 1'000'000.0,
                         static_cast<double>(q.duration_ns) / 1'000'000.0,

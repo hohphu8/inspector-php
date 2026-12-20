@@ -235,15 +235,36 @@ static void inspector_on_pdo_prepare_begin(zend_execute_data *ex)
 
 static void inspector_on_pdo_prepare_end(zend_execute_data *ex, zval *retval)
 {
+    bool is_error = (EG(exception) != NULL);
     uint32_t handle = 0;
     if (retval != NULL) {
         zval *rv = retval;
         ZVAL_DEREF(rv);
         if (Z_TYPE_P(rv) == IS_OBJECT) {
             handle = Z_OBJ_HANDLE_P(rv);
+        } else if (Z_TYPE_P(rv) == IS_FALSE) {
+            is_error = true;
         }
     }
-    inspector_bridge_pdo_prepare_end((uintptr_t)ex, handle);
+
+    const char *origin_file = NULL;
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    if (UNEXPECTED(is_error)) {
+        inspector_resolve_origin(
+            ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+    }
+
+    inspector_bridge_pdo_prepare_end((uintptr_t)ex,
+                                     handle,
+                                     is_error,
+                                     origin_file,
+                                     origin_file_len,
+                                     origin_line,
+                                     func_buf,
+                                     func_len);
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_on_fcall_end(ex, retval);
     }
@@ -314,7 +335,24 @@ static void inspector_on_pdo_stmt_execute_begin(zend_execute_data *ex)
     if (Z_TYPE(ex->This) != IS_OBJECT) {
         return;
     }
-    const uint32_t handle = Z_OBJ_HANDLE(ex->This);
+    zend_object *obj = Z_OBJ(ex->This);
+    const uint32_t handle = obj->handle;
+
+    // Prefer PDOStatement::$queryString maintained by ext/pdo for both prepare()
+    // and query() statements so handle reuse and >4096 statements never misattribute SQL.
+    zval rv;
+    ZVAL_UNDEF(&rv);
+    const char *sql = NULL;
+    size_t sql_len = 0;
+    zval *qs = zend_read_property(obj->ce, obj, "queryString", sizeof("queryString") - 1, 1, &rv);
+    if (qs != NULL) {
+        zval *deref = qs;
+        ZVAL_DEREF(deref);
+        if (Z_TYPE_P(deref) == IS_STRING && Z_STRLEN_P(deref) > 0) {
+            sql = Z_STRVAL_P(deref);
+            sql_len = Z_STRLEN_P(deref);
+        }
+    }
 
     const char *origin_file = NULL;
     size_t origin_file_len = 0;
@@ -326,14 +364,18 @@ static void inspector_on_pdo_stmt_execute_begin(zend_execute_data *ex)
 
     inspector_bridge_pdo_query_begin((uintptr_t)ex,
                                      INSPECTOR_QUERY_OP_EXECUTE,
-                                     NULL,
-                                     0,
+                                     sql,
+                                     sql_len,
                                      handle,
                                      origin_file,
                                      origin_file_len,
                                      origin_line,
                                      func_buf,
                                      func_len);
+
+    if (Z_TYPE(rv) != IS_UNDEF) {
+        zval_ptr_dtor(&rv);
+    }
 }
 
 static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *ex)
