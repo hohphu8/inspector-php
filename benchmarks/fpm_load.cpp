@@ -188,12 +188,20 @@ bool fcgi_request(const std::string& fpm_sock,
     const uint8_t begin_body[8] = {0, 1, 0, 0, 0, 0, 0, 0};
     append_record(req, kFcgiBeginRequest, begin_body, sizeof(begin_body));
 
+    const size_t qpos = request_uri.find('?');
+    const std::string_view qs =
+        (qpos == std::string_view::npos) ? std::string_view{} : request_uri.substr(qpos + 1);
+
     std::vector<uint8_t> params;
-    params.reserve(256);
+    params.reserve(320);
     append_param(params, "SCRIPT_FILENAME", script_filename);
+    append_param(params, "SCRIPT_NAME", "/index.php");
     append_param(params, "REQUEST_METHOD", "GET");
     append_param(params, "REQUEST_URI", request_uri);
-    append_param(params, "QUERY_STRING", "");
+    append_param(params, "QUERY_STRING", qs);
+    append_param(params, "HTTP_HOST", "localhost");
+    append_param(params, "SERVER_NAME", "localhost");
+    append_param(params, "SERVER_PORT", "80");
     append_param(params, "SERVER_PROTOCOL", "HTTP/1.1");
     append_param(params, "GATEWAY_INTERFACE", "CGI/1.1");
     append_param(params, "CONTENT_LENGTH", "0");
@@ -289,6 +297,7 @@ int main(int argc, char** argv) {
     std::string fpm_sock;
     std::string script_filename;
     std::string uri_prefix = "/req";
+    std::string exact_uri;
     std::string expect_substr = "OK";
     int expect_status = 200;
     uint64_t total_requests = 100;
@@ -309,6 +318,8 @@ int main(int argc, char** argv) {
             concurrency = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--uri-prefix" && i + 1 < argc) {
             uri_prefix = argv[++i];
+        } else if (arg == "--exact-uri" && i + 1 < argc) {
+            exact_uri = argv[++i];
         } else if (arg == "--expect" && i + 1 < argc) {
             expect_substr = argv[++i];
         } else if (arg == "--expect-status" && i + 1 < argc) {
@@ -316,8 +327,8 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "Usage: %s --fpm-socket <sock> --script <file> [--requests N] "
-                         "[--warmup W] [--concurrency C] [--uri-prefix /req] [--expect OK] "
-                         "[--expect-status 200]\n",
+                         "[--warmup W] [--concurrency C] [--uri-prefix /req] [--exact-uri /path] "
+                         "[--expect OK] [--expect-status 200]\n",
                          argv[0]);
             return 1;
         }
@@ -329,7 +340,7 @@ int main(int argc, char** argv) {
     }
 
     for (uint64_t i = 0; i < warmup_requests; ++i) {
-        const std::string uri = "/warmup/" + std::to_string(i);
+        const std::string uri = exact_uri.empty() ? ("/warmup/" + std::to_string(i)) : exact_uri;
         if (!fcgi_request(fpm_sock, script_filename, uri, expect_substr, expect_status)) {
             std::fprintf(stderr, "Warmup request %" PRIu64 " failed\n", i);
             return 1;
@@ -354,7 +365,8 @@ int main(int argc, char** argv) {
                 if (id >= total_requests) {
                     break;
                 }
-                const std::string uri = uri_prefix + "/" + std::to_string(id);
+                const std::string uri =
+                    exact_uri.empty() ? (uri_prefix + "/" + std::to_string(id)) : exact_uri;
                 const uint64_t r0 = inspector::monotonic_now_ns();
                 const bool ok =
                     fcgi_request(fpm_sock, script_filename, uri, expect_substr, expect_status);
