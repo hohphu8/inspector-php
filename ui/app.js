@@ -174,6 +174,13 @@
     return (ns / 1e6).toFixed(3);
   }
 
+  function fmtDur(ns) {
+    if (!Number.isFinite(ns) || ns <= 0) return "0 ns";
+    if (ns < 1_000) return `${Math.round(ns)} ns`;
+    if (ns < 1_000_000) return `${(ns / 1e3).toFixed(2)} µs`;
+    return `${(ns / 1e6).toFixed(3)} ms`;
+  }
+
   function fmtMem(bytes) {
     return (bytes / (1024 * 1024)).toFixed(2) + " MiB";
   }
@@ -359,16 +366,13 @@
   function toggleLivePause() {
     state.livePaused = !state.livePaused;
     if (!state.livePaused && state.pendingLiveTraces.length > 0) {
-      const filter = els.filterUri.value.trim().toLowerCase();
       const merged = [...state.pendingLiveTraces, ...state.traces];
       const seen = new Set();
       const deduped = [];
       for (const t of merged) {
         if (seen.has(t.id)) continue;
         seen.add(t.id);
-        if (!filter || t.uri.toLowerCase().includes(filter)) {
-          deduped.push(t);
-        }
+        deduped.push(t);
         if (deduped.length >= 200) break;
       }
       const added = state.pendingLiveTraces.length;
@@ -440,8 +444,14 @@
     return Math.max(10_000_000, median * 2);
   }
 
+  function getUriFilteredTraces() {
+    const uriFilter = els.filterUri.value.trim().toLowerCase();
+    if (!uriFilter) return state.traces;
+    return state.traces.filter((t) => (t.uri || "").toLowerCase().includes(uriFilter));
+  }
+
   function getFilteredTraces() {
-    const list = state.traces;
+    const list = getUriFilteredTraces();
     const slowThr = computeSlowThresholdNs(list);
     if (state.quickFilter === "n1") {
       return list.filter((t) => (t.n_plus_one_count || 0) > 0);
@@ -459,7 +469,7 @@
   }
 
   function updateQuickFilterCounts() {
-    const list = state.traces;
+    const list = getUriFilteredTraces();
     const slowThr = computeSlowThresholdNs(list);
     const counts = {
       all: list.length,
@@ -481,12 +491,12 @@
       btn.textContent = k === "all" || c === 0 ? labels[k] : `${labels[k]} (${c})`;
       btn.classList.toggle("active", state.quickFilter === k);
       if (k === "slow") {
-        btn.title = `Duration >= ${fmtMs(slowThr)} ms (max(10ms, 2x median))`;
+        btn.title = `Duration >= ${fmtDur(slowThr)} (max(10ms, 2x median))`;
       }
     });
   }
 
-  async function fetchTraces() {
+  async function fetchTraces(forceRefresh = false) {
     if (state.listAbort) {
       state.listAbort.abort();
     }
@@ -505,8 +515,10 @@
       const data = await resp.json();
       if (seq !== state.listSeq) return;
       state.traces = data.traces || [];
-      state.pendingLiveTraces = [];
-      updatePauseButton();
+      if (!state.livePaused || forceRefresh) {
+        state.pendingLiveTraces = [];
+        updatePauseButton();
+      }
       renderTraceList();
       if (state.selectedId === null && state.traces.length > 0) {
         selectTrace(state.traces[0].id);
@@ -1340,7 +1352,7 @@
       ctx.lineTo(rx0 + rw - 0.5, state.sceneH);
       ctx.stroke();
 
-      const deltaText = `Δ ${fmtMs(state.rangeSelect.endNs - state.rangeSelect.startNs)} ms`;
+      const deltaText = `Δ ${fmtDur(state.rangeSelect.endNs - state.rangeSelect.startNs)}`;
       ctx.font = "11px ui-monospace, monospace";
       const tw = ctx.measureText(deltaText).width + 12;
       const lx = clamp(rx0 + rw / 2 - tw / 2, 4, state.sceneW - tw - 4);
@@ -1476,8 +1488,8 @@
 
     els.zoomInfo.textContent =
       state.viewMode === "flame"
-        ? `Left-Heavy · ${fmtMs(viewSpan)} ms (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`
-        : `${fmtMs(viewStart)} - ${fmtMs(viewEnd)} ms (${fmtMs(viewSpan)} ms)`;
+        ? `Left-Heavy · ${fmtDur(viewSpan)} (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`
+        : `${fmtMs(viewStart)} - ${fmtMs(viewEnd)} ms (${fmtDur(viewSpan)})`;
 
     // Time grid & ruler ticks
     ctx.fillStyle = "#8b95ab";
@@ -1554,7 +1566,7 @@
           ctx.clip();
           ctx.fillStyle = "#f8fafc";
           const pct = ((agg.totalWallNs * 100) / totalAgg).toFixed(1);
-          const suffix = `(${fmtMs(agg.totalWallNs)}ms · ${pct}%${agg.callCount > 1 ? ` · x${agg.callCount}` : ""})`;
+          const suffix = `(${fmtDur(agg.totalWallNs)} · ${pct}%${agg.callCount > 1 ? ` · x${agg.callCount}` : ""})`;
           const label = formatSpanLabel(ctx, sym.name, suffix, w - 10);
           ctx.fillText(label, x0 + 5, y + 16);
           ctx.restore();
@@ -1637,7 +1649,7 @@
         ctx.rect(x0 + 4, y, w - 8, h);
         ctx.clip();
         ctx.fillStyle = "#f8fafc";
-        const label = formatSpanLabel(ctx, sym.name, `(${fmtMs(n.wall_ns)}ms)`, w - 10);
+        const label = formatSpanLabel(ctx, sym.name, `(${fmtDur(n.wall_ns)})`, w - 10);
         ctx.fillText(label, x0 + 5, y + 16);
         ctx.restore();
       }
@@ -1775,21 +1787,34 @@
         if (n.end_ns >= startNs && n.start_ns <= endNs) callsIn++;
       }
       let sqlIn = 0;
-      let sqlNs = 0;
+      let sqlFullNs = 0;
+      const sqlOverlapIntervals = [];
       for (const q of d.queries || []) {
         const qe = q.start_ns + Math.max(1, q.duration_ns);
         if (qe >= startNs && q.start_ns <= endNs) {
           sqlIn++;
-          sqlNs += q.duration_ns;
+          sqlFullNs += q.duration_ns;
+          const ovStart = Math.max(q.start_ns, startNs);
+          const ovEnd = Math.min(qe, endNs);
+          if (ovEnd > ovStart) {
+            sqlOverlapIntervals.push([ovStart, ovEnd]);
+          }
         }
       }
+      const sqlOverlapNs = mergeIntervalsTotalNs(sqlOverlapIntervals);
+      const sqlTimeDesc =
+        sqlIn === 0
+          ? "0"
+          : sqlOverlapNs === sqlFullNs
+            ? `${sqlIn} (${fmtDur(sqlOverlapNs)})`
+            : `${sqlIn} (${fmtDur(sqlOverlapNs)} in range · ${fmtDur(sqlFullNs)} full query duration)`;
 
       el.className = "span-inspector is-range";
       el.innerHTML = `
         <div class="inspector-top">
           <div class="inspector-title">
             <span class="badge badge-accent">Range Selection</span>
-            <span>${fmtMs(startNs)} ms &rarr; ${fmtMs(endNs)} ms (Δ ${fmtMs(endNs - startNs)} ms)</span>
+            <span>${fmtMs(startNs)} ms &rarr; ${fmtMs(endNs)} ms (Δ ${fmtDur(endNs - startNs)})</span>
           </div>
           <div class="inspector-actions">
             <button class="btn btn-sm btn-primary" data-insp-act="zoom-range">Zoom to Range (F)</button>
@@ -1798,7 +1823,7 @@
         </div>
         <div class="inspector-meta">
           <span>Overlapping PHP spans: <strong>${callsIn}</strong></span>
-          <span>SQL queries in range: <strong>${sqlIn}</strong> (${fmtMs(sqlNs)} ms)</span>
+          <span>SQL queries in range: <strong>${sqlTimeDesc}</strong></span>
         </div>`;
       return;
     }
@@ -1836,9 +1861,9 @@
         ${buildAggBreadcrumbHtml(a.id)}
         <div class="inspector-meta">
           <span>Origin: <strong>${esc(loc)}</strong></span>
-          <span>Total Wall: <strong>${fmtMs(a.totalWallNs)} ms (${pct}%)</strong></span>
-          <span>Total Obs Self: <strong>${fmtMs(a.totalSelfNs)} ms</strong></span>
-          <span>Avg/Call: <strong>${fmtMs(avgNs)} ms</strong></span>
+          <span>Total Wall: <strong>${fmtDur(a.totalWallNs)} (${pct}%)</strong></span>
+          <span>Total Obs Self: <strong>${fmtDur(a.totalSelfNs)}</strong></span>
+          <span>Avg/Call: <strong>${fmtDur(avgNs)}</strong></span>
         </div>`;
       return;
     }
@@ -1875,11 +1900,11 @@
         <div class="inspector-meta">
           <span>Origin: <strong>${esc(loc)}</strong></span>
           <span>Start: <strong>${fmtMs(n.start_ns)} ms</strong></span>
-          <span>Wall: <strong>${fmtMs(n.wall_ns)} ms</strong></span>
-          <span>Active: <strong>${fmtMs(n.active_ns)} ms</strong></span>
-          <span>Obs Self: <strong>${fmtMs(n.observed_self_ns)} ms</strong></span>
-          ${n.suspended_ns > 0 ? `<span>Susp: <strong>${fmtMs(n.suspended_ns)} ms</strong></span>` : ""}
-          ${n.unobserved_ns > 0 ? `<span>Unobs: <strong>${fmtMs(n.unobserved_ns)} ms</strong></span>` : ""}
+          <span>Wall: <strong>${fmtDur(n.wall_ns)}</strong></span>
+          <span>Active: <strong>${fmtDur(n.active_ns)}</strong></span>
+          <span>Obs Self: <strong>${fmtDur(n.observed_self_ns)}</strong></span>
+          ${n.suspended_ns > 0 ? `<span>Susp: <strong>${fmtDur(n.suspended_ns)}</strong></span>` : ""}
+          ${n.unobserved_ns > 0 ? `<span>Unobs: <strong>${fmtDur(n.unobserved_ns)}</strong></span>` : ""}
         </div>`;
       return;
     }
@@ -1932,7 +1957,7 @@
         ${sqlCrumbHtml}
         <div class="inspector-meta">
           <span>Start: <strong>${fmtMs(q.start_ns)} ms</strong></span>
-          <span>Duration: <strong>${fmtMs(q.duration_ns)} ms</strong></span>
+          <span>Duration: <strong>${fmtDur(q.duration_ns)}</strong></span>
         </div>
         <div class="inspector-sql-box">${esc(q.sql)}</div>`;
     }
@@ -1998,11 +2023,11 @@
           <tr class="db-query-row" data-query-idx="${idx}" title="Click to zoom to this query on Timeline">
             <td class="num">${idx + 1}</td>
             <td class="num">${fmtMs(q.start_ns)}</td>
-            <td class="num"><strong>${fmtMs(q.duration_ns)}</strong></td>
+            <td class="num"><strong>${fmtDur(q.duration_ns)}</strong></td>
             <td>${esc(q.op)}${errTag}</td>
             <td title="${esc(q.origin_func || "")}">${esc(origin)}</td>
             <td class="sql-cell" title="${esc(q.sql)}">${esc(q.sql)}</td>
-            <td><button class="btn btn-sm" data-copy-sql="${idx}">Copy</button></td>
+            <td class="sticky-action"><button class="btn btn-sm" data-copy-sql="${idx}">Copy</button></td>
           </tr>`;
       })
       .join("");
@@ -2254,16 +2279,30 @@
   let filterTimer = null;
   els.filterUri.addEventListener("input", () => {
     clearTimeout(filterTimer);
-    filterTimer = setTimeout(fetchTraces, 160);
+    if (state.livePaused) {
+      // While paused, filter the frozen sidebar snapshot client-side so pending traces stay paused.
+      renderTraceList();
+      return;
+    }
+    filterTimer = setTimeout(() => fetchTraces(false), 160);
   });
 
   els.btnRefresh.addEventListener("click", () => {
-    fetchTraces();
+    fetchTraces(true);
     showToast("Refreshed traces");
   });
 
   els.btnClear.addEventListener("click", async () => {
-    await fetch("/api/traces", { method: "DELETE" });
+    try {
+      const resp = await fetch("/api/traces", { method: "DELETE" });
+      if (!resp.ok) {
+        showToast(`Failed to clear traces (HTTP ${resp.status})`);
+        return;
+      }
+    } catch (_) {
+      showToast("Failed to clear traces (network error)");
+      return;
+    }
     state.traces = [];
     state.pendingLiveTraces = [];
     state.baseline = null;
@@ -2550,24 +2589,30 @@
     renderTreeViewport();
   });
 
-  // ---- Flame Canvas Mouse, Wheel (Shift+Wheel vertical scroll fix!), 2D Pan & Shift+Drag Range ----
+  // ---- Flame Canvas Mouse, Wheel (Wheel=zoom, Shift+Wheel=pan, Alt+Wheel=scroll Y), 2D Pan & Shift+Drag Range ----
 
   els.canvas.addEventListener(
     "wheel",
     (e) => {
       if (!state.detail) return;
+      e.preventDefault();
 
-      // Shift + Wheel scrolls vertically across all OSes (Windows/Linux map Shift+Wheel to deltaX).
-      if (e.shiftKey) {
-        e.preventDefault();
+      const bounds = els.canvas.getBoundingClientRect();
+      const plotW = Math.max(1, bounds.width - FLAME_PAD_X * 2);
+
+      // Alt + Wheel scrolls vertically inside tall flame graphs.
+      if (e.altKey) {
         const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
         els.flameWrap.scrollTop += delta;
         return;
       }
 
-      e.preventDefault();
-      const bounds = els.canvas.getBoundingClientRect();
-      const plotW = Math.max(1, bounds.width - FLAME_PAD_X * 2);
+      // Shift + Wheel pans horizontally along the timeline (handles Windows/Linux deltaX swap).
+      if (e.shiftKey) {
+        const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+        panByFraction((delta * 1.4) / plotW, false);
+        return;
+      }
 
       // Horizontal trackpad swipe pans horizontally.
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 0) {
@@ -2626,8 +2671,8 @@
       els.tooltip.innerHTML =
         `<strong>${esc(s.name)}</strong> <span class="badge badge-accent">×${a.callCount}</span><br>` +
         `<span class="muted">${esc(loc)}</span><br>` +
-        `total wall: ${fmtMs(a.totalWallNs)} ms (${pct}%) · self: ${fmtMs(a.totalSelfNs)} ms<br>` +
-        `avg: ${fmtMs(a.totalWallNs / Math.max(1, a.callCount))} ms/call`;
+        `total wall: ${fmtDur(a.totalWallNs)} (${pct}%) · self: ${fmtDur(a.totalSelfNs)}<br>` +
+        `avg: ${fmtDur(a.totalWallNs / Math.max(1, a.callCount))}/call`;
     } else if (hit.query) {
       const q = hit.query;
       const loc = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "(unknown origin)";
@@ -2635,7 +2680,7 @@
       els.tooltip.innerHTML =
         `<strong>SQL (${esc(q.op)})</strong>${errBadge}<br>` +
         `<span class="muted">${esc(loc)}</span><br>` +
-        `duration: ${fmtMs(q.duration_ns)} ms · start: ${fmtMs(q.start_ns)} ms<br>` +
+        `duration: ${fmtDur(q.duration_ns)} · start: ${fmtMs(q.start_ns)} ms<br>` +
         `${esc(q.sql.slice(0, 220))}`;
     } else {
       const n = hit.node;
@@ -2644,9 +2689,9 @@
       els.tooltip.innerHTML =
         `<strong>${esc(s.name)}</strong><br>` +
         `<span class="muted">${esc(loc)}</span><br>` +
-        `wall: ${fmtMs(n.wall_ns)} ms · active: ${fmtMs(n.active_ns)} ms<br>` +
-        `self: ${fmtMs(n.observed_self_ns)} ms · susp: ${fmtMs(n.suspended_ns)} ms` +
-        (n.unobserved_ns > 0 ? `<br>unobserved: ${fmtMs(n.unobserved_ns)} ms` : "");
+        `wall: ${fmtDur(n.wall_ns)} · active: ${fmtDur(n.active_ns)}<br>` +
+        `self: ${fmtDur(n.observed_self_ns)} · susp: ${fmtDur(n.suspended_ns)}` +
+        (n.unobserved_ns > 0 ? `<br>unobserved: ${fmtDur(n.unobserved_ns)}` : "");
     }
     els.tooltip.style.left = `${Math.min(window.innerWidth - 380, e.clientX + 14)}px`;
     els.tooltip.style.top = `${Math.min(window.innerHeight - 140, e.clientY + 14)}px`;
@@ -2997,7 +3042,7 @@
       return;
     }
     if (key === "r" || key === "R") {
-      fetchTraces();
+      fetchTraces(true);
       showToast("Refreshed traces");
       return;
     }

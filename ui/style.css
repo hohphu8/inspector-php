@@ -1063,10 +1063,32 @@ input[type="search"]:focus {
 }
 
 .sql-cell {
-  max-width: 560px;
+  max-width: 400px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.data-table th.sticky-action,
+.data-table td.sticky-action {
+  position: sticky;
+  right: 0;
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+  box-shadow: -6px 0 12px rgba(0, 0, 0, 0.35);
+  text-align: right;
+}
+
+.data-table th.sticky-action {
+  z-index: 3;
+}
+
+.data-table td.sticky-action {
+  z-index: 1;
+}
+
+.data-table tbody tr:hover td.sticky-action {
+  background: var(--panel-alt);
 }
 
 .modal-backdrop {
