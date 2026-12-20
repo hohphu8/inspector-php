@@ -8,6 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **CK13 (Real-World Laravel 13 + PHP-FPM + OPcache Integration and Hardening)**:
+  - Capture failed `PDO::prepare()` errors (exception, warning, and silent modes) as `QueryOp::Prepare` error records, avoiding stack walks on successful prepares (`ext/inspector.c`, `core/`, `cli/`, `daemon/`).
+  - Read `PDOStatement::$queryString` directly in `PDOStatement::execute()` hooks so `PDO::query()` handle reuse and >4096 prepared statements never misattribute or silently drop SQL.
+  - Include `buffer_.dropped() > 0` in `Runtime::stats().incomplete` and compute `TraceFlags::Truncated` after pushing `RequestEnd`.
+  - Decouple `inspectord` `epoll` I/O from `deserialize_trace`/`analyze_trace`/SQLite writes via a bounded background ingest worker (`256` frames / `128 MiB`) with atomic server stats (`overload_dropped`), `1 MiB` best-effort `SO_RCVBUF`, and synchronized generation-based `DELETE /api/traces` (`Clear`) + SSE purge.
+  - Switch `AF_UNIX` client send to progress-based stall timeout (`socket_timeout_ms`) with a per-iteration checked hard deadline (`max(timeout_ms * 10, 100 ms)`) and ceiling-rounded `poll()` wait.
+  - Extend `benchmarks/fpm_load.cpp` with `--exact-uri` and standard CGI headers; add `benchmarks/laravel_run.php` and `test-laravel` / `bench-laravel` Makefile targets (`docs/ck13.md`).
 - **CK12 (Request Comparison)**:
   - C++20 trace diff engine (`core/include/inspector/compare.hpp`, `core/src/compare.cpp`) with banded exact monotonic SQL call-site alignment, SQL error prioritization, and incomplete-trace status handling.
   - `GET /api/compare?base=<id>&target=<id>` endpoint in `inspectord` with strict `std::from_chars` ID validation.

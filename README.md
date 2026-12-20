@@ -106,8 +106,10 @@ make test-core       # Run C++ unit tests (RelWithDebInfo)
 make test-core-asan  # Run C++ unit tests with ASan, UBSan, and LSan
 make test-ext        # Run PHPT extension test suite
 make test-fpm        # Run multi-worker PHP-FPM integrity and backpressure tests
+make test-laravel    # Verify inspector on a real Laravel app with PHP-FPM + OPcache
 make bench           # Run C++ microbenchmarks and PHP overhead suite
 make bench-fpm       # Run PHP-FPM + OPcache multi-worker verification and benchmarks
+make bench-laravel   # Run multi-round Laravel + PHP-FPM + OPcache overhead benchmarks
 make clean           # Remove build artifacts
 ```
 
@@ -134,6 +136,7 @@ make clean           # Remove build artifacts
 - [CK08-CK09](docs/ck08.md): Embedded HTTP/SSE API and DevTools Web UI (realtime list, Canvas timeline/flame graph, hotspots, call tree)
 - [CK10-CK11](docs/ck10.md): PDO SQL instrumentation, `/vendor/` origin resolution, `.itrace` v2, SQL fingerprinting, N+1 detection, and Database UI tab
 - [CK12](docs/ck12.md): Request comparison engine, `GET /api/compare`, `inspector-dump --compare`, and Web UI Compare tab
+- [CK13](docs/ck13.md): Real-world Laravel 13 + PHP-FPM + OPcache integration, edge-case hardening, and multi-round overhead benchmarks
 
 ## Contributing and security
 
