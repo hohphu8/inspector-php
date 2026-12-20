@@ -34,11 +34,12 @@ var_dump(count($files));
 $raw = file_get_contents($files[0]);
 var_dump(substr($raw, 0, 8) === "INSPTRC\0");
 
-$hdr = unpack('vversion/Cmode/Cflags/Vpid/Pwall/Pdur/Pmem/Pdropped/Vsyms/Vevts/vmlen/vulen', substr($raw, 8, 52));
+$hdr = unpack('vversion/Cmode/Cflags/Vpid/Pwall/Pdur/Pmem/Pdropped/Vsyms/Vevts/vmlen/vulen/Vqcnt', substr($raw, 8, 56));
 var_dump($hdr['version']);
 var_dump($hdr['mode']);
 var_dump($hdr['syms']);
 var_dump($hdr['evts']);
+var_dump($hdr['qcnt']);
 var_dump($hdr['mem'] > 0);
 var_dump(substr($raw, 64, $hdr['mlen']));
 
@@ -52,9 +53,10 @@ foreach ($files as $f) {
 string(2) "42"
 int(1)
 bool(true)
-int(1)
+int(2)
 int(0)
 int(2)
 int(6)
+int(0)
 bool(true)
 string(3) "CLI"

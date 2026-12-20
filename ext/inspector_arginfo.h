@@ -4,12 +4,15 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_inspector_status, 0, 0, IS_ARRAY
 ZEND_END_ARG_INFO()
 
 #define arginfo_inspector_events arginfo_inspector_status
+#define arginfo_inspector_queries arginfo_inspector_status
 
 ZEND_FUNCTION(inspector_status);
 ZEND_FUNCTION(inspector_events);
+ZEND_FUNCTION(inspector_queries);
 
 static const zend_function_entry ext_functions[] = {
     ZEND_FE(inspector_status, arginfo_inspector_status)
     ZEND_FE(inspector_events, arginfo_inspector_events)
+    ZEND_FE(inspector_queries, arginfo_inspector_queries)
     ZEND_FE_END
 };

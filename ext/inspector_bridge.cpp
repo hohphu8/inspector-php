@@ -76,6 +76,18 @@ const char *inspector_event_type_to_str(uint8_t type) {
     return "unknown";
 }
 
+const char *inspector_query_op_to_str(uint8_t op) {
+    switch (static_cast<inspector::QueryOp>(op)) {
+        case inspector::QueryOp::Query:
+            return "query";
+        case inspector::QueryOp::Exec:
+            return "exec";
+        case inspector::QueryOp::Execute:
+            return "execute";
+    }
+    return "unknown";
+}
+
 bool inspector_bridge_init(uint32_t buffer_capacity) {
     return g_runtime.init(buffer_capacity);
 }
@@ -166,6 +178,37 @@ void inspector_bridge_mark_incomplete(void) {
     g_runtime.mark_incomplete();
 }
 
+void inspector_bridge_pdo_prepare_begin(uintptr_t frame_ptr, const char *sql, size_t sql_len) {
+    g_runtime.on_pdo_prepare_begin(frame_ptr, make_sv(sql, sql_len));
+}
+
+void inspector_bridge_pdo_prepare_end(uintptr_t frame_ptr, uint32_t stmt_obj_handle) {
+    g_runtime.on_pdo_prepare_end(frame_ptr, stmt_obj_handle);
+}
+
+void inspector_bridge_pdo_query_begin(uintptr_t frame_ptr,
+                                      uint8_t op,
+                                      const char *sql,
+                                      size_t sql_len,
+                                      uint32_t stmt_obj_handle,
+                                      const char *origin_file,
+                                      size_t origin_file_len,
+                                      uint32_t origin_line,
+                                      const char *origin_func,
+                                      size_t origin_func_len) {
+    g_runtime.on_pdo_query_begin(frame_ptr,
+                                 static_cast<inspector::QueryOp>(op),
+                                 make_sv(sql, sql_len),
+                                 stmt_obj_handle,
+                                 make_sv(origin_file, origin_file_len),
+                                 origin_line,
+                                 make_sv(origin_func, origin_func_len));
+}
+
+void inspector_bridge_pdo_query_end(uintptr_t frame_ptr, bool is_error) {
+    g_runtime.on_pdo_query_end(frame_ptr, is_error);
+}
+
 void inspector_bridge_get_stats(inspector_stats_t *out) {
     if (out == nullptr) {
         return;
@@ -177,6 +220,8 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     out->event_count = stats.event_count;
     out->dropped_count = stats.dropped_count;
     out->symbol_count = stats.symbol_count;
+    out->query_count = stats.query_count;
+    out->dropped_queries = stats.dropped_queries;
     out->buffer_capacity = stats.buffer_capacity;
     out->event_size = stats.event_size;
     out->pid = stats.pid;
@@ -225,6 +270,32 @@ bool inspector_bridge_get_event(size_t index, inspector_event_view_t *out) {
     out->name = "";
     out->filename = "";
     out->line = 0;
+    return true;
+}
+
+size_t inspector_bridge_query_count(void) {
+    return g_runtime.queries().size();
+}
+
+bool inspector_bridge_get_query(size_t index, inspector_query_view_t *out) {
+    if (out == nullptr) {
+        return false;
+    }
+
+    const auto &queries = g_runtime.queries();
+    if (index >= queries.size()) {
+        return false;
+    }
+
+    const inspector::QueryRecord &q = queries[index];
+    out->start_ns = q.start_ns;
+    out->duration_ns = q.duration_ns;
+    out->origin_line = q.origin_line;
+    out->op = static_cast<uint8_t>(q.op);
+    out->flags = q.flags;
+    out->sql = q.sql.c_str();
+    out->origin_file = q.origin_file.c_str();
+    out->origin_func = q.origin_func.c_str();
     return true;
 }
 

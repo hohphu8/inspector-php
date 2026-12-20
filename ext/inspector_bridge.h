@@ -22,12 +22,20 @@ enum {
     INSPECTOR_FLAG_TRUNCATED = 1U << 2,
 };
 
+enum {
+    INSPECTOR_QUERY_OP_QUERY = 0,
+    INSPECTOR_QUERY_OP_EXEC = 1,
+    INSPECTOR_QUERY_OP_EXECUTE = 2,
+};
+
 typedef struct inspector_stats_t {
     uint64_t request_count;
     uint64_t last_request_duration_ns;
     uint64_t event_count;
     uint64_t dropped_count;
     uint64_t symbol_count;
+    uint64_t query_count;
+    uint64_t dropped_queries;
     uint32_t buffer_capacity;
     uint32_t event_size;
     uint32_t pid;
@@ -35,6 +43,17 @@ typedef struct inspector_stats_t {
     bool incomplete;
     uint8_t mode;
 } inspector_stats_t;
+
+typedef struct inspector_query_view_t {
+    uint64_t start_ns;
+    uint64_t duration_ns;
+    uint32_t origin_line;
+    uint8_t op;
+    uint8_t flags;
+    const char *sql;
+    const char *origin_file;
+    const char *origin_func;
+} inspector_query_view_t;
 
 typedef struct inspector_event_view_t {
     uint64_t timestamp_ns;
@@ -59,6 +78,7 @@ typedef struct inspector_request_meta_t {
 uint8_t inspector_mode_from_str(const char *mode);
 const char *inspector_mode_to_str(uint8_t mode);
 const char *inspector_event_type_to_str(uint8_t type);
+const char *inspector_query_op_to_str(uint8_t op);
 
 bool inspector_bridge_init(uint32_t buffer_capacity);
 void inspector_bridge_shutdown(void);
@@ -83,9 +103,25 @@ void inspector_bridge_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx);
 void inspector_bridge_fiber_destroy(uintptr_t ctx);
 void inspector_bridge_mark_incomplete(void);
 
+void inspector_bridge_pdo_prepare_begin(uintptr_t frame_ptr, const char *sql, size_t sql_len);
+void inspector_bridge_pdo_prepare_end(uintptr_t frame_ptr, uint32_t stmt_obj_handle);
+void inspector_bridge_pdo_query_begin(uintptr_t frame_ptr,
+                                      uint8_t op,
+                                      const char *sql,
+                                      size_t sql_len,
+                                      uint32_t stmt_obj_handle,
+                                      const char *origin_file,
+                                      size_t origin_file_len,
+                                      uint32_t origin_line,
+                                      const char *origin_func,
+                                      size_t origin_func_len);
+void inspector_bridge_pdo_query_end(uintptr_t frame_ptr, bool is_error);
+
 void inspector_bridge_get_stats(inspector_stats_t *out);
 size_t inspector_bridge_event_count(void);
 bool inspector_bridge_get_event(size_t index, inspector_event_view_t *out);
+size_t inspector_bridge_query_count(void);
+bool inspector_bridge_get_query(size_t index, inspector_query_view_t *out);
 
 #ifdef __cplusplus
 }

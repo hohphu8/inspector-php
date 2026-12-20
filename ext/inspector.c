@@ -125,6 +125,217 @@ static void inspector_on_fiber_destroy(zend_fiber_context *destroying)
     inspector_bridge_fiber_destroy((uintptr_t)destroying);
 }
 
+static void inspector_resolve_origin(const zend_execute_data *ex,
+                                     const char **out_file,
+                                     size_t *out_file_len,
+                                     uint32_t *out_line,
+                                     char *func_buf,
+                                     size_t func_buf_size,
+                                     size_t *out_func_len)
+{
+    *out_file = "";
+    *out_file_len = 0;
+    *out_line = 0;
+    *out_func_len = 0;
+    func_buf[0] = '\0';
+
+    const zend_execute_data *chosen = NULL;
+    const zend_execute_data *fallback = NULL;
+
+    for (const zend_execute_data *cur = ex->prev_execute_data; cur != NULL; cur = cur->prev_execute_data) {
+        if (cur->func == NULL || !ZEND_USER_CODE(cur->func->type)) {
+            continue;
+        }
+        if (fallback == NULL) {
+            fallback = cur;
+        }
+        if (cur->func->op_array.filename != NULL &&
+            !inspector_is_vendor_file(cur->func->op_array.filename)) {
+            chosen = cur;
+            break;
+        }
+    }
+
+    if (chosen == NULL) {
+        chosen = fallback;
+    }
+    if (chosen == NULL) {
+        return;
+    }
+
+    const zend_op_array *op = &chosen->func->op_array;
+    if (op->filename != NULL) {
+        *out_file = ZSTR_VAL(op->filename);
+        *out_file_len = ZSTR_LEN(op->filename);
+    }
+    if (chosen->opline != NULL) {
+        *out_line = chosen->opline->lineno;
+    } else {
+        *out_line = op->line_start;
+    }
+
+    if (op->function_name != NULL) {
+        if (op->scope != NULL && op->scope->name != NULL) {
+            int n = snprintf(func_buf,
+                             func_buf_size,
+                             "%.*s::%.*s",
+                             (int)ZSTR_LEN(op->scope->name),
+                             ZSTR_VAL(op->scope->name),
+                             (int)ZSTR_LEN(op->function_name),
+                             ZSTR_VAL(op->function_name));
+            if (n > 0) {
+                *out_func_len = ((size_t)n < func_buf_size) ? (size_t)n : (func_buf_size - 1);
+            }
+        } else {
+            int n = snprintf(func_buf,
+                             func_buf_size,
+                             "%.*s",
+                             (int)ZSTR_LEN(op->function_name),
+                             ZSTR_VAL(op->function_name));
+            if (n > 0) {
+                *out_func_len = ((size_t)n < func_buf_size) ? (size_t)n : (func_buf_size - 1);
+            }
+        }
+    } else {
+        int n = snprintf(func_buf, func_buf_size, "{main}");
+        if (n > 0) {
+            *out_func_len = (size_t)n;
+        }
+    }
+}
+
+static bool inspector_extract_first_string_arg(zend_execute_data *ex,
+                                             const char **out_str,
+                                             size_t *out_len)
+{
+    if (ZEND_CALL_NUM_ARGS(ex) < 1) {
+        return false;
+    }
+    zval *arg = ZEND_CALL_ARG(ex, 1);
+    ZVAL_DEREF(arg);
+    if (Z_TYPE_P(arg) != IS_STRING) {
+        return false;
+    }
+    *out_str = Z_STRVAL_P(arg);
+    *out_len = Z_STRLEN_P(arg);
+    return true;
+}
+
+static void inspector_on_pdo_prepare_begin(zend_execute_data *ex)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_on_fcall_begin(ex);
+    }
+    const char *sql = NULL;
+    size_t sql_len = 0;
+    if (inspector_extract_first_string_arg(ex, &sql, &sql_len)) {
+        inspector_bridge_pdo_prepare_begin((uintptr_t)ex, sql, sql_len);
+    }
+}
+
+static void inspector_on_pdo_prepare_end(zend_execute_data *ex, zval *retval)
+{
+    uint32_t handle = 0;
+    if (retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_OBJECT) {
+            handle = Z_OBJ_HANDLE_P(rv);
+        }
+    }
+    inspector_bridge_pdo_prepare_end((uintptr_t)ex, handle);
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_on_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_pdo_direct_begin(zend_execute_data *ex, uint8_t op)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_on_fcall_begin(ex);
+    }
+    const char *sql = NULL;
+    size_t sql_len = 0;
+    if (!inspector_extract_first_string_arg(ex, &sql, &sql_len)) {
+        return;
+    }
+
+    const char *origin_file = NULL;
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    inspector_bridge_pdo_query_begin((uintptr_t)ex,
+                                     op,
+                                     sql,
+                                     sql_len,
+                                     0,
+                                     origin_file,
+                                     origin_file_len,
+                                     origin_line,
+                                     func_buf,
+                                     func_len);
+}
+
+static void inspector_pdo_query_end_common(zend_execute_data *ex, zval *retval)
+{
+    bool is_error = (EG(exception) != NULL);
+    if (!is_error && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_FALSE) {
+            is_error = true;
+        }
+    }
+    inspector_bridge_pdo_query_end((uintptr_t)ex, is_error);
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_on_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_pdo_query_begin(zend_execute_data *ex)
+{
+    inspector_pdo_direct_begin(ex, INSPECTOR_QUERY_OP_QUERY);
+}
+
+static void inspector_on_pdo_exec_begin(zend_execute_data *ex)
+{
+    inspector_pdo_direct_begin(ex, INSPECTOR_QUERY_OP_EXEC);
+}
+
+static void inspector_on_pdo_stmt_execute_begin(zend_execute_data *ex)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_on_fcall_begin(ex);
+    }
+    if (Z_TYPE(ex->This) != IS_OBJECT) {
+        return;
+    }
+    const uint32_t handle = Z_OBJ_HANDLE(ex->This);
+
+    const char *origin_file = NULL;
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    inspector_bridge_pdo_query_begin((uintptr_t)ex,
+                                     INSPECTOR_QUERY_OP_EXECUTE,
+                                     NULL,
+                                     0,
+                                     handle,
+                                     origin_file,
+                                     origin_file_len,
+                                     origin_line,
+                                     func_buf,
+                                     func_len);
+}
+
 static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *ex)
 {
     zend_observer_fcall_handlers handlers = {NULL, NULL};
@@ -144,6 +355,34 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
         handlers.end = inspector_noop_end;
         return handlers;
     }
+
+    if (func->type == ZEND_INTERNAL_FUNCTION && func->common.scope != NULL &&
+        func->common.scope->name != NULL) {
+        if (zend_string_equals_literal_ci(func->common.scope->name, "PDO")) {
+            if (zend_string_equals_literal_ci(func->common.function_name, "prepare")) {
+                handlers.begin = inspector_on_pdo_prepare_begin;
+                handlers.end = inspector_on_pdo_prepare_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "query")) {
+                handlers.begin = inspector_on_pdo_query_begin;
+                handlers.end = inspector_pdo_query_end_common;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "exec")) {
+                handlers.begin = inspector_on_pdo_exec_begin;
+                handlers.end = inspector_pdo_query_end_common;
+                return handlers;
+            }
+        } else if (zend_string_equals_literal_ci(func->common.scope->name, "PDOStatement")) {
+            if (zend_string_equals_literal_ci(func->common.function_name, "execute")) {
+                handlers.begin = inspector_on_pdo_stmt_execute_begin;
+                handlers.end = inspector_pdo_query_end_common;
+                return handlers;
+            }
+        }
+    }
+
     if (mode == INSPECTOR_MODE_ALWAYS_ON) {
         if (func->type == ZEND_INTERNAL_FUNCTION) {
             return handlers;
@@ -228,6 +467,35 @@ PHP_FUNCTION(inspector_status)
     add_assoc_long(return_value, "event_count", (zend_long)stats.event_count);
     add_assoc_long(return_value, "dropped_count", (zend_long)stats.dropped_count);
     add_assoc_long(return_value, "symbol_count", (zend_long)stats.symbol_count);
+    add_assoc_long(return_value, "query_count", (zend_long)stats.query_count);
+    add_assoc_long(return_value, "dropped_queries", (zend_long)stats.dropped_queries);
+}
+
+PHP_FUNCTION(inspector_queries)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    const size_t count = inspector_bridge_query_count();
+    array_init_size(return_value, (uint32_t)count);
+
+    for (size_t i = 0; i < count; ++i) {
+        inspector_query_view_t q;
+        if (!inspector_bridge_get_query(i, &q)) {
+            break;
+        }
+
+        zval item;
+        array_init_size(&item, 8);
+        add_assoc_string(&item, "op", inspector_query_op_to_str(q.op));
+        add_assoc_string(&item, "sql", q.sql ? q.sql : "");
+        add_assoc_string(&item, "origin_file", q.origin_file ? q.origin_file : "");
+        add_assoc_long(&item, "origin_line", (zend_long)q.origin_line);
+        add_assoc_string(&item, "origin_func", q.origin_func ? q.origin_func : "");
+        add_assoc_long(&item, "start_ns", (zend_long)q.start_ns);
+        add_assoc_long(&item, "duration_ns", (zend_long)q.duration_ns);
+        add_assoc_bool(&item, "error", (q.flags & 1U) != 0);
+        add_next_index_zval(return_value, &item);
+    }
 }
 
 PHP_FUNCTION(inspector_events)
