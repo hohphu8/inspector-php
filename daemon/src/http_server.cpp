@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 
 #include "inspector/analyzer.hpp"
 #include "inspector/clock.hpp"
+#include "inspector/compare.hpp"
 #include "inspector/event.hpp"
 #include "inspector/trace_format.hpp"
 
@@ -131,6 +133,8 @@ std::string summary_to_json(const StoredTraceSummary& t) {
     out.append(std::to_string(t.query_time_ns));
     out.append(",\"n_plus_one_count\":");
     out.append(std::to_string(t.n_plus_one_count));
+    out.append(",\"query_errors\":");
+    out.append(std::to_string(t.query_errors));
     out.append(",\"top_symbol\":");
     append_json_string(out, t.top_symbol);
     out.append(",\"top_self_ns\":");
@@ -267,17 +271,18 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
 
     out.append(",\"analysis\":{");
     {
-        char buf[256];
+        char buf[320];
         std::snprintf(buf,
                       sizeof(buf),
-                      "\"balanced\":%s,\"incomplete\":%s,\"unclosed_frames\":%" PRIu32
-                      ",\"mismatched_ends\":%" PRIu32 ",\"fiber_switches\":%" PRIu32
-                      ",\"total_calls\":%" PRIu64 ",\"last_observed_ns\":%" PRIu64
-                      ",\"unobserved_tail_ns\":%" PRIu64
+                      "\"balanced\":%s,\"incomplete\":%s,\"queries_truncated\":%s"
+                      ",\"unclosed_frames\":%" PRIu32 ",\"mismatched_ends\":%" PRIu32
+                      ",\"fiber_switches\":%" PRIu32 ",\"total_calls\":%" PRIu64
+                      ",\"last_observed_ns\":%" PRIu64 ",\"unobserved_tail_ns\":%" PRIu64
                       ",\"total_queries\":%" PRIu64 ",\"total_query_ns\":%" PRIu64
                       ",\"duplicate_queries\":%" PRIu64 ",\"n_plus_one_groups\":%" PRIu32,
                       analysis.balanced ? "true" : "false",
                       analysis.incomplete ? "true" : "false",
+                      analysis.queries_truncated ? "true" : "false",
                       analysis.unclosed_frames,
                       analysis.mismatched_ends,
                       analysis.fiber_switches,
@@ -567,6 +572,172 @@ std::string build_chrome_trace_json(const inspector::TraceData& trace,
     return out;
 }
 
+std::string build_compare_json(const StoredTraceSummary& base_summary,
+                               const StoredTraceSummary& target_summary,
+                               const inspector::CompareResult& cmp) {
+    std::string out;
+    out.reserve(2048 + cmp.functions.size() * 180 + cmp.queries.size() * 200);
+
+    out.append("{\"base\":");
+    out.append(summary_to_json(base_summary));
+    out.append(",\"target\":");
+    out.append(summary_to_json(target_summary));
+
+    out.append(",\"meta\":{\"base_incomplete\":");
+    out.append(cmp.base_incomplete ? "true" : "false");
+    out.append(",\"target_incomplete\":");
+    out.append(cmp.target_incomplete ? "true" : "false");
+    out.append(",\"base_queries_truncated\":");
+    out.append(cmp.base_queries_truncated ? "true" : "false");
+    out.append(",\"target_queries_truncated\":");
+    out.append(cmp.target_queries_truncated ? "true" : "false");
+    out.append(",\"mode_mismatch\":");
+    out.append(cmp.mode_mismatch ? "true" : "false");
+    out.append(",\"base_mode\":");
+    append_json_string(out, mode_str(cmp.base_mode));
+    out.append(",\"target_mode\":");
+    append_json_string(out, mode_str(cmp.target_mode));
+
+    out.append("},\"deltas\":{\"duration_ns\":");
+    out.append(std::to_string(cmp.delta_duration_ns));
+    out.append(",\"peak_memory_bytes\":");
+    out.append(std::to_string(cmp.delta_peak_memory_bytes));
+    out.append(",\"total_calls\":");
+    out.append(std::to_string(cmp.delta_total_calls));
+    out.append(",\"total_queries\":");
+    out.append(std::to_string(cmp.delta_total_queries));
+    out.append(",\"total_query_ns\":");
+    out.append(std::to_string(cmp.delta_total_query_ns));
+    out.append(",\"duplicate_queries\":");
+    out.append(std::to_string(cmp.delta_duplicate_queries));
+    out.append(",\"n_plus_one_groups\":");
+    out.append(std::to_string(cmp.delta_n_plus_one_groups));
+    out.append(",\"query_errors\":");
+    out.append(std::to_string(cmp.delta_query_errors));
+
+    out.append("},\"counts\":{\"regressed_functions\":");
+    out.append(std::to_string(cmp.regressed_functions));
+    out.append(",\"improved_functions\":");
+    out.append(std::to_string(cmp.improved_functions));
+    out.append(",\"added_functions\":");
+    out.append(std::to_string(cmp.added_functions));
+    out.append(",\"removed_functions\":");
+    out.append(std::to_string(cmp.removed_functions));
+    out.append(",\"incomplete_functions\":");
+    out.append(std::to_string(cmp.incomplete_functions));
+    out.append(",\"fixed_n_plus_one\":");
+    out.append(std::to_string(cmp.fixed_n_plus_one));
+    out.append(",\"new_n_plus_one\":");
+    out.append(std::to_string(cmp.new_n_plus_one));
+    out.append(",\"incomplete_queries\":");
+    out.append(std::to_string(cmp.incomplete_queries));
+
+    out.append("},\"functions\":[");
+    for (size_t i = 0; i < cmp.functions.size(); ++i) {
+        const auto& fn = cmp.functions[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"name\":");
+        append_json_string(out, fn.name);
+        out.append(",\"filename\":");
+        append_json_string(out, fn.filename);
+        out.append(",\"line\":");
+        out.append(std::to_string(fn.line));
+        out.append(",\"base_calls\":");
+        out.append(std::to_string(fn.base_calls));
+        out.append(",\"target_calls\":");
+        out.append(std::to_string(fn.target_calls));
+        out.append(",\"delta_calls\":");
+        out.append(std::to_string(fn.delta_calls));
+        out.append(",\"base_wall_ns\":");
+        out.append(std::to_string(fn.base_wall_ns));
+        out.append(",\"target_wall_ns\":");
+        out.append(std::to_string(fn.target_wall_ns));
+        out.append(",\"delta_wall_ns\":");
+        out.append(std::to_string(fn.delta_wall_ns));
+        out.append(",\"base_self_ns\":");
+        out.append(std::to_string(fn.base_self_ns));
+        out.append(",\"target_self_ns\":");
+        out.append(std::to_string(fn.target_self_ns));
+        out.append(",\"delta_self_ns\":");
+        out.append(std::to_string(fn.delta_self_ns));
+        out.append(",\"base_incomplete\":");
+        out.append(fn.base_incomplete ? "true" : "false");
+        out.append(",\"target_incomplete\":");
+        out.append(fn.target_incomplete ? "true" : "false");
+        out.append(",\"status\":");
+        append_json_string(out, inspector::diff_status_str(fn.status));
+        out.push_back('}');
+    }
+
+    out.append("],\"queries\":[");
+    for (size_t i = 0; i < cmp.queries.size(); ++i) {
+        const auto& q = cmp.queries[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"fingerprint\":");
+        append_json_string(out, q.fingerprint);
+        out.append(",\"origin_file\":");
+        append_json_string(out, q.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(q.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, q.origin_func);
+        out.append(",\"base_count\":");
+        out.append(std::to_string(q.base_count));
+        out.append(",\"target_count\":");
+        out.append(std::to_string(q.target_count));
+        out.append(",\"delta_count\":");
+        out.append(std::to_string(q.delta_count));
+        out.append(",\"base_total_ns\":");
+        out.append(std::to_string(q.base_total_ns));
+        out.append(",\"target_total_ns\":");
+        out.append(std::to_string(q.target_total_ns));
+        out.append(",\"delta_total_ns\":");
+        out.append(std::to_string(q.delta_total_ns));
+        out.append(",\"base_errors\":");
+        out.append(std::to_string(q.base_errors));
+        out.append(",\"target_errors\":");
+        out.append(std::to_string(q.target_errors));
+        out.append(",\"delta_errors\":");
+        out.append(std::to_string(q.delta_errors));
+        out.append(",\"base_n_plus_one\":");
+        out.append(q.base_n_plus_one ? "true" : "false");
+        out.append(",\"target_n_plus_one\":");
+        out.append(q.target_n_plus_one ? "true" : "false");
+        out.append(",\"n_plus_one_fixed\":");
+        out.append(q.n_plus_one_fixed ? "true" : "false");
+        out.append(",\"n_plus_one_new\":");
+        out.append(q.n_plus_one_new ? "true" : "false");
+        out.append(",\"status\":");
+        append_json_string(out, inspector::diff_status_str(q.status));
+        out.push_back('}');
+    }
+
+    out.append("]}");
+    return out;
+}
+
+bool parse_positive_id(std::string_view s, int64_t& out_id) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    for (const unsigned char c : s) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    int64_t v = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size() || v <= 0) {
+        return false;
+    }
+    out_id = v;
+    return true;
+}
+
 }  // namespace
 
 HttpServer::~HttpServer() {
@@ -814,6 +985,55 @@ void HttpServer::handle_http_client(int fd) {
         return;
     }
 
+    if (method == "GET" && path == "/api/compare") {
+        int64_t base_id = 0;
+        int64_t target_id = 0;
+        const std::string base_s = get_query_param(query, "base");
+        const std::string target_s = get_query_param(query, "target");
+        if (!parse_positive_id(base_s, base_id) || !parse_positive_id(target_s, target_id)) {
+            send_http_response(fd,
+                               400,
+                               "Bad Request",
+                               "application/json",
+                               "{\"error\":\"base and target must be positive trace ids\"}");
+            ::close(fd);
+            return;
+        }
+
+        StoredTraceSummary base_summary;
+        StoredTraceSummary target_summary;
+        std::vector<uint8_t> base_raw;
+        std::vector<uint8_t> target_raw;
+        if (!storage_.get_trace_summary(base_id, base_summary) ||
+            !storage_.get_trace_blob(base_id, base_raw) ||
+            !storage_.get_trace_summary(target_id, target_summary) ||
+            !storage_.get_trace_blob(target_id, target_raw)) {
+            send_http_response(
+                fd, 404, "Not Found", "application/json", "{\"error\":\"trace not found\"}");
+            ::close(fd);
+            return;
+        }
+
+        inspector::TraceData base_trace;
+        inspector::TraceData target_trace;
+        if (!inspector::deserialize_trace(base_raw, base_trace) ||
+            !inspector::deserialize_trace(target_raw, target_trace)) {
+            send_http_response(
+                fd, 500, "Internal Server Error", "application/json", "{\"error\":\"corrupt trace\"}");
+            ::close(fd);
+            return;
+        }
+
+        const inspector::AnalysisResult base_analysis = inspector::analyze_trace(base_trace);
+        const inspector::AnalysisResult target_analysis = inspector::analyze_trace(target_trace);
+        const inspector::CompareResult cmp =
+            inspector::compare_traces(base_trace, base_analysis, target_trace, target_analysis);
+        const std::string body = build_compare_json(base_summary, target_summary, cmp);
+        send_http_response(fd, 200, "OK", "application/json", body);
+        ::close(fd);
+        return;
+    }
+
     if (method == "GET" && path == "/api/traces") {
         size_t limit = 50;
         const std::string limit_s = get_query_param(query, "limit");
@@ -857,10 +1077,8 @@ void HttpServer::handle_http_client(int fd) {
             ::close(fd);
             return;
         }
-        char* endp = nullptr;
-        const std::string id_str(id_part);
-        const int64_t trace_id = std::strtoll(id_str.c_str(), &endp, 10);
-        if (endp == nullptr || *endp != '\0' || trace_id <= 0) {
+        int64_t trace_id = 0;
+        if (!parse_positive_id(id_part, trace_id)) {
             send_http_response(fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid id\"}");
             ::close(fd);
             return;

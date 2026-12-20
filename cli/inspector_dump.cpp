@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "inspector/analyzer.hpp"
+#include "inspector/compare.hpp"
 #include "inspector/event.hpp"
 #include "inspector/trace_format.hpp"
 
@@ -311,13 +312,125 @@ bool write_chrome_trace(const char* out_path,
     return std::fclose(fp) == 0;
 }
 
+void print_compare(const inspector::TraceData& base_data,
+                   const inspector::TraceData& target_data,
+                   const inspector::CompareResult& cmp) {
+    const double base_ms = static_cast<double>(base_data.header.duration_ns) / 1'000'000.0;
+    const double target_ms = static_cast<double>(target_data.header.duration_ns) / 1'000'000.0;
+    const double d_ms = static_cast<double>(cmp.delta_duration_ns) / 1'000'000.0;
+    const double d_mem_mb = static_cast<double>(cmp.delta_peak_memory_bytes) / (1024.0 * 1024.0);
+    const double d_sql_ms = static_cast<double>(cmp.delta_total_query_ns) / 1'000'000.0;
+
+    std::printf("Compare: %s %s [%s%s] -> %s %s [%s%s]\n",
+                base_data.method.c_str(),
+                base_data.uri.c_str(),
+                mode_str(cmp.base_mode),
+                cmp.base_incomplete ? ", incomplete" : "",
+                target_data.method.c_str(),
+                target_data.uri.c_str(),
+                mode_str(cmp.target_mode),
+                cmp.target_incomplete ? ", incomplete" : "");
+    if (cmp.base_incomplete || cmp.target_incomplete) {
+        std::printf("Warning: incomplete trace (%s%s%s); missing spans/queries are marked incomplete.\n",
+                    cmp.base_incomplete ? (cmp.base_queries_truncated ? "base SQL truncated" : "base")
+                                        : "",
+                    (cmp.base_incomplete && cmp.target_incomplete) ? ", " : "",
+                    cmp.target_incomplete
+                        ? (cmp.target_queries_truncated ? "target SQL truncated" : "target")
+                        : "");
+    }
+    if (cmp.mode_mismatch) {
+        std::printf("Warning: mode mismatch (%s -> %s); internal/vendor visibility differs.\n",
+                    mode_str(cmp.base_mode),
+                    mode_str(cmp.target_mode));
+    }
+    std::printf("Duration: %.3f ms -> %.3f ms (%+.3f ms)\n", base_ms, target_ms, d_ms);
+    std::printf("Memory:   %+.2f MiB | Calls: %+" PRId64 " | SQL: %+" PRId64
+                " (%+.3f ms) | Dup: %+" PRId64 " | Errors: %+" PRId64 " | N+1: %+" PRId64
+                " (fixed=%" PRIu32 ", new=%" PRIu32 ")\n",
+                d_mem_mb,
+                cmp.delta_total_calls,
+                cmp.delta_total_queries,
+                d_sql_ms,
+                cmp.delta_duplicate_queries,
+                cmp.delta_query_errors,
+                cmp.delta_n_plus_one_groups,
+                cmp.fixed_n_plus_one,
+                cmp.new_n_plus_one);
+
+    if (!cmp.functions.empty()) {
+        std::printf("\nFunction Diff (top 20 by |delta self|):\n");
+        std::printf("%-10s %11s %11s %12s %11s  %s\n",
+                    "STATUS",
+                    "BASE_SELF",
+                    "TARG_SELF",
+                    "DELTA_SELF",
+                    "DELTA_CALLS",
+                    "SYMBOL");
+        const size_t lim = std::min<size_t>(20, cmp.functions.size());
+        for (size_t i = 0; i < lim; ++i) {
+            const auto& f = cmp.functions[i];
+            if (!f.filename.empty()) {
+                std::printf("%-10s %9.3fms %9.3fms %+10.3fms %+11" PRId64 "  %s (%s:%" PRIu32 ")\n",
+                            inspector::diff_status_str(f.status),
+                            static_cast<double>(f.base_self_ns) / 1'000'000.0,
+                            static_cast<double>(f.target_self_ns) / 1'000'000.0,
+                            static_cast<double>(f.delta_self_ns) / 1'000'000.0,
+                            f.delta_calls,
+                            f.name.c_str(),
+                            f.filename.c_str(),
+                            f.line);
+            } else {
+                std::printf("%-10s %9.3fms %9.3fms %+10.3fms %+11" PRId64 "  %s\n",
+                            inspector::diff_status_str(f.status),
+                            static_cast<double>(f.base_self_ns) / 1'000'000.0,
+                            static_cast<double>(f.target_self_ns) / 1'000'000.0,
+                            static_cast<double>(f.delta_self_ns) / 1'000'000.0,
+                            f.delta_calls,
+                            f.name.c_str());
+            }
+        }
+    }
+
+    if (!cmp.queries.empty()) {
+        std::printf("\nSQL Fingerprint Diff:\n");
+        for (const auto& q : cmp.queries) {
+            const char* n1_tag = "";
+            if (q.n_plus_one_fixed) {
+                n1_tag = " [N+1 FIXED]";
+            } else if (q.n_plus_one_new) {
+                n1_tag = " [NEW N+1]";
+            } else if (q.target_n_plus_one && q.status != inspector::DiffStatus::Incomplete) {
+                n1_tag = " [N+1]";
+            }
+            std::printf("  [%-10s x%" PRIu64 "->x%" PRIu64 " err=%" PRIu64 "->%" PRIu64
+                        "  %+.3fms%s] %s",
+                        inspector::diff_status_str(q.status),
+                        q.base_count,
+                        q.target_count,
+                        q.base_errors,
+                        q.target_errors,
+                        static_cast<double>(q.delta_total_ns) / 1'000'000.0,
+                        n1_tag,
+                        q.fingerprint.c_str());
+            if (!q.origin_file.empty()) {
+                std::printf(" @ %s:%" PRIu32, q.origin_file.c_str(), q.origin_line);
+                if (!q.origin_func.empty()) {
+                    std::printf(" (%s)", q.origin_func.c_str());
+                }
+            }
+            std::printf("\n");
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(
             stderr,
-            "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--queries] [--events] [--chrome-trace <out.json>]\n",
+            "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--queries] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
             argv[0]);
         return 1;
     }
@@ -329,6 +442,7 @@ int main(int argc, char** argv) {
     bool show_queries = false;
     bool show_events = false;
     const char* chrome_trace_path = nullptr;
+    const char* compare_path = nullptr;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -344,6 +458,8 @@ int main(int argc, char** argv) {
             show_events = true;
         } else if (arg == "--chrome-trace" && i + 1 < argc) {
             chrome_trace_path = argv[++i];
+        } else if (arg == "--compare" && i + 1 < argc) {
+            compare_path = argv[++i];
         } else {
             std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return 1;
@@ -351,7 +467,7 @@ int main(int argc, char** argv) {
     }
 
     if (!show_summary && !show_tree && !show_hotspots && !show_queries && !show_events &&
-        chrome_trace_path == nullptr) {
+        chrome_trace_path == nullptr && compare_path == nullptr) {
         show_summary = true;
     }
 
@@ -362,6 +478,18 @@ int main(int argc, char** argv) {
     }
 
     const inspector::AnalysisResult analysis = inspector::analyze_trace(data);
+
+    if (compare_path != nullptr) {
+        inspector::TraceData target_data;
+        if (!inspector::read_trace_file(compare_path, target_data)) {
+            std::fprintf(stderr, "Failed to read target trace file: %s\n", compare_path);
+            return 1;
+        }
+        const inspector::AnalysisResult target_analysis = inspector::analyze_trace(target_data);
+        const inspector::CompareResult cmp =
+            inspector::compare_traces(data, analysis, target_data, target_analysis);
+        print_compare(data, target_data, cmp);
+    }
 
     if (show_summary) {
         print_summary(data, analysis);

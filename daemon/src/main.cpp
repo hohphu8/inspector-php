@@ -198,6 +198,13 @@ int main(int argc, char** argv) {
             summary.query_count = static_cast<uint32_t>(analysis.query_analysis.total_queries);
             summary.query_time_ns = analysis.query_analysis.total_query_ns;
             summary.n_plus_one_count = analysis.query_analysis.n_plus_one_groups;
+            uint32_t q_errs = 0;
+            for (const auto& q : trace.queries) {
+                if ((q.flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0) {
+                    ++q_errs;
+                }
+            }
+            summary.query_errors = q_errs;
             http_server.notify_trace(summary);
         }
 

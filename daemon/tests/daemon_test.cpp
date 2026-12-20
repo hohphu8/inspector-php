@@ -444,7 +444,37 @@ void test_http_queries_and_sqlite_migration() {
         "/tmp/inspectord_sql_mig_test_" + std::to_string(::getpid()) + ".db";
     remove_db_files(db_path);
 
-    // 1. Create a legacy schema DB missing query_count, query_time_ns, n_plus_one_count.
+    // 1. Build a v2 trace with 1 SQL error, then insert it into a legacy DB missing query_errors
+    // to verify one-time schema migration + backfill from raw_trace blobs.
+    inspector::Runtime rt;
+    CHECK(rt.init(64));
+    rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+    const uint32_t s1 = rt.intern_symbol(0x100, "App\\Post", "index", "/app/Post.php", 10, 0);
+    rt.on_func_begin(0xA1, s1, 0);
+    rt.on_pdo_prepare_begin(0xB1, "SELECT * FROM comments WHERE post_id = ?");
+    rt.on_pdo_prepare_end(0xB1, 101);
+    for (int i = 0; i < 4; ++i) {
+        rt.on_pdo_query_begin(0xC1 + static_cast<uintptr_t>(i),
+                              inspector::QueryOp::Execute,
+                              "",
+                              101,
+                              "/app/Post.php",
+                              28,
+                              "App\\Post::index");
+        rt.on_pdo_query_end(0xC1 + static_cast<uintptr_t>(i), i == 3);
+    }
+    rt.on_func_end(0xA1, 0);
+    rt.on_request_end();
+
+    inspector::TraceHeader hdr{};
+    hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+    hdr.pid = 6001;
+    hdr.duration_ns = rt.stats().last_request_duration_ns;
+    std::vector<uint8_t> raw;
+    CHECK(inspector::serialize_trace(
+        hdr, "GET", "/posts", rt.symbols(), rt.buffer().view(), raw, rt.queries()));
+    rt.shutdown();
+
     {
         sqlite3* legacy = nullptr;
         CHECK(sqlite3_open(db_path.c_str(), &legacy) == SQLITE_OK);
@@ -466,58 +496,58 @@ void test_http_queries_and_sqlite_migration() {
             "  balanced INTEGER NOT NULL,"
             "  incomplete INTEGER NOT NULL,"
             "  fiber_switches INTEGER NOT NULL,"
+            "  query_count INTEGER NOT NULL DEFAULT 0,"
+            "  query_time_ns INTEGER NOT NULL DEFAULT 0,"
+            "  n_plus_one_count INTEGER NOT NULL DEFAULT 0,"
             "  top_symbol TEXT NOT NULL DEFAULT '',"
             "  top_self_ns INTEGER NOT NULL DEFAULT 0,"
             "  raw_trace BLOB NOT NULL,"
             "  created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER))"
             ");";
         CHECK(sqlite3_exec(legacy, legacy_ddl, nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        // Insert historical row with query_count=4, n_plus_one_count=1, but no query_errors column yet.
+        sqlite3_stmt* ins = nullptr;
+        const char* ins_sql =
+            "INSERT INTO traces (pid, mode, flags, method, uri, wall_start_ns, duration_ns, "
+            "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, balanced, "
+            "incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, raw_trace) "
+            "VALUES (6001, 0, 0, 'GET', '/posts', 100, 1000, 1024, 1, 4, 0, 1, 1, 0, 0, 4, 500, 1, ?1);";
+        CHECK(sqlite3_prepare_v2(legacy, ins_sql, -1, &ins, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_bind_blob(ins, 1, raw.data(), static_cast<int>(raw.size()), SQLITE_TRANSIENT) ==
+              SQLITE_OK);
+        CHECK(sqlite3_step(ins) == SQLITE_DONE);
+        sqlite3_finalize(ins);
+        // Install a fault-injection trigger to simulate an UPDATE failure mid-migration.
+        const char* fault_trigger =
+            "CREATE TRIGGER fail_backfill BEFORE UPDATE ON traces BEGIN "
+            "  SELECT RAISE(ABORT, 'simulated backfill failure'); "
+            "END;";
+        CHECK(sqlite3_exec(legacy, fault_trigger, nullptr, nullptr, nullptr) == SQLITE_OK);
         sqlite3_close(legacy);
     }
 
-    // 2. Open with Storage -> must auto-migrate seamlessly.
+    // 2a. First open must fail cleanly when backfill fails, leaving user_version < 2.
     inspectord::Storage writer;
-    CHECK(writer.open(db_path));
+    CHECK(!writer.open(db_path));
 
-    inspector::Runtime rt;
-    CHECK(rt.init(64));
-    rt.on_request_begin(true, inspector::Mode::AlwaysOn);
-    const uint32_t s1 = rt.intern_symbol(0x100, "App\\Post", "index", "/app/Post.php", 10, 0);
-    rt.on_func_begin(0xA1, s1, 0);
-    rt.on_pdo_prepare_begin(0xB1, "SELECT * FROM comments WHERE post_id = ?");
-    rt.on_pdo_prepare_end(0xB1, 101);
-    for (int i = 0; i < 4; ++i) {
-        rt.on_pdo_query_begin(0xC1 + static_cast<uintptr_t>(i),
-                              inspector::QueryOp::Execute,
-                              "",
-                              101,
-                              "/app/Post.php",
-                              28,
-                              "App\\Post::index");
-        rt.on_pdo_query_end(0xC1 + static_cast<uintptr_t>(i), false);
+    // Remove the fault trigger; column already exists, so retry MUST still run via user_version < 2!
+    {
+        sqlite3* db = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &db) == SQLITE_OK);
+        CHECK(sqlite3_exec(db, "DROP TRIGGER fail_backfill;", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(db);
     }
-    rt.on_func_end(0xA1, 0);
-    rt.on_request_end();
 
-    inspector::TraceHeader hdr{};
-    hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
-    hdr.pid = 6001;
-    hdr.duration_ns = rt.stats().last_request_duration_ns;
-    std::vector<uint8_t> raw;
-    CHECK(inspector::serialize_trace(
-        hdr, "GET", "/posts", rt.symbols(), rt.buffer().view(), raw, rt.queries()));
-    rt.shutdown();
-
-    inspector::TraceData trace;
-    CHECK(inspector::deserialize_trace(raw, trace));
-    const auto analysis = inspector::analyze_trace(trace);
-    const int64_t id = writer.insert_trace(trace, analysis, raw);
-    CHECK(id == 1);
+    // 2b. Second open must recover, backfill query_errors=1 from raw_trace, and advance user_version!
+    CHECK(writer.open(db_path));
 
     const auto summaries = writer.list_traces(10);
     CHECK(summaries.size() == 1);
+    CHECK(summaries[0].id == 1);
     CHECK(summaries[0].query_count == 4);
     CHECK(summaries[0].n_plus_one_count == 1);
+    CHECK(summaries[0].query_errors == 1);
 
     inspectord::HttpServer http;
     CHECK(http.start("127.0.0.1", 0, db_path, ""));
@@ -529,6 +559,7 @@ void test_http_queries_and_sqlite_migration() {
         http_request_local(port, "GET /api/traces HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(list.find("\"query_count\":4") != std::string::npos);
     CHECK(list.find("\"n_plus_one_count\":1") != std::string::npos);
+    CHECK(list.find("\"query_errors\":1") != std::string::npos);
 
     const std::string detail =
         http_request_local(port, "GET /api/traces/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -541,6 +572,71 @@ void test_http_queries_and_sqlite_migration() {
         http_request_local(port, "GET /api/traces/1/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(chrome.find("\"cat\":\"sql\"") != std::string::npos);
     CHECK(chrome.find("SQL Queries") != std::string::npos);
+
+    // 3. Insert a second trace (N+1 fixed with single query) and verify GET /api/compare.
+    {
+        inspector::Runtime rt2;
+        CHECK(rt2.init(64));
+        rt2.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t s1 = rt2.intern_symbol(0x100, "App\\Post", "index", "/app/Post.php", 10, 0);
+        rt2.on_func_begin(0xA1, s1, 0);
+        rt2.on_pdo_query_begin(0xD1,
+                               inspector::QueryOp::Query,
+                               "SELECT * FROM comments WHERE post_id IN (1, 2, 3, 4)",
+                               0,
+                               "/app/Post.php",
+                               29,
+                               "App\\Post::index");
+        rt2.on_pdo_query_end(0xD1, false);
+        rt2.on_func_end(0xA1, 0);
+        rt2.on_request_end();
+
+        inspector::TraceHeader hdr2{};
+        hdr2.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr2.pid = 6002;
+        hdr2.duration_ns = rt2.stats().last_request_duration_ns;
+        std::vector<uint8_t> raw2;
+        CHECK(inspector::serialize_trace(
+            hdr2, "GET", "/posts", rt2.symbols(), rt2.buffer().view(), raw2, rt2.queries()));
+        rt2.shutdown();
+
+        inspector::TraceData t2;
+        CHECK(inspector::deserialize_trace(raw2, t2));
+        const int64_t id2 = writer.insert_trace(t2, inspector::analyze_trace(t2), raw2);
+        CHECK(id2 == 2);
+    }
+
+    const std::string cmp_ok = http_request_local(
+        port, "GET /api/compare?base=1&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_ok.find("200 OK") != std::string::npos);
+    CHECK(cmp_ok.find("\"total_queries\":-3") != std::string::npos);
+    CHECK(cmp_ok.find("\"fixed_n_plus_one\":1") != std::string::npos);
+    CHECK(cmp_ok.find("\"functions\":[") != std::string::npos);
+    CHECK(cmp_ok.find("\"queries\":[") != std::string::npos);
+
+    const std::string cmp_bad =
+        http_request_local(port, "GET /api/compare?base=abc&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_bad.find("400 Bad Request") != std::string::npos);
+
+    const std::string cmp_overflow = http_request_local(
+        port, "GET /api/compare?base=1&target=9223372036854775808 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_overflow.find("400 Bad Request") != std::string::npos);
+
+    const std::string cmp_nul =
+        http_request_local(port, "GET /api/compare?base=1&target=2%00x HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_nul.find("400 Bad Request") != std::string::npos);
+
+    const std::string cmp_space =
+        http_request_local(port, "GET /api/compare?base=1&target=%202 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_space.find("400 Bad Request") != std::string::npos);
+
+    const std::string cmp_missing =
+        http_request_local(port, "GET /api/compare?base=1&target=999 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_missing.find("404 Not Found") != std::string::npos);
+
+    const std::string cmp_max_i64 = http_request_local(
+        port, "GET /api/compare?base=1&target=9223372036854775807 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_max_i64.find("404 Not Found") != std::string::npos);
 
     stop_flag.store(true, std::memory_order_relaxed);
     http.wakeup();

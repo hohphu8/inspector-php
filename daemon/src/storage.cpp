@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS traces (
     query_count       INTEGER NOT NULL DEFAULT 0,
     query_time_ns     INTEGER NOT NULL DEFAULT 0,
     n_plus_one_count  INTEGER NOT NULL DEFAULT 0,
+    query_errors      INTEGER NOT NULL DEFAULT 0,
     top_symbol        TEXT    NOT NULL DEFAULT '',
     top_self_ns       INTEGER NOT NULL DEFAULT 0,
     raw_trace         BLOB    NOT NULL,
@@ -122,7 +123,23 @@ bool Storage::open(const std::string& db_path) {
         return false;
     }
 
-    // Safe forward migration for existing CK06-CK08 SQLite DBs missing query columns.
+    // Idempotent column check + versioned transactional backfill via PRAGMA user_version.
+    // v3 guarantees full SELECT completion (SQLITE_DONE) before advancing user_version.
+    constexpr int kCurrentSchemaVersion = 3;
+
+    int user_version = 0;
+    {
+        StmtGuard ver_stmt;
+        if (sqlite3_prepare_v2(db_, "PRAGMA user_version;", -1, ver_stmt.put(), nullptr) !=
+            SQLITE_OK) {
+            close();
+            return false;
+        }
+        if (sqlite3_step(ver_stmt.get()) == SQLITE_ROW) {
+            user_version = sqlite3_column_int(ver_stmt.get(), 0);
+        }
+    }
+
     auto ensure_column = [&](const char* col_name, const char* alter_sql) -> bool {
         StmtGuard pragma;
         if (sqlite3_prepare_v2(db_, "PRAGMA table_info(traces);", -1, pragma.put(), nullptr) !=
@@ -146,9 +163,104 @@ bool Storage::open(const std::string& db_path) {
                        "ALTER TABLE traces ADD COLUMN query_time_ns INTEGER NOT NULL DEFAULT 0;") ||
         !ensure_column(
             "n_plus_one_count",
-            "ALTER TABLE traces ADD COLUMN n_plus_one_count INTEGER NOT NULL DEFAULT 0;")) {
+            "ALTER TABLE traces ADD COLUMN n_plus_one_count INTEGER NOT NULL DEFAULT 0;") ||
+        !ensure_column("query_errors",
+                       "ALTER TABLE traces ADD COLUMN query_errors INTEGER NOT NULL DEFAULT 0;")) {
         close();
         return false;
+    }
+
+    // Atomically backfill query summary columns from raw_trace blobs and advance PRAGMA user_version
+    // inside the same transaction so failed migrations safely roll back and retry on next open.
+    if (user_version < kCurrentSchemaVersion) {
+        bool migrated = false;
+        {
+            StmtGuard sel;
+            StmtGuard upd;
+            constexpr const char* kSelSql = "SELECT id, raw_trace FROM traces;";
+            constexpr const char* kUpdSql =
+                "UPDATE traces SET query_count = ?1, query_time_ns = ?2, "
+                "n_plus_one_count = ?3, query_errors = ?4 WHERE id = ?5;";
+
+            if (sqlite3_prepare_v2(db_, kSelSql, -1, sel.put(), nullptr) == SQLITE_OK &&
+                sqlite3_prepare_v2(db_, kUpdSql, -1, upd.put(), nullptr) == SQLITE_OK) {
+                struct BackfillRow {
+                    int64_t id = 0;
+                    uint32_t query_count = 0;
+                    uint64_t query_time_ns = 0;
+                    uint32_t n_plus_one_count = 0;
+                    uint32_t query_errors = 0;
+                };
+                std::vector<BackfillRow> updates;
+
+                size_t corrupt_blobs = 0;
+                int step_rc = SQLITE_OK;
+                while ((step_rc = sqlite3_step(sel.get())) == SQLITE_ROW) {
+                    const int64_t id = sqlite3_column_int64(sel.get(), 0);
+                    const auto* blob = static_cast<const uint8_t*>(sqlite3_column_blob(sel.get(), 1));
+                    const int blob_sz = sqlite3_column_bytes(sel.get(), 1);
+                    if (blob == nullptr || blob_sz <= 0) {
+                        ++corrupt_blobs;
+                        continue;
+                    }
+                    inspector::TraceData trace;
+                    if (!inspector::deserialize_trace(
+                            std::span<const uint8_t>(blob, static_cast<size_t>(blob_sz)), trace)) {
+                        ++corrupt_blobs;
+                        continue;
+                    }
+                    const auto qa = inspector::analyze_queries(trace.queries);
+                    uint32_t q_errs = 0;
+                    for (const auto& q : trace.queries) {
+                        if ((q.flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0) {
+                            ++q_errs;
+                        }
+                    }
+                    updates.push_back(BackfillRow{
+                        .id = id,
+                        .query_count = static_cast<uint32_t>(qa.total_queries),
+                        .query_time_ns = qa.total_query_ns,
+                        .n_plus_one_count = qa.n_plus_one_groups,
+                        .query_errors = q_errs,
+                    });
+                }
+
+                if (step_rc == SQLITE_DONE && exec_sql("BEGIN IMMEDIATE;")) {
+                    bool ok = true;
+                    for (const auto& u : updates) {
+                        sqlite3_reset(upd.get());
+                        sqlite3_clear_bindings(upd.get());
+                        sqlite3_bind_int64(upd.get(), 1, static_cast<sqlite3_int64>(u.query_count));
+                        sqlite3_bind_int64(upd.get(), 2, static_cast<sqlite3_int64>(u.query_time_ns));
+                        sqlite3_bind_int64(upd.get(), 3, static_cast<sqlite3_int64>(u.n_plus_one_count));
+                        sqlite3_bind_int64(upd.get(), 4, static_cast<sqlite3_int64>(u.query_errors));
+                        sqlite3_bind_int64(upd.get(), 5, u.id);
+                        if (sqlite3_step(upd.get()) != SQLITE_DONE) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    char ver_sql[64];
+                    std::snprintf(
+                        ver_sql, sizeof(ver_sql), "PRAGMA user_version = %d;", kCurrentSchemaVersion);
+                    if (ok && exec_sql(ver_sql) && exec_sql("COMMIT;")) {
+                        migrated = true;
+                        if (corrupt_blobs > 0) {
+                            std::fprintf(
+                                stderr,
+                                "inspectord: migration skipped %zu corrupt raw_trace blob(s)\n",
+                                corrupt_blobs);
+                        }
+                    } else {
+                        (void)exec_sql("ROLLBACK;");
+                    }
+                }
+            }
+        }
+        if (!migrated) {
+            close();
+            return false;
+        }
     }
 
     return true;
@@ -156,7 +268,7 @@ bool Storage::open(const std::string& db_path) {
 
 void Storage::close() noexcept {
     if (db_ != nullptr) {
-        sqlite3_close(db_);
+        sqlite3_close_v2(db_);
         db_ = nullptr;
     }
 }
@@ -205,8 +317,9 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
         "INSERT INTO traces ("
         "pid, mode, flags, method, uri, wall_start_ns, duration_ns, peak_memory_bytes, "
         "symbol_count, event_count, dropped_events, total_calls, balanced, incomplete, "
-        "fiber_switches, query_count, query_time_ns, n_plus_one_count, top_symbol, top_self_ns, raw_trace"
-        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21);";
+        "fiber_switches, query_count, query_time_ns, n_plus_one_count, query_errors, "
+        "top_symbol, top_self_ns, raw_trace"
+        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22);";
 
     constexpr const char* kInsertFnSql =
         "INSERT INTO trace_functions ("
@@ -258,13 +371,21 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
         sqlite3_bind_int64(s, 12, static_cast<sqlite3_int64>(analysis.total_calls));
         sqlite3_bind_int(s, 13, analysis.balanced ? 1 : 0);
         sqlite3_bind_int(s, 14, analysis.incomplete ? 1 : 0);
+        uint32_t query_errors = 0;
+        for (const auto& q : trace.queries) {
+            if ((q.flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0) {
+                ++query_errors;
+            }
+        }
+
         sqlite3_bind_int64(s, 15, static_cast<sqlite3_int64>(analysis.fiber_switches));
         sqlite3_bind_int64(s, 16, static_cast<sqlite3_int64>(analysis.query_analysis.total_queries));
         sqlite3_bind_int64(s, 17, static_cast<sqlite3_int64>(analysis.query_analysis.total_query_ns));
         sqlite3_bind_int64(s, 18, static_cast<sqlite3_int64>(analysis.query_analysis.n_plus_one_groups));
-        sqlite3_bind_text(s, 19, top_symbol.data(), static_cast<int>(top_symbol.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(s, 20, static_cast<sqlite3_int64>(top_self_ns));
-        sqlite3_bind_blob(s, 21, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s, 19, static_cast<sqlite3_int64>(query_errors));
+        sqlite3_bind_text(s, 20, top_symbol.data(), static_cast<int>(top_symbol.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s, 21, static_cast<sqlite3_int64>(top_self_ns));
+        sqlite3_bind_blob(s, 22, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
 
         if (sqlite3_step(s) != SQLITE_DONE) {
             (void)exec_sql("ROLLBACK;");
@@ -342,9 +463,10 @@ StoredTraceSummary read_summary_row(sqlite3_stmt* s) {
     row.query_count = static_cast<uint32_t>(sqlite3_column_int64(s, 16));
     row.query_time_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 17));
     row.n_plus_one_count = static_cast<uint32_t>(sqlite3_column_int64(s, 18));
-    const auto* top_sym = reinterpret_cast<const char*>(sqlite3_column_text(s, 19));
+    row.query_errors = static_cast<uint32_t>(sqlite3_column_int64(s, 19));
+    const auto* top_sym = reinterpret_cast<const char*>(sqlite3_column_text(s, 20));
     row.top_symbol = top_sym != nullptr ? top_sym : "";
-    row.top_self_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 20));
+    row.top_self_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 21));
     return row;
 }
 
@@ -362,7 +484,7 @@ std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
         "SELECT id, pid, mode, flags, method, uri, wall_start_ns, duration_ns, "
         "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
         "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
-        "top_symbol, top_self_ns "
+        "query_errors, top_symbol, top_self_ns "
         "FROM traces "
         "WHERE (?2 = '' OR instr(lower(uri), lower(?2)) > 0) "
         "  AND (?3 <= 0 OR id > ?3) "
@@ -398,7 +520,7 @@ bool Storage::get_trace_summary(int64_t trace_id, StoredTraceSummary& out) const
         "SELECT id, pid, mode, flags, method, uri, wall_start_ns, duration_ns, "
         "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
         "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
-        "top_symbol, top_self_ns "
+        "query_errors, top_symbol, top_self_ns "
         "FROM traces WHERE id = ?1;";
 
     StmtGuard stmt;
