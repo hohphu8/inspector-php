@@ -196,6 +196,11 @@ input[type="search"]:focus {
   transform: translateY(0.5px);
 }
 
+.btn.disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
 .btn-sm {
   padding: 4px 10px;
   font-size: 12px;
@@ -1089,6 +1094,89 @@ input[type="search"]:focus {
 
 .data-table tbody tr:hover td.sticky-action {
   background: var(--panel-alt);
+}
+
+.compare-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.compare-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+}
+
+.compare-endpoints {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.compare-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.compare-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 9px;
+}
+
+.compare-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.compare-section-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.compare-empty {
+  padding: 28px 18px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  text-align: center;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.delta-better {
+  color: #86efac;
+  font-weight: 700;
+}
+
+.delta-worse {
+  color: #fca5a5;
+  font-weight: 700;
+}
+
+.delta-neutral {
+  color: var(--muted);
 }
 
 .modal-backdrop {

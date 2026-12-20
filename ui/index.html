@@ -77,6 +77,7 @@
           <button class="tab" data-tab="database">Database <span id="tab-db-badge" class="badge badge-muted">0</span> <kbd class="tab-kbd">2</kbd></button>
           <button class="tab" data-tab="hotspots">Hotspots <kbd class="tab-kbd">3</kbd></button>
           <button class="tab" data-tab="tree">Call Tree <kbd class="tab-kbd">4</kbd></button>
+          <button class="tab" data-tab="compare">Compare <span id="tab-compare-badge" class="badge badge-muted hidden"></span> <kbd class="tab-kbd">5</kbd></button>
         </nav>
 
         <div id="tab-flame" class="tab-panel active">
@@ -173,6 +174,10 @@
             </div>
           </div>
         </div>
+
+        <div id="tab-compare" class="tab-panel">
+          <div id="compare-root" class="compare-root"></div>
+        </div>
       </div>
     </section>
   </main>
@@ -199,7 +204,7 @@
         <div class="shortcut-group">
           <h4>Navigation & Global</h4>
           <div class="shortcut-row"><span>Toggle Requests sidebar</span><span><kbd>B</kbd> or <kbd>Ctrl</kbd>+<kbd>B</kbd></span></div>
-          <div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></span></div>
+          <div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd></span></div>
           <div class="shortcut-row"><span>Previous / next request</span><span><kbd>K</kbd> / <kbd>J</kbd> or <kbd>Up</kbd> / <kbd>Down</kbd></span></div>
           <div class="shortcut-row"><span>Focus search</span><span><kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></span></div>
           <div class="shortcut-row"><span>Pause / resume live SSE</span><span><kbd>P</kbd></span></div>

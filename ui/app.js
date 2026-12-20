@@ -56,11 +56,20 @@
       : DEFAULT_SIDEBAR_W,
     sidebarCollapsed: Boolean(initialPrefs.sidebarCollapsed),
     activeTab: "flame",
-    dirtyTabs: { flame: false, database: false, hotspots: false, tree: false },
+    dirtyTabs: { flame: false, database: false, hotspots: false, tree: false, compare: false },
     activeAbort: null,
     requestSeq: 0,
     listAbort: null,
     listSeq: 0,
+    compareAbort: null,
+    compareSeq: 0,
+    compareData: null,
+    compareLoading: false,
+    compareError: "",
+    compareFnFilter: "all",
+    compareFnSearch: "",
+    compareSortKey: "delta_self_ns",
+    compareSortDesc: true,
     sortKey: "observed_self_ns",
     sortDesc: true,
 
@@ -86,6 +95,7 @@
     hoverX: null,
     rangeSelect: null, // { startNs, endNs }
     searchQuery: "",
+    searchExactTarget: null, // { name, filename } for exact symbol navigation from Compare/Hotspots
     searchMatchNodes: new Set(),
     searchMatchQueries: new Set(),
     searchMatchAgg: new Set(),
@@ -153,6 +163,8 @@
     hotspotsNote: document.getElementById("hotspots-note"),
     hotspotsBody: document.getElementById("hotspots-body"),
     tabDbBadge: document.getElementById("tab-db-badge"),
+    tabCompareBadge: document.getElementById("tab-compare-badge"),
+    compareRoot: document.getElementById("compare-root"),
     dbAlerts: document.getElementById("db-alerts"),
     dbQueriesBody: document.getElementById("db-queries-body"),
     treeInfo: document.getElementById("tree-info"),
@@ -405,6 +417,21 @@
     };
   }
 
+  function makeBaselineFromSummary(s) {
+    return {
+      id: s.id,
+      method: s.method,
+      uri: s.uri,
+      duration_ns: s.duration_ns,
+      peak_memory_bytes: s.peak_memory_bytes,
+      total_calls: s.total_calls,
+      total_queries: s.query_count || 0,
+      total_query_ns: s.query_time_ns || 0,
+      n_plus_one_groups: s.n_plus_one_count || 0,
+      query_errors: s.query_errors || 0,
+    };
+  }
+
   function updateBaselineUI() {
     if (state.baseline) {
       els.baselinePillText.textContent = `Baseline #${state.baseline.id}`;
@@ -417,9 +444,19 @@
     if (state.detail && state.baseline && state.baseline.id === state.detail.summary.id) {
       els.btnPinBaseline.textContent = "Unpin Baseline";
       els.btnPinBaseline.classList.add("btn-primary");
+      els.tabCompareBadge.textContent = "base";
+      els.tabCompareBadge.className = "badge badge-muted";
+      els.tabCompareBadge.classList.remove("hidden");
+    } else if (state.detail && state.baseline) {
+      els.btnPinBaseline.textContent = "Pin Baseline";
+      els.btnPinBaseline.classList.remove("btn-primary");
+      els.tabCompareBadge.textContent = `vs #${state.baseline.id}`;
+      els.tabCompareBadge.className = "badge badge-accent";
+      els.tabCompareBadge.classList.remove("hidden");
     } else {
       els.btnPinBaseline.textContent = "Pin Baseline";
       els.btnPinBaseline.classList.remove("btn-primary");
+      els.tabCompareBadge.classList.add("hidden");
     }
   }
 
@@ -528,6 +565,15 @@
     }
   }
 
+  function syncCompareBaselineDropdown() {
+    const sel = els.compareRoot.querySelector("select[data-compare-pick-base]");
+    if (!sel || !state.detail) return;
+    const excludeId = state.detail.summary.id;
+    const selectedId =
+      state.baseline && state.baseline.id !== excludeId ? state.baseline.id : null;
+    sel.innerHTML = buildBaselineOptionsHtml(excludeId, selectedId);
+  }
+
   function renderTraceList() {
     updateQuickFilterCounts();
     const visible = getFilteredTraces();
@@ -541,6 +587,7 @@
         state.traces.length === 0
           ? '<div class="empty-state">No traces yet.</div>'
           : '<div class="empty-state">No requests match this filter.</div>';
+      syncCompareBaselineDropdown();
       return;
     }
 
@@ -582,6 +629,8 @@
           </div>`;
       })
       .join("");
+
+    syncCompareBaselineDropdown();
   }
 
   // ---- Geometry Precomputation (Chronological + Left-Heavy Aggregated Flame) ----
@@ -728,12 +777,28 @@
     if (state.activeAbort) {
       state.activeAbort.abort();
     }
+    if (state.compareAbort) {
+      state.compareAbort.abort();
+      state.compareAbort = null;
+    }
     cancelZoomAnim();
     const controller = new AbortController();
     state.activeAbort = controller;
     const seq = ++state.requestSeq;
+    ++state.compareSeq;
 
     state.selectedId = id;
+    state.detail = null;
+    state.compareData = null;
+    state.compareError = "";
+    state.compareLoading = false;
+    els.btnPerfetto.removeAttribute("href");
+    els.btnPerfetto.classList.add("disabled");
+    els.dUri.textContent = `Loading trace #${id}...`;
+    els.dMeta.textContent = "Fetching trace detail...";
+    if (state.activeTab === "compare") {
+      els.compareRoot.innerHTML = `<div class="compare-empty">Loading trace #${esc(id)}...</div>`;
+    }
     renderTraceList();
 
     try {
@@ -754,6 +819,7 @@
       if (seq !== state.requestSeq || state.selectedId !== id) return;
 
       state.detail = detail;
+      els.btnPerfetto.classList.remove("disabled");
       precomputeTraceGeometry(detail);
       state.zoomStartNs = 0;
       state.zoomEndNs = activeTotalDurNs();
@@ -765,7 +831,9 @@
       state.visibleTreeRows = [];
       state.highlightedTreeNodeId = null;
       state.minimapCacheKey = "";
-      state.dirtyTabs = { flame: true, database: true, hotspots: true, tree: true };
+      state.compareData = null;
+      state.compareError = "";
+      state.dirtyTabs = { flame: true, database: true, hotspots: true, tree: true, compare: true };
 
       recomputeFlameSearch();
       renderDetail();
@@ -807,6 +875,11 @@
         rebuildVisibleTreeRows();
         renderTreeViewport();
         state.dirtyTabs.tree = false;
+      }
+    } else if (state.activeTab === "compare") {
+      if (state.dirtyTabs.compare || state.compareError) {
+        loadAndRenderCompare();
+        state.dirtyTabs.compare = false;
       }
     }
   }
@@ -905,7 +978,9 @@
       ? (a.n_plus_one_groups || 0) + queryErrors - (base.n_plus_one_groups + base.query_errors)
       : 0;
     const healthDelta = base
-      ? formatDeltaHtml(healthDiff, (v) => `${v} issues`, base.n_plus_one_groups + base.query_errors)
+      ? healthDiff === 0
+        ? '<div class="kpi-delta neutral">±0 N+1/err</div>'
+        : formatDeltaHtml(healthDiff, (v) => `${v} N+1/err`, base.n_plus_one_groups + base.query_errors)
       : "";
 
     els.kpiStrip.innerHTML = [
@@ -969,13 +1044,22 @@
 
     const d = state.detail;
     const intervals = [];
+    const exact = state.searchExactTarget;
+
+    const matchesSymbol = (sym) => {
+      if (!sym) return false;
+      if (exact) {
+        if (sym.name !== exact.name) return false;
+        if (exact.filename && sym.filename !== exact.filename) return false;
+        return true;
+      }
+      return sym.name.toLowerCase().includes(q) || sym.filename.toLowerCase().includes(q);
+    };
 
     if (state.viewMode === "flame") {
       for (const agg of state.aggNodes) {
         const sym = d.symbols[String(agg.symbol_id)];
-        const name = sym ? sym.name.toLowerCase() : "";
-        const file = sym ? sym.filename.toLowerCase() : "";
-        if (name.includes(q) || file.includes(q)) {
+        if (matchesSymbol(sym)) {
           state.searchMatchAgg.add(agg.id);
           state.searchMatches.push({
             type: "agg",
@@ -989,9 +1073,7 @@
     } else {
       for (const n of d.nodes) {
         const sym = d.symbols[String(n.symbol_id)];
-        const name = sym ? sym.name.toLowerCase() : "";
-        const file = sym ? sym.filename.toLowerCase() : "";
-        if (name.includes(q) || file.includes(q)) {
+        if (matchesSymbol(sym)) {
           state.searchMatchNodes.add(n.id);
           const end = Math.max(n.end_ns, n.start_ns + 1);
           state.searchMatches.push({ type: "php", nodeId: n.id, startNs: n.start_ns, endNs: end });
@@ -999,15 +1081,17 @@
         }
       }
 
-      const queries = d.queries || [];
-      for (let i = 0; i < queries.length; i++) {
-        const qr = queries[i];
-        const hay = `${qr.sql} ${qr.fingerprint || ""} ${qr.origin_file || ""} ${qr.origin_func || ""}`.toLowerCase();
-        if (hay.includes(q)) {
-          state.searchMatchQueries.add(i);
-          const end = qr.start_ns + Math.max(1, qr.duration_ns);
-          state.searchMatches.push({ type: "sql", queryIdx: i, startNs: qr.start_ns, endNs: end });
-          intervals.push([qr.start_ns, end]);
+      if (!exact) {
+        const queries = d.queries || [];
+        for (let i = 0; i < queries.length; i++) {
+          const qr = queries[i];
+          const hay = `${qr.sql} ${qr.fingerprint || ""} ${qr.origin_file || ""} ${qr.origin_func || ""}`.toLowerCase();
+          if (hay.includes(q)) {
+            state.searchMatchQueries.add(i);
+            const end = qr.start_ns + Math.max(1, qr.duration_ns);
+            state.searchMatches.push({ type: "sql", queryIdx: i, startNs: qr.start_ns, endNs: end });
+            intervals.push([qr.start_ns, end]);
+          }
         }
       }
     }
@@ -1059,7 +1143,22 @@
       `${state.searchCursor + 1}/${list.length} · ${state.searchSummaryText}`;
   }
 
-  // ---- Smooth Zoom & Viewport Helpers ----
+  function jumpToSymbolInTimeline(name, filename) {
+    if (!state.detail) return;
+    els.flameSearch.value = name;
+    state.searchQuery = name;
+    state.searchExactTarget = { name, filename: filename || "" };
+    if (state.viewMode !== "timeline") {
+      setViewMode("timeline");
+    } else {
+      recomputeFlameSearch();
+    }
+    state.dirtyTabs.flame = true;
+    activateTab("flame");
+    if (state.searchMatches.length > 0) {
+      jumpToSearchMatch(1);
+    }
+  }
 
   function cancelZoomAnim() {
     if (state.zoomAnimRaf !== null) {
@@ -2062,7 +2161,7 @@
         const inc = h.incomplete ? ' <span class="badge badge-warn">incomplete</span>' : "";
         const loc = h.filename ? `<span class="sym-file">${esc(h.filename)}:${h.line}</span>` : "";
         return `
-          <tr class="clickable-row" data-hotspot-name="${esc(h.name)}" title="Click to highlight on Timeline">
+          <tr class="clickable-row" data-hotspot-name="${esc(h.name)}" data-hotspot-file="${esc(h.filename || "")}" title="Click to highlight on Timeline">
             <td class="num">${h.call_count}</td>
             <td class="num">${h.recursive_calls}</td>
             <td class="num">${fmtMs(h.wall_ns)}</td>
@@ -2178,6 +2277,392 @@
     }
   }
 
+  // ---- Compare Tab (GET /api/compare?base=A&target=B) ----
+
+  function fmtSignedDur(ns) {
+    if (ns === 0) return "±0";
+    const sign = ns > 0 ? "+" : "-";
+    return `${sign}${fmtDur(Math.abs(ns))}`;
+  }
+
+  function fmtSignedInt(n) {
+    if (n === 0) return "0";
+    return n > 0 ? `+${n}` : String(n);
+  }
+
+  function deltaClass(v) {
+    if (v < 0) return "delta-better";
+    if (v > 0) return "delta-worse";
+    return "delta-neutral";
+  }
+
+  function diffStatusBadge(status) {
+    if (status === "improved") return '<span class="badge badge-ok">improved</span>';
+    if (status === "regressed") return '<span class="badge badge-err">regressed</span>';
+    if (status === "added") return '<span class="badge badge-warn">added</span>';
+    if (status === "removed") return '<span class="badge badge-accent">removed</span>';
+    if (status === "incomplete") return '<span class="badge badge-warn">incomplete</span>';
+    return '<span class="badge badge-muted">unchanged</span>';
+  }
+
+  function buildBaselineOptionsHtml(excludeId, selectedId) {
+    const others = state.traces.filter((t) => t.id !== excludeId);
+    const opts = ['<option value="">Select baseline request...</option>'];
+    let hasSelected = false;
+    for (const t of others) {
+      if (t.id === selectedId) hasSelected = true;
+      const sel = t.id === selectedId ? " selected" : "";
+      const label = `#${t.id} ${t.method} ${t.uri} (${fmtDur(t.duration_ns)})`;
+      opts.push(`<option value="${t.id}"${sel}>${esc(label)}</option>`);
+    }
+    if (selectedId && !hasSelected && state.baseline && state.baseline.id === selectedId) {
+      const b = state.baseline;
+      const label = `#${b.id} ${b.method} ${b.uri} (${fmtDur(b.duration_ns)}) [filtered]`;
+      opts.splice(1, 0, `<option value="${b.id}" selected>${esc(label)}</option>`);
+    }
+    return opts.join("");
+  }
+
+  async function loadAndRenderCompare() {
+    if (state.compareAbort) {
+      state.compareAbort.abort();
+      state.compareAbort = null;
+    }
+    const d = state.detail;
+    if (!d || !state.baseline || state.baseline.id === d.summary.id) {
+      state.compareData = null;
+      state.compareLoading = false;
+      state.compareError = "";
+      renderCompare();
+      return;
+    }
+
+    const baseId = state.baseline.id;
+    const targetId = d.summary.id;
+    const controller = new AbortController();
+    state.compareAbort = controller;
+    const seq = ++state.compareSeq;
+
+    state.compareLoading = true;
+    state.compareError = "";
+    renderCompare();
+
+    try {
+      const resp = await fetch(`/api/compare?base=${baseId}&target=${targetId}`, {
+        signal: controller.signal,
+      });
+      if (seq !== state.compareSeq) return;
+      if (!resp.ok) {
+        state.compareLoading = false;
+        state.compareData = null;
+        state.compareError = `Compare request failed (HTTP ${resp.status}).`;
+        renderCompare();
+        return;
+      }
+      const data = await resp.json();
+      if (seq !== state.compareSeq) return;
+      state.compareLoading = false;
+      state.compareData = data;
+      renderCompare();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (seq === state.compareSeq) {
+        state.compareLoading = false;
+        state.compareData = null;
+        state.compareError = "Failed to load comparison.";
+        renderCompare();
+      }
+    }
+  }
+
+  function renderCompare() {
+    const root = els.compareRoot;
+    const d = state.detail;
+    if (!d) {
+      root.innerHTML = "";
+      return;
+    }
+
+    if (!state.baseline || state.baseline.id === d.summary.id) {
+      const msg =
+        state.baseline && state.baseline.id === d.summary.id
+          ? `Trace #${d.summary.id} is currently pinned as Baseline. Select another request in the sidebar or pick a different baseline below.`
+          : `Pin a baseline request first, or pick one below to diff against #${d.summary.id}.`;
+      root.innerHTML = `
+        <div class="compare-empty">
+          <div>${esc(msg)}</div>
+          <div class="compare-controls">
+            <select class="select-sm" data-compare-pick-base>
+              ${buildBaselineOptionsHtml(d.summary.id, null)}
+            </select>
+          </div>
+        </div>`;
+      return;
+    }
+
+    if (state.compareLoading) {
+      root.innerHTML = `<div class="compare-empty">Comparing Baseline #${state.baseline.id} &rarr; #${d.summary.id}...</div>`;
+      return;
+    }
+
+    if (state.compareError || !state.compareData) {
+      root.innerHTML = `
+        <div class="compare-empty">
+          <div>${esc(state.compareError || "No comparison data.")}</div>
+          <div class="compare-controls">
+            <button class="btn btn-sm btn-primary" data-cmp-retry>Retry</button>
+            <select class="select-sm" data-compare-pick-base title="Change baseline trace">
+              ${buildBaselineOptionsHtml(d.summary.id, state.baseline.id)}
+            </select>
+          </div>
+        </div>`;
+      return;
+    }
+
+    const cmp = state.compareData;
+    const meta = cmp.meta || {};
+    const del = cmp.deltas;
+    const cnt = cmp.counts;
+
+    const warnings = [];
+    if (meta.base_incomplete || meta.target_incomplete) {
+      const sides = [];
+      if (meta.base_incomplete) {
+        sides.push(meta.base_queries_truncated ? `Base #${cmp.base.id} (SQL truncated)` : `Base #${cmp.base.id}`);
+      }
+      if (meta.target_incomplete) {
+        sides.push(
+          meta.target_queries_truncated ? `Target #${cmp.target.id} (SQL truncated)` : `Target #${cmp.target.id}`
+        );
+      }
+      warnings.push(
+        `Incomplete trace detected (${sides.join(", ")}). Rows affected by missing data are marked incomplete instead of added/removed/improved.`
+      );
+    }
+    if (meta.mode_mismatch) {
+      warnings.push(
+        `Mode mismatch (${meta.base_mode || cmp.base.mode} -> ${meta.target_mode || cmp.target.mode}): internal and /vendor/ call visibility differs between traces.`
+      );
+    }
+    const warningHtml = warnings
+      .map((w) => `<div class="notice">${esc(w)}</div>`)
+      .join("");
+
+    const sqlSection =
+      cmp.queries.length > 0
+        ? `
+          <div class="compare-section-head">
+            <h3>SQL Fingerprint Diff (${cmp.queries.length})</h3>
+            <div class="muted">
+              ${cnt.fixed_n_plus_one > 0 ? `<span class="badge badge-ok">${cnt.fixed_n_plus_one} N+1 fixed</span> ` : ""}
+              ${cnt.new_n_plus_one > 0 ? `<span class="badge badge-err">${cnt.new_n_plus_one} new N+1</span> ` : ""}
+              ${del.query_errors > 0 ? `<span class="badge badge-err">+${del.query_errors} SQL err</span>` : del.query_errors < 0 ? `<span class="badge badge-ok">${del.query_errors} SQL err</span>` : ""}
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th class="num">Base ×</th>
+                  <th class="num">Target ×</th>
+                  <th class="num">Δ Count</th>
+                  <th class="num">Base Time</th>
+                  <th class="num">Target Time</th>
+                  <th class="num">Δ Time</th>
+                  <th>Origin</th>
+                  <th>SQL Fingerprint</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${cmp.queries
+                  .map((q) => {
+                    const isInc = q.status === "incomplete";
+                    const n1Tag = q.n_plus_one_fixed
+                      ? ' <span class="badge badge-ok">N+1 FIXED</span>'
+                      : q.n_plus_one_new
+                        ? ' <span class="badge badge-err">NEW N+1</span>'
+                        : q.target_n_plus_one && !isInc
+                          ? ' <span class="badge badge-err">N+1</span>'
+                          : "";
+                    const errTag =
+                      q.delta_errors !== 0 && isInc
+                        ? ` <span class="badge badge-warn">err ${q.base_errors}&rarr;${q.target_errors}</span>`
+                        : q.delta_errors > 0
+                          ? ` <span class="badge badge-err">+${q.delta_errors} err (${q.base_errors}&rarr;${q.target_errors})</span>`
+                          : q.delta_errors < 0
+                            ? ` <span class="badge badge-ok">${q.delta_errors} err (${q.base_errors}&rarr;${q.target_errors})</span>`
+                            : q.target_errors > 0
+                              ? ` <span class="badge badge-err">${q.target_errors} err</span>`
+                              : "";
+                    const origin = q.origin_file
+                      ? `${q.origin_file}:${q.origin_line}` +
+                        (q.origin_func ? ` (${q.origin_func})` : "")
+                      : "-";
+                    return `
+                      <tr>
+                        <td>${diffStatusBadge(q.status)}${errTag}${n1Tag}</td>
+                        <td class="num">${q.base_count}</td>
+                        <td class="num">${q.target_count}</td>
+                        <td class="num ${deltaClass(q.delta_count)}">${fmtSignedInt(q.delta_count)}</td>
+                        <td class="num">${fmtDur(q.base_total_ns)}</td>
+                        <td class="num">${fmtDur(q.target_total_ns)}</td>
+                        <td class="num ${deltaClass(q.delta_total_ns)}">${fmtSignedDur(q.delta_total_ns)}</td>
+                        <td title="${esc(q.origin_func || "")}">${esc(origin)}</td>
+                        <td class="sql-cell" title="${esc(q.fingerprint)}">${esc(q.fingerprint)}</td>
+                      </tr>`;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>`
+        : "";
+
+    if (state.compareFnFilter === "incomplete" && (cnt.incomplete_functions || 0) === 0) {
+      state.compareFnFilter = "all";
+    }
+    const fnSearch = state.compareFnSearch.trim().toLowerCase();
+    let fnRows = cmp.functions.filter((f) => {
+      if (state.compareFnFilter !== "all" && f.status !== state.compareFnFilter) return false;
+      if (fnSearch) {
+        const hay = `${f.name} ${f.filename}`.toLowerCase();
+        if (!hay.includes(fnSearch)) return false;
+      }
+      return true;
+    });
+
+    fnRows.sort((a, b) => {
+      const k = state.compareSortKey;
+      const av = k.startsWith("delta_") ? Math.abs(a[k] || 0) : a[k] || 0;
+      const bv = k.startsWith("delta_") ? Math.abs(b[k] || 0) : b[k] || 0;
+      return state.compareSortDesc ? bv - av : av - bv;
+    });
+
+    const sortHdr = (key, label) => {
+      const cls = state.compareSortKey === key ? "num sorted" : "num";
+      return `<th class="${cls}" data-cmp-sort="${key}" style="cursor:pointer">${label}</th>`;
+    };
+
+    const chipDefs = [
+      ["all", `All (${cmp.functions.length})`],
+      ["regressed", `Regressed (${cnt.regressed_functions})`],
+      ["improved", `Improved (${cnt.improved_functions})`],
+      ["added", `Added (${cnt.added_functions})`],
+      ["removed", `Removed (${cnt.removed_functions})`],
+    ];
+    if ((cnt.incomplete_functions || 0) > 0) {
+      chipDefs.push(["incomplete", `Incomplete (${cnt.incomplete_functions})`]);
+    }
+    const fnChips = chipDefs
+      .map(
+        ([k, lbl]) =>
+          `<button class="chip${state.compareFnFilter === k ? " active" : ""}" data-cmp-filter="${k}">${lbl}</button>`
+      )
+      .join("");
+
+    root.innerHTML = `
+      <div class="compare-banner">
+        <div class="compare-endpoints">
+          <span class="badge badge-accent">Base #${cmp.base.id}</span>
+          <span class="badge badge-muted">${esc(meta.base_mode || cmp.base.mode)}</span>
+          ${meta.base_incomplete ? '<span class="badge badge-warn">incomplete</span>' : ""}
+          <span>${esc(cmp.base.method)} ${esc(cmp.base.uri)} (${fmtDur(cmp.base.duration_ns)})</span>
+          <span class="muted">&rarr;</span>
+          <span class="badge badge-ok">Target #${cmp.target.id}</span>
+          <span class="badge badge-muted">${esc(meta.target_mode || cmp.target.mode)}</span>
+          ${meta.target_incomplete ? '<span class="badge badge-warn">incomplete</span>' : ""}
+          <span>${esc(cmp.target.method)} ${esc(cmp.target.uri)} (${fmtDur(cmp.target.duration_ns)})</span>
+        </div>
+        <div class="compare-controls">
+          <select class="select-sm" data-compare-pick-base title="Change baseline trace">
+            ${buildBaselineOptionsHtml(cmp.target.id, cmp.base.id)}
+          </select>
+          <button class="btn btn-sm" data-cmp-swap>Swap A &harr; B</button>
+        </div>
+      </div>
+
+      ${warningHtml}
+
+      <div class="compare-summary-grid">
+        <div class="kpi">
+          <div class="kpi-label">Duration Delta</div>
+          <div class="kpi-value ${deltaClass(del.duration_ns)}">${fmtSignedDur(del.duration_ns)}</div>
+          <div class="kpi-delta neutral">${fmtDur(cmp.base.duration_ns)} &rarr; ${fmtDur(cmp.target.duration_ns)}</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Peak Memory Delta</div>
+          <div class="kpi-value ${deltaClass(del.peak_memory_bytes)}">${del.peak_memory_bytes === 0 ? "±0" : (del.peak_memory_bytes > 0 ? "+" : "-") + fmtMem(Math.abs(del.peak_memory_bytes))}</div>
+          <div class="kpi-delta neutral">${fmtMem(cmp.base.peak_memory_bytes)} &rarr; ${fmtMem(cmp.target.peak_memory_bytes)}</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Calls Delta</div>
+          <div class="kpi-value ${deltaClass(del.total_calls)}">${fmtSignedInt(del.total_calls)}</div>
+          <div class="kpi-delta neutral">${cmp.base.total_calls} &rarr; ${cmp.target.total_calls}</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">SQL Queries Delta</div>
+          <div class="kpi-value ${deltaClass(del.total_queries)}">${fmtSignedInt(del.total_queries)} (${fmtSignedDur(del.total_query_ns)})</div>
+          <div class="kpi-delta neutral">${cmp.base.query_count} &rarr; ${cmp.target.query_count} queries</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">N+1 Diff</div>
+          <div class="kpi-value ${deltaClass(del.n_plus_one_groups)}">${fmtSignedInt(del.n_plus_one_groups)}</div>
+          <div class="kpi-delta neutral">fixed=${cnt.fixed_n_plus_one} · new=${cnt.new_n_plus_one}</div>
+        </div>
+      </div>
+
+      ${sqlSection}
+
+      <div class="compare-section-head">
+        <h3>Function Diff (${fnRows.length})</h3>
+        <div class="compare-controls">
+          <div class="quick-filters">${fnChips}</div>
+          <input type="search" class="flame-search-input" data-cmp-search placeholder="Filter function..." value="${esc(state.compareFnSearch)}" autocomplete="off">
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Status</th>
+              ${sortHdr("delta_calls", "Δ Calls")}
+              ${sortHdr("base_self_ns", "Base Self")}
+              ${sortHdr("target_self_ns", "Target Self")}
+              ${sortHdr("delta_self_ns", "Δ Self")}
+              ${sortHdr("delta_wall_ns", "Δ Wall")}
+              <th>Symbol</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              fnRows.length === 0
+                ? '<tr><td colspan="7" class="muted">No functions match this filter.</td></tr>'
+                : fnRows
+                    .map((f) => {
+                      const loc = f.filename ? `<span class="sym-file">${esc(f.filename)}:${f.line}</span>` : "";
+                      const clickable =
+                        f.target_calls > 0
+                          ? ` class="clickable-row" data-cmp-fn="${esc(f.name)}" data-cmp-file="${esc(f.filename || "")}" title="Click to highlight in Target Timeline"`
+                          : "";
+                      return `
+                        <tr${clickable}>
+                          <td>${diffStatusBadge(f.status)}</td>
+                          <td class="num ${deltaClass(f.delta_calls)}">${fmtSignedInt(f.delta_calls)} <span class="muted">(${f.base_calls}&rarr;${f.target_calls})</span></td>
+                          <td class="num">${fmtDur(f.base_self_ns)}</td>
+                          <td class="num">${fmtDur(f.target_self_ns)}</td>
+                          <td class="num ${deltaClass(f.delta_self_ns)}">${fmtSignedDur(f.delta_self_ns)}</td>
+                          <td class="num ${deltaClass(f.delta_wall_ns)}">${fmtSignedDur(f.delta_wall_ns)}</td>
+                          <td>${esc(f.name)}${loc}</td>
+                        </tr>`;
+                    })
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>`;
+  }
+
   // ---- SSE Live Stream ----
 
   function connectSse() {
@@ -2259,15 +2744,91 @@
       state.baseline = makeBaselineSnapshot(state.detail);
       showToast(`Pinned #${state.baseline.id} as baseline`);
     }
+    state.compareData = null;
+    state.dirtyTabs.compare = true;
     renderTraceList();
     renderDetail();
   });
 
   els.btnUnpinBaseline.addEventListener("click", () => {
     state.baseline = null;
+    state.compareData = null;
+    state.dirtyTabs.compare = true;
     showToast("Baseline cleared");
     renderTraceList();
     renderDetail();
+  });
+
+  // Compare tab delegated events
+  els.compareRoot.addEventListener("change", (e) => {
+    const sel = e.target.closest("select[data-compare-pick-base]");
+    if (!sel) return;
+    const baseId = Number(sel.value);
+    if (!baseId) return;
+    const found = state.traces.find((t) => t.id === baseId);
+    if (found) {
+      state.baseline = makeBaselineFromSummary(found);
+      state.compareData = null;
+      state.dirtyTabs.compare = true;
+      renderTraceList();
+      renderDetail();
+    }
+  });
+
+  els.compareRoot.addEventListener("click", (e) => {
+    const retryBtn = e.target.closest("[data-cmp-retry]");
+    if (retryBtn) {
+      loadAndRenderCompare();
+      return;
+    }
+
+    const swapBtn = e.target.closest("[data-cmp-swap]");
+    if (swapBtn && state.detail && state.baseline) {
+      const oldBaseId = state.baseline.id;
+      state.baseline = makeBaselineSnapshot(state.detail);
+      state.compareData = null;
+      state.dirtyTabs.compare = true;
+      selectTrace(oldBaseId);
+      return;
+    }
+
+    const chip = e.target.closest("[data-cmp-filter]");
+    if (chip) {
+      state.compareFnFilter = chip.dataset.cmpFilter;
+      renderCompare();
+      return;
+    }
+
+    const th = e.target.closest("th[data-cmp-sort]");
+    if (th) {
+      const key = th.dataset.cmpSort;
+      if (state.compareSortKey === key) {
+        state.compareSortDesc = !state.compareSortDesc;
+      } else {
+        state.compareSortKey = key;
+        state.compareSortDesc = true;
+      }
+      renderCompare();
+      return;
+    }
+
+    const fnRow = e.target.closest("tr[data-cmp-fn]");
+    if (fnRow && state.detail) {
+      jumpToSymbolInTimeline(fnRow.dataset.cmpFn, fnRow.dataset.cmpFile || "");
+    }
+  });
+
+  els.compareRoot.addEventListener("input", (e) => {
+    const inp = e.target.closest("input[data-cmp-search]");
+    if (!inp) return;
+    state.compareFnSearch = inp.value;
+    const pos = inp.selectionStart;
+    renderCompare();
+    const nextInp = els.compareRoot.querySelector("input[data-cmp-search]");
+    if (nextInp) {
+      nextInp.focus();
+      if (pos !== null) nextInp.setSelectionRange(pos, pos);
+    }
   });
 
   els.traceList.addEventListener("click", (e) => {
@@ -2289,6 +2850,9 @@
 
   els.btnRefresh.addEventListener("click", () => {
     fetchTraces(true);
+    if (state.activeTab === "compare" && state.compareError) {
+      loadAndRenderCompare();
+    }
     showToast("Refreshed traces");
   });
 
@@ -2303,9 +2867,29 @@
       showToast("Failed to clear traces (network error)");
       return;
     }
+    // Invalidate any in-flight GET /api/traces, detail, or compare requests so stale JSON cannot repopulate.
+    if (state.listAbort) {
+      state.listAbort.abort();
+      state.listAbort = null;
+    }
+    if (state.activeAbort) {
+      state.activeAbort.abort();
+      state.activeAbort = null;
+    }
+    if (state.compareAbort) {
+      state.compareAbort.abort();
+      state.compareAbort = null;
+    }
+    ++state.listSeq;
+    ++state.requestSeq;
+    ++state.compareSeq;
+
     state.traces = [];
     state.pendingLiveTraces = [];
     state.baseline = null;
+    state.compareData = null;
+    state.compareError = "";
+    state.compareLoading = false;
     updatePauseButton();
     state.selectedId = null;
     state.detail = null;
@@ -2347,6 +2931,7 @@
   // Flame search & color mode
   els.flameSearch.addEventListener("input", () => {
     state.searchQuery = els.flameSearch.value;
+    state.searchExactTarget = null;
     recomputeFlameSearch();
     if (state.activeTab === "flame") {
       renderFlameGraph();
@@ -2366,6 +2951,7 @@
       if (els.flameSearch.value) {
         els.flameSearch.value = "";
         state.searchQuery = "";
+        state.searchExactTarget = null;
         recomputeFlameSearch();
         renderFlameGraph();
       }
@@ -2429,12 +3015,7 @@
       const a = state.aggById.get(state.selectedSpan.aggId);
       const sym = a && state.detail.symbols[String(a.symbol_id)];
       if (sym) {
-        els.flameSearch.value = sym.name;
-        state.searchQuery = sym.name;
-        setViewMode("timeline");
-        if (state.searchMatches.length > 0) {
-          jumpToSearchMatch(1);
-        }
+        jumpToSymbolInTimeline(sym.name, sym.filename || "");
       }
     } else if (act === "copy-loc") {
       let sym = null;
@@ -2515,15 +3096,7 @@
   els.hotspotsBody.addEventListener("click", (e) => {
     const row = e.target.closest("tr[data-hotspot-name]");
     if (!row || !state.detail) return;
-    const name = row.dataset.hotspotName;
-    els.flameSearch.value = name;
-    state.searchQuery = name;
-    recomputeFlameSearch();
-    state.dirtyTabs.flame = true;
-    activateTab("flame");
-    if (state.searchMatches.length > 0) {
-      jumpToSearchMatch(1);
-    }
+    jumpToSymbolInTimeline(row.dataset.hotspotName, row.dataset.hotspotFile || "");
   });
 
   // Call Tree interactions
@@ -2966,6 +3539,7 @@
       if (state.searchQuery) {
         els.flameSearch.value = "";
         state.searchQuery = "";
+        state.searchExactTarget = null;
         recomputeFlameSearch();
         renderFlameGraph();
         return;
@@ -3023,6 +3597,10 @@
     }
     if (key === "4") {
       activateTab("tree");
+      return;
+    }
+    if (key === "5") {
+      activateTab("compare");
       return;
     }
 
