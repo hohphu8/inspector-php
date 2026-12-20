@@ -11,6 +11,7 @@ enum class QueryOp : uint8_t {
     Query = 0,
     Exec = 1,
     Execute = 2,
+    Prepare = 3,
 };
 
 enum class QueryFlags : uint8_t {

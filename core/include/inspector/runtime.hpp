@@ -81,7 +81,12 @@ public:
     void mark_incomplete() noexcept;
 
     void on_pdo_prepare_begin(uintptr_t frame_ptr, std::string_view sql) noexcept;
-    void on_pdo_prepare_end(uintptr_t frame_ptr, uint32_t stmt_obj_handle) noexcept;
+    void on_pdo_prepare_end(uintptr_t frame_ptr,
+                            uint32_t stmt_obj_handle,
+                            bool is_error = false,
+                            std::string_view origin_file = {},
+                            uint32_t origin_line = 0,
+                            std::string_view origin_func = {}) noexcept;
     void on_pdo_query_begin(uintptr_t frame_ptr,
                             QueryOp op,
                             std::string_view sql,
@@ -119,6 +124,7 @@ private:
 
     struct PendingPrepare {
         uintptr_t frame_ptr = 0;
+        uint64_t start_ns = 0;
         std::string sql;
     };
 

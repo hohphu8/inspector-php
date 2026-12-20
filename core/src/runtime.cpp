@@ -141,9 +141,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
     const uint64_t elapsed = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
     last_request_duration_ns_ = elapsed;
 
-    const bool truncated = buffer_.truncated();
     uint8_t end_flags = static_cast<uint8_t>(EventFlags::None);
-    if (truncated || trace_incomplete_) {
+    if (buffer_.truncated() || trace_incomplete_) {
         end_flags |= static_cast<uint8_t>(EventFlags::Truncated);
     }
 
@@ -155,6 +154,7 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         .flags = end_flags,
     });
 
+    const bool truncated = buffer_.truncated();
     const bool has_file_sink = !meta.trace_dir.empty();
     const bool has_socket_sink = !meta.socket_path.empty();
 
@@ -237,10 +237,13 @@ void Runtime::on_pdo_prepare_begin(uintptr_t frame_ptr, std::string_view sql) no
     if (!request_active_ || sql.empty()) {
         return;
     }
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t start_ns = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
     try {
         const size_t len = std::min(sql.size(), kMaxSqlBytes);
         pending_prepares_.push_back(PendingPrepare{
             .frame_ptr = frame_ptr,
+            .start_ns = start_ns,
             .sql = std::string(sql.data(), len),
         });
     } catch (...) {
@@ -248,17 +251,49 @@ void Runtime::on_pdo_prepare_begin(uintptr_t frame_ptr, std::string_view sql) no
     }
 }
 
-void Runtime::on_pdo_prepare_end(uintptr_t frame_ptr, uint32_t stmt_obj_handle) noexcept {
+void Runtime::on_pdo_prepare_end(uintptr_t frame_ptr,
+                                 uint32_t stmt_obj_handle,
+                                 bool is_error,
+                                 std::string_view origin_file,
+                                 uint32_t origin_line,
+                                 std::string_view origin_func) noexcept {
     if (!request_active_ || pending_prepares_.empty()) {
         return;
     }
     for (auto it = pending_prepares_.rbegin(); it != pending_prepares_.rend(); ++it) {
         if (it->frame_ptr == frame_ptr) {
-            try {
-                if (stmt_obj_handle != 0 && prepared_sqls_.size() < kMaxQueriesPerRequest) {
-                    prepared_sqls_[stmt_obj_handle] = std::move(it->sql);
+            if (is_error) {
+                if (queries_.size() >= kMaxQueriesPerRequest) {
+                    ++dropped_queries_;
+                } else {
+                    const uint64_t now = monotonic_now_ns();
+                    const uint64_t end_ns =
+                        (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+                    try {
+                        QueryRecord rec;
+                        rec.start_ns = it->start_ns;
+                        rec.duration_ns = (end_ns >= it->start_ns) ? (end_ns - it->start_ns) : 0;
+                        rec.origin_line = origin_line;
+                        rec.op = QueryOp::Prepare;
+                        rec.flags = static_cast<uint8_t>(QueryFlags::Error);
+                        rec.sql = std::move(it->sql);
+                        rec.origin_file = std::string(origin_file);
+                        rec.origin_func = std::string(origin_func);
+                        queries_.push_back(std::move(rec));
+                    } catch (...) {
+                        ++dropped_queries_;
+                    }
                 }
-            } catch (...) {
+            } else if (stmt_obj_handle != 0) {
+                try {
+                    auto existing = prepared_sqls_.find(stmt_obj_handle);
+                    if (existing != prepared_sqls_.end()) {
+                        existing->second = std::move(it->sql);
+                    } else if (prepared_sqls_.size() < kMaxQueriesPerRequest) {
+                        prepared_sqls_.emplace(stmt_obj_handle, std::move(it->sql));
+                    }
+                } catch (...) {
+                }
             }
             pending_prepares_.erase(std::next(it).base());
             return;
@@ -284,6 +319,9 @@ void Runtime::on_pdo_query_begin(uintptr_t frame_ptr,
         }
     }
     if (resolved_sql.empty()) {
+        if (op == QueryOp::Execute) {
+            ++dropped_queries_;
+        }
         return;
     }
 
@@ -498,7 +536,7 @@ RuntimeStats Runtime::stats() const noexcept {
         .event_size = static_cast<uint32_t>(sizeof(Event)),
         .pid = pid_,
         .active = request_active_,
-        .incomplete = trace_incomplete_ || (dropped_queries_ > 0),
+        .incomplete = trace_incomplete_ || (buffer_.dropped() > 0) || (dropped_queries_ > 0),
         .mode = current_mode_,
     };
 }

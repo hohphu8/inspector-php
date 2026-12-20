@@ -1323,6 +1323,116 @@ void test_compare_traces() {
     }
 }
 
+void test_pdo_prepare_error_and_buffer_overflow_incomplete() {
+    // 1. Failed PDO::prepare must record a QueryOp::Prepare error record and round-trip in .itrace v2.
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(32));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+
+        rt.on_pdo_prepare_begin(0x901, "SELECT * FROM missing_tbl WHERE id = ?");
+        rt.on_pdo_prepare_end(0x901, 0, true, "/app/Controller.php", 42, "Controller::show");
+
+        // Also test handle reuse: preparing a second statement on the same handle replaces SQL.
+        rt.on_pdo_prepare_begin(0x902, "SELECT 1");
+        rt.on_pdo_prepare_end(0x902, 55, false);
+        rt.on_pdo_prepare_begin(0x903, "SELECT 2");
+        rt.on_pdo_prepare_end(0x903, 55, false);
+        rt.on_pdo_query_begin(0x904, inspector::QueryOp::Execute, {}, 55, "/app/Controller.php", 50, "Controller::show");
+        rt.on_pdo_query_end(0x904, false);
+
+        CHECK(rt.queries().size() == 2);
+        CHECK(rt.queries()[0].op == inspector::QueryOp::Prepare);
+        CHECK((rt.queries()[0].flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0);
+        CHECK(rt.queries()[0].sql == "SELECT * FROM missing_tbl WHERE id = ?");
+        CHECK(rt.queries()[0].origin_file == "/app/Controller.php");
+        CHECK(rt.queries()[0].origin_line == 42);
+        CHECK(rt.queries()[0].origin_func == "Controller::show");
+        CHECK(rt.queries()[1].op == inspector::QueryOp::Execute);
+        CHECK(rt.queries()[1].sql == "SELECT 2");
+
+        const std::string tdir = "/tmp/inspector_prep_err_" + std::to_string(::getpid());
+        ::mkdir(tdir.c_str(), 0755);
+        rt.on_request_end(inspector::RequestMeta{
+            .method = "GET",
+            .uri = "/posts-error",
+            .trace_dir = tdir,
+            .socket_path = "",
+            .peak_memory_bytes = 2048,
+        });
+        const std::string path = rt.last_trace_path();
+        CHECK(!path.empty());
+        rt.shutdown();
+
+        inspector::TraceData decoded;
+        CHECK(inspector::read_trace_file(path, decoded));
+        CHECK(decoded.queries.size() == 2);
+        CHECK(decoded.queries[0].op == inspector::QueryOp::Prepare);
+        CHECK((decoded.queries[0].flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0);
+        const auto qa = inspector::analyze_queries(decoded.queries);
+        CHECK(qa.total_queries == 2);
+        bool saw_prepare_err = false;
+        for (const auto& g : qa.groups) {
+            if (g.error_count == 1 && g.origin_line == 42) {
+                saw_prepare_err = true;
+            }
+        }
+        CHECK(saw_prepare_err);
+
+        ::unlink(path.c_str());
+        ::rmdir(tdir.c_str());
+    }
+
+    // 2. Event buffer overflow must set RuntimeStats::incomplete = true immediately.
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(4));
+        rt.on_request_begin(true, inspector::Mode::Deep);
+        const uint32_t sym = rt.intern_symbol(0xABC, "", "loop", "/app/loop.php", 1, 0);
+        CHECK(sym != 0);
+        for (int i = 0; i < 6; ++i) {
+            rt.on_func_begin(0x1000 + static_cast<uintptr_t>(i), sym, 0);
+            rt.on_func_end(0x1000 + static_cast<uintptr_t>(i), 0);
+        }
+        const auto st = rt.stats();
+        CHECK(st.dropped_count > 0);
+        CHECK(st.incomplete);
+        rt.on_request_end(inspector::RequestMeta{});
+        rt.shutdown();
+    }
+
+    // 3. RequestEnd itself overflowing buffer_capacity=3 must still set TraceFlags::Truncated.
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(3));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t sym = rt.intern_symbol(0xDEF, "", "empty_fn", "/app/e.php", 1, 0);
+        CHECK(sym != 0);
+        rt.on_func_begin(0x2000, sym, 0);
+        rt.on_func_end(0x2000, 0);
+        const std::string tdir = "/tmp/inspector_reqend_trunc_" + std::to_string(::getpid());
+        ::mkdir(tdir.c_str(), 0755);
+        rt.on_request_end(inspector::RequestMeta{
+            .method = "CLI",
+            .uri = "/trunc3",
+            .trace_dir = tdir,
+            .socket_path = "",
+            .peak_memory_bytes = 1024,
+        });
+        const std::string path = rt.last_trace_path();
+        CHECK(!path.empty());
+        rt.shutdown();
+
+        inspector::TraceData decoded;
+        CHECK(inspector::read_trace_file(path, decoded));
+        CHECK(decoded.header.dropped_events == 1);
+        CHECK((decoded.header.flags & static_cast<uint8_t>(inspector::TraceFlags::Truncated)) != 0);
+
+        ::unlink(path.c_str());
+        ::rmdir(tdir.c_str());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1339,6 +1449,7 @@ int main() {
     test_sql_fingerprint_and_analysis();
     test_trace_v2_queries_and_v1_compat();
     test_compare_traces();
+    test_pdo_prepare_error_and_buffer_overflow_incomplete();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }
