@@ -30,6 +30,9 @@ struct StoredTraceSummary {
     bool balanced = true;
     bool incomplete = false;
     uint32_t fiber_switches = 0;
+    uint32_t query_count = 0;
+    uint64_t query_time_ns = 0;
+    uint32_t n_plus_one_count = 0;
     std::string top_symbol;
     uint64_t top_self_ns = 0;
 };

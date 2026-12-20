@@ -195,6 +195,9 @@ int main(int argc, char** argv) {
             summary.balanced = analysis.balanced;
             summary.incomplete = analysis.incomplete;
             summary.fiber_switches = analysis.fiber_switches;
+            summary.query_count = static_cast<uint32_t>(analysis.query_analysis.total_queries);
+            summary.query_time_ns = analysis.query_analysis.total_query_ns;
+            summary.n_plus_one_count = analysis.query_analysis.n_plus_one_groups;
             http_server.notify_trace(summary);
         }
 

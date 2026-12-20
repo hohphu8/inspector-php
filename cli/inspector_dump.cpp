@@ -72,6 +72,53 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
                 analysis.unclosed_frames,
                 analysis.mismatched_ends,
                 analysis.fiber_switches);
+    if (analysis.query_analysis.total_queries > 0) {
+        const double sql_ms =
+            static_cast<double>(analysis.query_analysis.total_query_ns) / 1'000'000.0;
+        std::printf("SQL:      %" PRIu64 " queries (%.3f ms, duplicates=%" PRIu64
+                    ", n+1_groups=%" PRIu32 ")\n",
+                    analysis.query_analysis.total_queries,
+                    sql_ms,
+                    analysis.query_analysis.duplicate_queries,
+                    analysis.query_analysis.n_plus_one_groups);
+    }
+}
+
+void print_queries(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
+    const auto& qa = analysis.query_analysis;
+    std::printf("\nSQL Groups (total=%" PRIu64 ", duplicates=%" PRIu64 ", n+1=%" PRIu32 "):\n",
+                qa.total_queries,
+                qa.duplicate_queries,
+                qa.n_plus_one_groups);
+    for (const auto& g : qa.groups) {
+        const double total_ms = static_cast<double>(g.total_ns) / 1'000'000.0;
+        std::printf("  [x%" PRIu64 "  %.3fms%s%s] %s\n",
+                    g.count,
+                    total_ms,
+                    g.is_n_plus_one ? "  N+1" : "",
+                    g.is_duplicate ? "  DUP" : "",
+                    g.fingerprint.c_str());
+        if (!g.origin_file.empty()) {
+            std::printf("    origin: %s:%" PRIu32 " (%s)\n",
+                        g.origin_file.c_str(),
+                        g.origin_line,
+                        g.origin_func.c_str());
+        }
+    }
+    if (!data.queries.empty()) {
+        std::printf("\nSQL Timeline:\n");
+        std::printf("%-10s %-10s %-8s %s\n", "START(ms)", "DUR(ms)", "OP", "SQL");
+        for (const auto& q : data.queries) {
+            const char* op_s = (q.op == inspector::QueryOp::Exec)
+                                   ? "exec"
+                                   : (q.op == inspector::QueryOp::Execute ? "execute" : "query");
+            std::printf("%-10.3f %-10.3f %-8s %s\n",
+                        static_cast<double>(q.start_ns) / 1'000'000.0,
+                        static_cast<double>(q.duration_ns) / 1'000'000.0,
+                        op_s,
+                        q.sql.c_str());
+        }
+    }
 }
 
 void print_hotspots(const inspector::TraceData& data,
@@ -270,7 +317,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(
             stderr,
-            "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--events] [--chrome-trace <out.json>]\n",
+            "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--queries] [--events] [--chrome-trace <out.json>]\n",
             argv[0]);
         return 1;
     }
@@ -279,6 +326,7 @@ int main(int argc, char** argv) {
     bool show_summary = false;
     bool show_tree = false;
     bool show_hotspots = false;
+    bool show_queries = false;
     bool show_events = false;
     const char* chrome_trace_path = nullptr;
 
@@ -290,6 +338,8 @@ int main(int argc, char** argv) {
             show_tree = true;
         } else if (arg == "--hotspots") {
             show_hotspots = true;
+        } else if (arg == "--queries") {
+            show_queries = true;
         } else if (arg == "--events") {
             show_events = true;
         } else if (arg == "--chrome-trace" && i + 1 < argc) {
@@ -300,7 +350,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!show_summary && !show_tree && !show_hotspots && !show_events &&
+    if (!show_summary && !show_tree && !show_hotspots && !show_queries && !show_events &&
         chrome_trace_path == nullptr) {
         show_summary = true;
     }
@@ -321,6 +371,9 @@ int main(int argc, char** argv) {
     }
     if (show_hotspots) {
         print_hotspots(data, analysis, 0);
+    }
+    if (show_queries) {
+        print_queries(data, analysis);
     }
     if (show_tree) {
         std::printf("\nCall Tree:\n");

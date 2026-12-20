@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sqlite3.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -438,6 +439,117 @@ void test_http_api_and_sse() {
     remove_db_files(db_path);
 }
 
+void test_http_queries_and_sqlite_migration() {
+    const std::string db_path =
+        "/tmp/inspectord_sql_mig_test_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    // 1. Create a legacy schema DB missing query_count, query_time_ns, n_plus_one_count.
+    {
+        sqlite3* legacy = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &legacy) == SQLITE_OK);
+        const char* legacy_ddl =
+            "CREATE TABLE traces ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  pid INTEGER NOT NULL,"
+            "  mode INTEGER NOT NULL,"
+            "  flags INTEGER NOT NULL,"
+            "  method TEXT NOT NULL,"
+            "  uri TEXT NOT NULL,"
+            "  wall_start_ns INTEGER NOT NULL,"
+            "  duration_ns INTEGER NOT NULL,"
+            "  peak_memory_bytes INTEGER NOT NULL,"
+            "  symbol_count INTEGER NOT NULL,"
+            "  event_count INTEGER NOT NULL,"
+            "  dropped_events INTEGER NOT NULL,"
+            "  total_calls INTEGER NOT NULL,"
+            "  balanced INTEGER NOT NULL,"
+            "  incomplete INTEGER NOT NULL,"
+            "  fiber_switches INTEGER NOT NULL,"
+            "  top_symbol TEXT NOT NULL DEFAULT '',"
+            "  top_self_ns INTEGER NOT NULL DEFAULT 0,"
+            "  raw_trace BLOB NOT NULL,"
+            "  created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER))"
+            ");";
+        CHECK(sqlite3_exec(legacy, legacy_ddl, nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(legacy);
+    }
+
+    // 2. Open with Storage -> must auto-migrate seamlessly.
+    inspectord::Storage writer;
+    CHECK(writer.open(db_path));
+
+    inspector::Runtime rt;
+    CHECK(rt.init(64));
+    rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+    const uint32_t s1 = rt.intern_symbol(0x100, "App\\Post", "index", "/app/Post.php", 10, 0);
+    rt.on_func_begin(0xA1, s1, 0);
+    rt.on_pdo_prepare_begin(0xB1, "SELECT * FROM comments WHERE post_id = ?");
+    rt.on_pdo_prepare_end(0xB1, 101);
+    for (int i = 0; i < 4; ++i) {
+        rt.on_pdo_query_begin(0xC1 + static_cast<uintptr_t>(i),
+                              inspector::QueryOp::Execute,
+                              "",
+                              101,
+                              "/app/Post.php",
+                              28,
+                              "App\\Post::index");
+        rt.on_pdo_query_end(0xC1 + static_cast<uintptr_t>(i), false);
+    }
+    rt.on_func_end(0xA1, 0);
+    rt.on_request_end();
+
+    inspector::TraceHeader hdr{};
+    hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+    hdr.pid = 6001;
+    hdr.duration_ns = rt.stats().last_request_duration_ns;
+    std::vector<uint8_t> raw;
+    CHECK(inspector::serialize_trace(
+        hdr, "GET", "/posts", rt.symbols(), rt.buffer().view(), raw, rt.queries()));
+    rt.shutdown();
+
+    inspector::TraceData trace;
+    CHECK(inspector::deserialize_trace(raw, trace));
+    const auto analysis = inspector::analyze_trace(trace);
+    const int64_t id = writer.insert_trace(trace, analysis, raw);
+    CHECK(id == 1);
+
+    const auto summaries = writer.list_traces(10);
+    CHECK(summaries.size() == 1);
+    CHECK(summaries[0].query_count == 4);
+    CHECK(summaries[0].n_plus_one_count == 1);
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    const std::string list =
+        http_request_local(port, "GET /api/traces HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(list.find("\"query_count\":4") != std::string::npos);
+    CHECK(list.find("\"n_plus_one_count\":1") != std::string::npos);
+
+    const std::string detail =
+        http_request_local(port, "GET /api/traces/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(detail.find("\"queries\":[") != std::string::npos);
+    CHECK(detail.find("\"query_groups\":[") != std::string::npos);
+    CHECK(detail.find("\"is_n_plus_one\":true") != std::string::npos);
+    CHECK(detail.find("\"origin_line\":28") != std::string::npos);
+
+    const std::string chrome =
+        http_request_local(port, "GET /api/traces/1/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(chrome.find("\"cat\":\"sql\"") != std::string::npos);
+    CHECK(chrome.find("SQL Queries") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    writer.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -447,6 +559,7 @@ int main() {
     test_socket_ownership_prevents_hijack();
     test_backpressure_stalled_receiver();
     test_http_api_and_sse();
+    test_http_queries_and_sqlite_migration();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }
