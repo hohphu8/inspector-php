@@ -6,7 +6,7 @@
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
 [![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)](docs/ck01.md)
 
-Local-first runtime profiler and SQL/N+1 inspector for PHP, built as a C/C++20 Zend Observer extension, an out-of-process daemon, and a zero-dependency Web DevTools UI.
+Low-overhead, local-first PHP runtime inspector built in C/C++20 with Zend Observer, an epoll/SQLite daemon, and a Web DevTools UI.
 
 Goal: keep runtime overhead low enough to stay enabled during daily local development, while still offering deep call-tree tracing, PDO query analysis, and before/after request comparison.
 
