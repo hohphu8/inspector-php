@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a bug in the extension, core, daemon, CLI, or Web UI
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - ext (PHP extension / Zend hooks)
+        - core (C++20 runtime / analyzer / diff)
+        - daemon (inspectord / SQLite / HTTP / SSE)
+        - cli (inspector-dump)
+        - ui (Web DevTools)
+        - benchmarks / build
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Summary
+      description: What went wrong and what did you expect instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal PHP script, INI flags, or API/UI steps to reproduce the issue.
+      placeholder: |
+        php8.4 -d extension=ext/modules/inspector.so -d inspector.enabled=1 -d inspector.mode=always_on ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, compiler, PHP version/SAPI, and git commit SHA.
+      value: |
+        - OS:
+        - PHP version & SAPI (`php -v`):
+        - Compiler (`g++ --version` / `clang++ --version`):
+        - Commit SHA (`git rev-parse --short HEAD`):
+        - Mode (`always_on` / `deep`):
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or trace output
+      description: Output from `inspector-dump`, `inspectord`, ASan/UBSan, or browser console.
+      render: text

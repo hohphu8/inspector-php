@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies and PHP 8.4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y software-properties-common
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            autoconf \
+            libsqlite3-dev \
+            php8.4-cli \
+            php8.4-dev \
+            php8.4-fpm \
+            php8.4-sqlite3 \
+            php8.4-opcache
+
+      - name: Build all targets
+        run: make all
+
+      - name: Run C++ core and daemon unit tests (RelWithDebInfo)
+        run: make test-core
+
+      - name: Run C++ core and daemon unit tests (ASan + UBSan + LSan)
+        run: make test-core-asan
+
+      - name: Run PHP extension PHPT tests
+        run: make test-ext
+
+      - name: Run multi-worker PHP-FPM integrity and backpressure tests
+        run: make test-fpm
+
+      - name: Check Web UI JavaScript syntax and diff hygiene
+        run: |
+          node --check ui/app.js
+          git diff --check

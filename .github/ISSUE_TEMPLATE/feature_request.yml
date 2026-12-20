@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a new instrumentation hook, CLI option, API endpoint, or UI capability
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What debugging or profiling workflow does this improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Describe the expected behavior and any impact on runtime overhead or trace format.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any alternative approaches or workarounds you considered.
