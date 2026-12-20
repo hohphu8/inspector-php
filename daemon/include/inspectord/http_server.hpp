@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -34,6 +35,8 @@ public:
 
     // Thread-safe notification called by the Unix-socket collector when a new trace is committed.
     void notify_trace(const StoredTraceSummary& summary);
+    void clear_pending_sse();
+    void set_clear_handler(std::function<bool()> handler) { clear_handler_ = std::move(handler); }
     void wakeup() noexcept;
 
     [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
@@ -53,6 +56,7 @@ private:
     std::vector<int> sse_clients_;
     std::mutex sse_mu_;
     std::deque<std::string> pending_sse_;
+    std::function<bool()> clear_handler_;
 };
 
 }  // namespace inspectord

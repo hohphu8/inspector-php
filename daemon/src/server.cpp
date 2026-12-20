@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "inspector/analyzer.hpp"
@@ -172,10 +173,35 @@ bool Server::start(const std::string& socket_path) {
         return false;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        queue_closed_ = false;
+        worker_active_ = true;
+    }
+    ingest_thread_ = std::thread(&Server::ingest_worker, this);
+
     return true;
 }
 
+void Server::stop_ingest_worker() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        queue_closed_ = true;
+    }
+    queue_cv_.notify_all();
+    if (ingest_thread_.joinable()) {
+        ingest_thread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        worker_active_ = false;
+    }
+    clear_cv_.notify_all();
+}
+
 void Server::stop() noexcept {
+    stop_ingest_worker();
+
     for (auto& [fd, conn] : clients_) {
         (void)conn;
         ::close(fd);
@@ -201,6 +227,17 @@ void Server::stop() noexcept {
     }
 }
 
+ServerStats Server::stats() const noexcept {
+    return ServerStats{
+        .accepted_connections = accepted_connections_.load(std::memory_order_relaxed),
+        .ingested_traces = ingested_traces_.load(std::memory_order_relaxed),
+        .invalid_frames = invalid_frames_.load(std::memory_order_relaxed),
+        .storage_errors = storage_errors_.load(std::memory_order_relaxed),
+        .timed_out_connections = timed_out_connections_.load(std::memory_order_relaxed),
+        .dropped_overload = dropped_overload_.load(std::memory_order_relaxed),
+    };
+}
+
 void Server::accept_all() {
     while (true) {
         const int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -219,6 +256,11 @@ void Server::accept_all() {
             continue;
         }
 
+        // Best-effort larger receive buffer so multi-megabyte deep traces drain
+        // quickly without stalling PHP workers' short non-blocking send timeout.
+        const int rcvbuf = kClientRecvBufBytes;
+        (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
         struct epoll_event ev {};
         ev.events = EPOLLIN | EPOLLRDHUP;
         ev.data.fd = cfd;
@@ -231,7 +273,7 @@ void Server::accept_all() {
         conn.fd = cfd;
         conn.last_activity_ns = inspector::monotonic_now_ns();
         clients_.emplace(cfd, std::move(conn));
-        ++stats_.accepted_connections;
+        accepted_connections_.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -253,49 +295,149 @@ void Server::evict_idle_clients(uint64_t now_ns) noexcept {
     }
     for (const int fd : stale) {
         close_client(fd);
-        ++stats_.timed_out_connections;
+        timed_out_connections_.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
-bool Server::enqueue_payload(std::vector<uint8_t>&& payload) {
-    inspector::TraceData trace;
-    if (!inspector::deserialize_trace(payload, trace)) {
-        ++stats_.invalid_frames;
+bool Server::clear_and_wait() {
+    std::unique_lock<std::mutex> lock(queue_mu_);
+    if (!worker_active_) {
         return false;
     }
 
-    inspector::AnalysisResult analysis = inspector::analyze_trace(trace);
-    pending_batch_.push_back(PendingTrace{
-        .trace = std::move(trace),
-        .analysis = std::move(analysis),
-        .raw_bytes = std::move(payload),
-    });
+    const uint64_t my_gen = current_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    // Tag new arrivals now, but keep older queued frames until SQLite confirms the delete.
+    pending_clear_gen_ = my_gen;
+    queue_cv_.notify_one();
 
-    if (pending_batch_.size() >= kMaxBatchSize) {
-        flush_pending_batch();
-    }
-    return true;
+    clear_cv_.wait(lock, [&]() {
+        return completed_clear_gen_ >= my_gen || !worker_active_;
+    });
+    return completed_clear_gen_ >= my_gen && clear_ok_;
 }
 
-void Server::flush_pending_batch() {
-    if (pending_batch_.empty()) {
+void Server::enqueue_raw_frame(std::vector<uint8_t>&& payload, uint64_t frame_gen) {
+    const size_t sz = payload.size();
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        if (frame_gen < committed_clear_gen_) {
+            return;
+        }
+        if (raw_queue_.size() >= kMaxQueuedFrames ||
+            (queued_bytes_ + sz) > kMaxQueuedBytes) {
+            dropped_overload_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        raw_queue_.push_back(QueuedFrame{
+            .gen = frame_gen,
+            .payload = std::move(payload),
+        });
+        queued_bytes_ += sz;
+    }
+    queue_cv_.notify_one();
+}
+
+void Server::flush_batch(std::vector<PendingTrace>& batch) {
+    if (batch.empty()) {
         return;
     }
 
-    const auto ids = storage_.insert_traces_batch(pending_batch_);
-    if (ids.size() != pending_batch_.size()) {
-        stats_.storage_errors += pending_batch_.size();
-        pending_batch_.clear();
+    // The single writer finishes this batch before handling the next Clear.
+    // Its rows survive a failed DELETE and are removed by a successful one.
+    const auto ids = storage_.insert_traces_batch(batch);
+    if (ids.size() != batch.size()) {
+        storage_errors_.fetch_add(batch.size(), std::memory_order_relaxed);
+        batch.clear();
         return;
     }
 
-    stats_.ingested_traces += ids.size();
+    ingested_traces_.fetch_add(ids.size(), std::memory_order_relaxed);
     if (on_ingest_) {
         for (size_t i = 0; i < ids.size(); ++i) {
-            on_ingest_(ids[i], pending_batch_[i].trace, pending_batch_[i].analysis);
+            on_ingest_(ids[i], batch[i].trace, batch[i].analysis);
         }
     }
-    pending_batch_.clear();
+    batch.clear();
+}
+
+void Server::ingest_worker() {
+    std::vector<QueuedFrame> raw_batch;
+    std::vector<PendingTrace> decoded_batch;
+    raw_batch.reserve(kMaxBatchSize);
+    decoded_batch.reserve(kMaxBatchSize);
+
+    while (true) {
+        uint64_t clear_target_gen = 0;
+        raw_batch.clear();
+        {
+            std::unique_lock<std::mutex> lock(queue_mu_);
+            queue_cv_.wait(lock, [&]() {
+                return pending_clear_gen_ > completed_clear_gen_ || !raw_queue_.empty() ||
+                       queue_closed_;
+            });
+
+            if (pending_clear_gen_ > completed_clear_gen_) {
+                clear_target_gen = pending_clear_gen_;
+            } else if (!raw_queue_.empty()) {
+                while (!raw_queue_.empty() && raw_batch.size() < kMaxBatchSize) {
+                    queued_bytes_ -= raw_queue_.front().payload.size();
+                    raw_batch.push_back(std::move(raw_queue_.front()));
+                    raw_queue_.pop_front();
+                }
+            } else if (queue_closed_) {
+                break;
+            }
+        }
+
+        if (clear_target_gen > 0) {
+            const bool ok = storage_.clear_traces();
+            if (ok && on_clear_) {
+                on_clear_();
+            }
+            {
+                std::lock_guard<std::mutex> lock(queue_mu_);
+                if (ok) {
+                    committed_clear_gen_ = clear_target_gen;
+                    // A frame that started before Clear may finish behind newer frames.
+                    std::erase_if(raw_queue_, [&](const QueuedFrame& frame) {
+                        if (frame.gen >= committed_clear_gen_) {
+                            return false;
+                        }
+                        queued_bytes_ -= frame.payload.size();
+                        return true;
+                    });
+                }
+                clear_ok_ = ok;
+                if (clear_target_gen > completed_clear_gen_) {
+                    completed_clear_gen_ = clear_target_gen;
+                }
+            }
+            clear_cv_.notify_all();
+            continue;
+        }
+
+        decoded_batch.clear();
+        for (auto& item : raw_batch) {
+            inspector::TraceData trace;
+            if (!inspector::deserialize_trace(item.payload, trace)) {
+                invalid_frames_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            inspector::AnalysisResult analysis = inspector::analyze_trace(trace);
+            decoded_batch.push_back(PendingTrace{
+                .trace = std::move(trace),
+                .analysis = std::move(analysis),
+                .raw_bytes = std::move(item.payload),
+            });
+        }
+        flush_batch(decoded_batch);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        worker_active_ = false;
+    }
+    clear_cv_.notify_all();
 }
 
 bool Server::handle_client_read(int fd) {
@@ -312,20 +454,23 @@ bool Server::handle_client_read(int fd) {
                                      sizeof(conn.header_buf) - conn.header_read,
                                      0);
             if (n > 0) {
+                if (conn.header_read == 0) {
+                    conn.frame_gen = current_gen_.load(std::memory_order_acquire);
+                }
                 conn.header_read += static_cast<size_t>(n);
                 conn.last_activity_ns = inspector::monotonic_now_ns();
                 if (conn.header_read == sizeof(conn.header_buf)) {
                     std::memcpy(&conn.expected_len, conn.header_buf, sizeof(conn.expected_len));
                     if (conn.expected_len == 0 ||
                         conn.expected_len > inspector::kMaxWireFrameBytes) {
-                        ++stats_.invalid_frames;
+                        invalid_frames_.fetch_add(1, std::memory_order_relaxed);
                         return false;
                     }
                     try {
                         conn.payload.resize(conn.expected_len);
                         conn.payload_read = 0;
                     } catch (...) {
-                        ++stats_.invalid_frames;
+                        invalid_frames_.fetch_add(1, std::memory_order_relaxed);
                         return false;
                     }
                 }
@@ -334,7 +479,7 @@ bool Server::handle_client_read(int fd) {
             if (n == 0) {
                 // Clean EOF between frames (header_read == 0) or truncated header.
                 if (conn.header_read > 0) {
-                    ++stats_.invalid_frames;
+                    invalid_frames_.fetch_add(1, std::memory_order_relaxed);
                 }
                 return false;
             }
@@ -355,18 +500,18 @@ bool Server::handle_client_read(int fd) {
             conn.payload_read += static_cast<size_t>(n);
             conn.last_activity_ns = inspector::monotonic_now_ns();
             if (conn.payload_read == conn.expected_len) {
-                (void)enqueue_payload(std::move(conn.payload));
+                enqueue_raw_frame(std::move(conn.payload), conn.frame_gen);
                 conn.header_read = 0;
                 conn.expected_len = 0;
                 conn.payload_read = 0;
+                conn.frame_gen = 0;
                 conn.payload.clear();
             }
             continue;
         }
         if (n == 0) {
-            if (conn.payload_read > 0) {
-                ++stats_.invalid_frames;
-            }
+            // We already read a nonzero length. EOF here always truncates a frame.
+            invalid_frames_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         if (errno == EINTR) {
@@ -380,12 +525,15 @@ bool Server::handle_client_read(int fd) {
 }
 
 void Server::run(std::atomic<bool>& stop_flag) {
+    if (epoll_fd_ < 0) {
+        return;
+    }
+
     constexpr int kMaxEvents = 128;
     struct epoll_event events[kMaxEvents];
 
     while (!stop_flag.load(std::memory_order_relaxed)) {
-        const int timeout_ms = pending_batch_.empty() ? 50 : 2;
-        const int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, timeout_ms);
+        const int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, 50);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -418,16 +566,12 @@ void Server::run(std::atomic<bool>& stop_flag) {
             }
         }
 
-        if (!pending_batch_.empty()) {
-            flush_pending_batch();
-        }
-
         if (!clients_.empty()) {
             evict_idle_clients(inspector::monotonic_now_ns());
         }
     }
 
-    flush_pending_batch();
+    stop_ingest_worker();
 }
 
 }  // namespace inspectord

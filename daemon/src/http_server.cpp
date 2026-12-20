@@ -412,6 +412,8 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                 return "exec";
             case inspector::QueryOp::Execute:
                 return "execute";
+            case inspector::QueryOp::Prepare:
+                return "prepare";
         }
         return "query";
     };
@@ -846,6 +848,11 @@ void HttpServer::notify_trace(const StoredTraceSummary& summary) {
     wakeup();
 }
 
+void HttpServer::clear_pending_sse() {
+    std::lock_guard<std::mutex> lock(sse_mu_);
+    pending_sse_.clear();
+}
+
 void HttpServer::broadcast_pending_sse() {
     std::deque<std::string> batch;
     {
@@ -975,7 +982,11 @@ void HttpServer::handle_http_client(int fd) {
     }
 
     if (method == "DELETE" && path == "/api/traces") {
-        if (storage_.clear_traces()) {
+        const bool ok = clear_handler_ ? clear_handler_() : storage_.clear_traces();
+        if (ok) {
+            if (!clear_handler_) {
+                clear_pending_sse();
+            }
             send_http_response(fd, 200, "OK", "application/json", "{\"cleared\":true}");
         } else {
             send_http_response(

@@ -646,6 +646,227 @@ void test_http_queries_and_sqlite_migration() {
     remove_db_files(db_path);
 }
 
+void test_large_deep_frame_burst_ingest() {
+    const std::string base = "/tmp/inspectord_large_burst_" + std::to_string(::getpid());
+    const std::string sock_path = base + ".sock";
+    const std::string db_path = base + ".db";
+    ::unlink(sock_path.c_str());
+    remove_db_files(db_path);
+
+    // Build a ~1.1 MiB deep-style trace (65,536 events) matching real Laravel deep traces.
+    inspector::Runtime rt;
+    CHECK(rt.init(65536));
+    rt.on_request_begin(true, inspector::Mode::Deep);
+    const uint32_t sym = rt.intern_symbol(0xCAFE, "App\\Controller", "index", "/app/index.php", 10, 0);
+    for (int i = 0; i < 32768; ++i) {
+        rt.on_func_begin(0x5000, sym, 0);
+        rt.on_func_end(0x5000, 0);
+    }
+    inspector::TraceHeader hdr{};
+    hdr.mode = static_cast<uint8_t>(inspector::Mode::Deep);
+    hdr.pid = 7777;
+    hdr.duration_ns = 25'000'000ULL;
+    hdr.peak_memory_bytes = 8U * 1024U * 1024U;
+    std::vector<uint8_t> big_payload;
+    CHECK(inspector::serialize_trace(hdr, "GET", "/laravel-deep", rt.symbols(), rt.buffer().view(), big_payload));
+    CHECK(big_payload.size() > 1'000'000U);
+    rt.on_request_end(inspector::RequestMeta{});
+    rt.shutdown();
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+    inspectord::Server server(storage);
+    CHECK(server.start(sock_path));
+
+    std::atomic<bool> stop_flag{false};
+    std::thread server_thread([&]() { server.run(stop_flag); });
+
+    constexpr int kBurst = 8;
+    std::vector<std::thread> senders;
+    std::atomic<int> sent_ok{0};
+    for (int i = 0; i < kBurst; ++i) {
+        senders.emplace_back([&]() {
+            if (inspector::send_frame_unix_socket(sock_path, big_payload, 50)) {
+                sent_ok.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& t : senders) {
+        t.join();
+    }
+    CHECK(sent_ok.load() == kBurst);
+
+    for (int i = 0; i < 200; ++i) {
+        if (storage.count_traces() >= kBurst) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    server_thread.join();
+    server.stop();
+
+    const auto st = server.stats();
+    CHECK(st.ingested_traces == static_cast<uint64_t>(kBurst));
+    CHECK(st.invalid_frames == 0);
+    CHECK(st.dropped_overload == 0);
+    CHECK(st.storage_errors == 0);
+    CHECK(storage.count_traces() == kBurst);
+
+    storage.close();
+    remove_db_files(db_path);
+}
+
+void test_clear_synchronizes_with_background_ingest() {
+    const std::string base = "/tmp/inspectord_clear_sync_" + std::to_string(::getpid());
+    const std::string sock_path = base + ".sock";
+    const std::string db_path = base + ".db";
+    ::unlink(sock_path.c_str());
+    remove_db_files(db_path);
+
+    // Build a large deep-style trace so ingest_worker has real work queued when Clear fires.
+    inspector::Runtime rt;
+    CHECK(rt.init(65536));
+    rt.on_request_begin(true, inspector::Mode::Deep);
+    const uint32_t sym = rt.intern_symbol(0xBEEF, "App\\Ctrl", "work", "/app/w.php", 10, 0);
+    for (int i = 0; i < 32768; ++i) {
+        rt.on_func_begin(0x6000, sym, 0);
+        rt.on_func_end(0x6000, 0);
+    }
+    inspector::TraceHeader hdr{};
+    hdr.mode = static_cast<uint8_t>(inspector::Mode::Deep);
+    hdr.pid = 8888;
+    hdr.duration_ns = 15'000'000ULL;
+    hdr.peak_memory_bytes = 4U * 1024U * 1024U;
+    std::vector<uint8_t> big_payload;
+    CHECK(inspector::serialize_trace(hdr, "GET", "/pre-clear", rt.symbols(), rt.buffer().view(), big_payload));
+    rt.on_request_end(inspector::RequestMeta{});
+    rt.shutdown();
+
+    const auto post_clear_payload = build_sample_payload(8889, "/post-clear");
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+    inspectord::Server server(storage);
+    std::atomic<int> clear_cb_calls{0};
+    server.set_clear_callback([&]() { clear_cb_calls.fetch_add(1, std::memory_order_relaxed); });
+    CHECK(server.start(sock_path));
+
+    std::atomic<bool> stop_flag{false};
+    std::thread server_thread([&]() { server.run(stop_flag); });
+
+    // Blast 12 large frames then immediately call clear_and_wait().
+    for (int i = 0; i < 12; ++i) {
+        CHECK(inspector::send_frame_unix_socket(sock_path, big_payload, 100));
+    }
+    CHECK(server.clear_and_wait());
+    CHECK(clear_cb_calls.load() == 1);
+    CHECK(storage.count_traces() == 0);
+
+    // Give ingest worker time to ensure zero pre-clear traces reappear.
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(storage.count_traces() == 0);
+
+    // Send a new trace AFTER Clear and verify it is preserved.
+    CHECK(inspector::send_frame_unix_socket(sock_path, post_clear_payload, 100));
+    for (int i = 0; i < 100; ++i) {
+        if (storage.count_traces() >= 1) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    server_thread.join();
+    server.stop();
+
+    CHECK(storage.count_traces() == 1);
+    const auto list = storage.list_traces(10);
+    CHECK(list.size() == 1);
+    CHECK(list[0].uri == "/post-clear");
+
+    storage.close();
+    remove_db_files(db_path);
+}
+
+void test_failed_clear_preserves_queue_and_header_only_eof_counts_invalid() {
+    const std::string base = "/tmp/inspectord_clear_fail_" + std::to_string(::getpid());
+    const std::string sock_path = base + ".sock";
+    const std::string db_path = base + ".db";
+    ::unlink(sock_path.c_str());
+    remove_db_files(db_path);
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+
+    // Seed 1 trace and install a trigger that forces DELETE FROM traces to fail.
+    const auto seed_payload = build_sample_payload(9001, "/seed");
+    inspector::TraceData seed_trace;
+    CHECK(inspector::deserialize_trace(seed_payload, seed_trace));
+    CHECK(storage.insert_trace(seed_trace, inspector::analyze_trace(seed_trace), seed_payload) == 1);
+
+    sqlite3* raw_db = nullptr;
+    CHECK(sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw_db,
+                       "CREATE TRIGGER block_clear BEFORE DELETE ON traces "
+                       "BEGIN SELECT RAISE(ABORT, 'clear blocked'); END;",
+                       nullptr,
+                       nullptr,
+                       nullptr) == SQLITE_OK);
+
+    inspectord::Server server(storage);
+    std::atomic<int> clear_cb_calls{0};
+    server.set_clear_callback([&]() { clear_cb_calls.fetch_add(1, std::memory_order_relaxed); });
+    CHECK(server.start(sock_path));
+
+    std::atomic<bool> stop_flag{false};
+    std::thread server_thread([&]() { server.run(stop_flag); });
+
+    // Send 1 header-only truncated frame (4-byte length = 64, then immediate EOF).
+    {
+        const int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(cfd >= 0);
+        struct sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, sock_path.data(), sock_path.size() + 1);
+        const socklen_t alen =
+            static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + sock_path.size() + 1);
+        CHECK(::connect(cfd, reinterpret_cast<struct sockaddr*>(&addr), alen) == 0);
+        const uint32_t len = 64;
+        CHECK(::send(cfd, &len, sizeof(len), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(len)));
+        ::close(cfd);
+    }
+
+    // Queue 4 valid traces, then trigger Clear while DELETE is blocked -> must fail AND keep them.
+    for (int i = 0; i < 4; ++i) {
+        const auto p = build_sample_payload(static_cast<uint32_t>(9100 + i),
+                                            "/queued/" + std::to_string(i));
+        CHECK(inspector::send_frame_unix_socket(sock_path, p, 100));
+    }
+
+    CHECK(!server.clear_and_wait());
+    CHECK(clear_cb_calls.load() == 0);
+
+    for (int i = 0; i < 100; ++i) {
+        if (storage.count_traces() >= 5 && server.stats().invalid_frames >= 1) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    server_thread.join();
+    server.stop();
+
+    CHECK(storage.count_traces() == 5);
+    CHECK(server.stats().invalid_frames == 1);
+
+    sqlite3_close(raw_db);
+    storage.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -656,6 +877,9 @@ int main() {
     test_backpressure_stalled_receiver();
     test_http_api_and_sse();
     test_http_queries_and_sqlite_migration();
+    test_large_deep_frame_burst_ingest();
+    test_clear_synchronizes_with_background_ingest();
+    test_failed_clear_preserves_queue_and_header_only_eof_counts_invalid();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

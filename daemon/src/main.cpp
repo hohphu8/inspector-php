@@ -164,16 +164,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    inspectord::Server server(storage);
     inspectord::HttpServer http_server;
     std::thread http_thread;
-    if (enable_http) {
-        if (!http_server.start(http_host, http_port, db_path, ui_dir)) {
-            return 1;
-        }
-        http_thread = std::thread([&]() { http_server.run(g_stop); });
-    }
 
-    inspectord::Server server(storage);
     server.set_ingest_callback([&](int64_t trace_id,
                                    const inspector::TraceData& trace,
                                    const inspector::AnalysisResult& analysis) {
@@ -225,14 +219,21 @@ int main(int argc, char** argv) {
         }
     });
 
+    if (enable_http) {
+        server.set_clear_callback([&]() { http_server.clear_pending_sse(); });
+        http_server.set_clear_handler([&]() { return server.clear_and_wait(); });
+    }
+
     if (!server.start(socket_path)) {
-        g_stop.store(true, std::memory_order_relaxed);
-        if (http_thread.joinable()) {
-            http_server.wakeup();
-            http_thread.join();
-        }
-        http_server.stop();
         return 1;
+    }
+
+    if (enable_http) {
+        if (!http_server.start(http_host, http_port, db_path, ui_dir)) {
+            server.stop();
+            return 1;
+        }
+        http_thread = std::thread([&]() { http_server.run(g_stop); });
     }
 
     if (!quiet) {
@@ -249,19 +250,22 @@ int main(int argc, char** argv) {
     }
 
     server.run(g_stop);
-    server.stop();
 
     if (http_thread.joinable()) {
         http_server.wakeup();
         http_thread.join();
     }
     http_server.stop();
+    server.stop();
 
     if (!quiet) {
         const auto st = server.stats();
-        std::printf("inspectord stopped (ingested=%" PRIu64 ", invalid=%" PRIu64 ")\n",
-                    st.ingested_traces,
-                    st.invalid_frames);
+        std::printf(
+            "inspectord stopped (ingested=%" PRIu64 ", invalid=%" PRIu64
+            ", overload_dropped=%" PRIu64 ")\n",
+            st.ingested_traces,
+            st.invalid_frames,
+            st.dropped_overload);
     }
 
     return 0;
