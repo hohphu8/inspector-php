@@ -11,6 +11,7 @@
 #include "inspector/clock.hpp"
 #include "inspector/event.hpp"
 #include "inspector/event_buffer.hpp"
+#include "inspector/query.hpp"
 #include "inspector/runtime.hpp"
 #include "inspector/symbol_table.hpp"
 #include "inspector/trace_format.hpp"
@@ -564,6 +565,161 @@ void test_fiber_slot_reuse() {
     rt.shutdown();
 }
 
+void test_sql_fingerprint_and_analysis() {
+    // 1. Fingerprinting normalizes literals, comments, named params, IN-lists, and whitespace,
+    // while keeping identifiers containing digits (e.g., col1, users_2) intact.
+    CHECK(inspector::fingerprint_sql("SELECT * FROM users WHERE id = 42 AND status = 'active'") ==
+          "SELECT * FROM users WHERE id = ? AND status = ?");
+    CHECK(inspector::fingerprint_sql(
+              "/* trace */ SELECT col1, user_2 FROM items WHERE id IN (1, 2, 3, 4) -- comment\n") ==
+          "SELECT col1, user_2 FROM items WHERE id IN (?)");
+    CHECK(inspector::fingerprint_sql(
+              "SELECT name FROM posts WHERE slug = 'it''s-ok' AND author_id = :author_id") ==
+          "SELECT name FROM posts WHERE slug = ? AND author_id = ?");
+    CHECK(inspector::fingerprint_sql("SELECT * FROM logs WHERE val = -3.14e10 OR hex = 0x1A") ==
+          "SELECT * FROM logs WHERE val = ? OR hex = ?");
+
+    // 2. Analyze queries: N+1 (>=3 SELECT from same origin), duplicate (2x same origin),
+    // and non-SELECT (3x INSERT -> duplicate, NOT N+1).
+    std::vector<inspector::QueryRecord> qs;
+    for (int i = 1; i <= 5; ++i) {
+        qs.push_back(inspector::QueryRecord{
+            .start_ns = static_cast<uint64_t>(i) * 1'000'000ULL,
+            .duration_ns = 200'000ULL,
+            .origin_line = 42,
+            .op = inspector::QueryOp::Execute,
+            .flags = 0,
+            .sql = "SELECT * FROM comments WHERE post_id = " + std::to_string(i),
+            .origin_file = "/app/PostController.php",
+            .origin_func = "PostController::index",
+        });
+    }
+    for (int i = 0; i < 2; ++i) {
+        qs.push_back(inspector::QueryRecord{
+            .start_ns = 10'000'000ULL + static_cast<uint64_t>(i) * 500'000ULL,
+            .duration_ns = 300'000ULL,
+            .origin_line = 18,
+            .op = inspector::QueryOp::Query,
+            .flags = (i == 1) ? static_cast<uint8_t>(inspector::QueryFlags::Error) : uint8_t{0},
+            .sql = "SELECT * FROM settings WHERE key = 'site_name'",
+            .origin_file = "/app/Config.php",
+            .origin_func = "Config::get",
+        });
+    }
+    for (int i = 0; i < 3; ++i) {
+        qs.push_back(inspector::QueryRecord{
+            .start_ns = 20'000'000ULL + static_cast<uint64_t>(i) * 100'000ULL,
+            .duration_ns = 100'000ULL,
+            .origin_line = 90,
+            .op = inspector::QueryOp::Exec,
+            .flags = 0,
+            .sql = "INSERT INTO audit_log(id) VALUES (" + std::to_string(i) + ")",
+            .origin_file = "/app/Audit.php",
+            .origin_func = "Audit::record",
+        });
+    }
+
+    const auto qa = inspector::analyze_queries(qs);
+    CHECK(qa.total_queries == 10);
+    CHECK(qa.total_query_ns == 5 * 200'000ULL + 2 * 300'000ULL + 3 * 100'000ULL);
+    CHECK(qa.duplicate_queries == (5 - 1) + (2 - 1) + (3 - 1));
+    CHECK(qa.n_plus_one_groups == 1);
+    CHECK(qa.groups.size() == 3);
+    // Groups sorted by total_ns descending: 5x SELECT (1.0ms), 2x SELECT (0.6ms), 3x INSERT (0.3ms).
+    CHECK(qa.groups[0].count == 5);
+    CHECK(qa.groups[0].is_n_plus_one);
+    CHECK(qa.groups[0].is_duplicate);
+    CHECK(qa.groups[0].origin_line == 42);
+    CHECK(qa.groups[1].count == 2);
+    CHECK(!qa.groups[1].is_n_plus_one);
+    CHECK(qa.groups[1].is_duplicate);
+    CHECK(qa.groups[1].error_count == 1);
+    CHECK(qa.groups[2].count == 3);
+    CHECK(!qa.groups[2].is_n_plus_one);
+    CHECK(qa.groups[2].is_duplicate);
+}
+
+void test_trace_v2_queries_and_v1_compat() {
+    inspector::Runtime rt;
+    CHECK(rt.init(64));
+
+    rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+    const uint32_t s1 = rt.intern_symbol(0x111, "App\\Repo", "list", "/app/Repo.php", 10, 0);
+    rt.on_func_begin(0x10, s1, 0);
+
+    // Simulate PDO::prepare -> PDOStatement::execute x3 + PDO::exec x1
+    rt.on_pdo_prepare_begin(0x100, "SELECT * FROM users WHERE id = ?");
+    rt.on_pdo_prepare_end(0x100, 777);
+
+    for (int i = 0; i < 3; ++i) {
+        rt.on_pdo_query_begin(0x200 + static_cast<uintptr_t>(i),
+                              inspector::QueryOp::Execute,
+                              "",
+                              777,
+                              "/app/Repo.php",
+                              22,
+                              "App\\Repo::list");
+        rt.on_pdo_query_end(0x200 + static_cast<uintptr_t>(i), false);
+    }
+
+    rt.on_pdo_query_begin(0x300,
+                          inspector::QueryOp::Exec,
+                          "UPDATE users SET active = 1",
+                          0,
+                          "/app/Repo.php",
+                          30,
+                          "App\\Repo::list");
+    rt.on_pdo_query_end(0x300, true);
+
+    rt.on_func_end(0x10, 0);
+    rt.on_request_end();
+
+    CHECK(rt.queries().size() == 4);
+    CHECK(rt.stats().query_count == 4);
+    CHECK(rt.stats().dropped_queries == 0);
+    CHECK(rt.queries()[0].sql == "SELECT * FROM users WHERE id = ?");
+    CHECK(rt.queries()[0].origin_file == "/app/Repo.php");
+    CHECK(rt.queries()[0].origin_line == 22);
+    CHECK((rt.queries()[3].flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0);
+
+    inspector::TraceHeader hdr{};
+    hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+    hdr.pid = 7001;
+    hdr.duration_ns = rt.stats().last_request_duration_ns;
+
+    std::vector<uint8_t> bytes;
+    CHECK(inspector::serialize_trace(
+        hdr, "GET", "/users", rt.symbols(), rt.buffer().view(), bytes, rt.queries()));
+
+    inspector::TraceData decoded;
+    CHECK(inspector::deserialize_trace(bytes, decoded));
+    CHECK(decoded.header.version == 2);
+    CHECK(decoded.header.query_count == 4);
+    CHECK(decoded.queries.size() == 4);
+    CHECK(decoded.queries[0].sql == "SELECT * FROM users WHERE id = ?");
+    CHECK(decoded.queries[0].origin_func == "App\\Repo::list");
+    CHECK(decoded.queries[3].op == inspector::QueryOp::Exec);
+    CHECK((decoded.queries[3].flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0);
+
+    const auto analysis = inspector::analyze_trace(decoded);
+    CHECK(analysis.query_analysis.total_queries == 4);
+    CHECK(analysis.query_analysis.n_plus_one_groups == 1);
+
+    // Verify backward compatibility with .itrace v1 payloads (version=1, no query section).
+    std::vector<uint8_t> v1_bytes;
+    CHECK(inspector::serialize_trace(
+        hdr, "GET", "/legacy", rt.symbols(), rt.buffer().view(), v1_bytes));
+    v1_bytes[8] = 1;  // version = 1 (little-endian uint16)
+    v1_bytes[9] = 0;
+    inspector::TraceData v1_decoded;
+    CHECK(inspector::deserialize_trace(v1_bytes, v1_decoded));
+    CHECK(v1_decoded.header.version == 1);
+    CHECK(v1_decoded.queries.empty());
+    CHECK(v1_decoded.uri == "/legacy");
+
+    rt.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -577,6 +733,8 @@ int main() {
     test_trace_codec_roundtrip_and_corruption();
     test_analyzer_recursion_fibers_and_truncation();
     test_fiber_slot_reuse();
+    test_sql_fingerprint_and_analysis();
+    test_trace_v2_queries_and_v1_compat();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

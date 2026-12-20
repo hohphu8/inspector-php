@@ -57,6 +57,7 @@ struct AnalysisResult {
     std::vector<CallNode> nodes;
     std::vector<uint32_t> root_nodes;
     std::vector<FunctionSummary> hotspots;
+    QueryAnalysis query_analysis;
 };
 
 AnalysisResult analyze_trace(const TraceData& trace);

@@ -45,14 +45,16 @@ bool serialize_trace(const TraceHeader& header_in,
                      std::string_view uri,
                      const SymbolTable& symbols,
                      std::span<const Event> events,
-                     std::vector<uint8_t>& out) noexcept {
+                     std::vector<uint8_t>& out,
+                     std::span<const QueryRecord> queries) noexcept {
     try {
         const size_t method_len = std::min(method.size(), kMaxStringLen);
         const size_t uri_len = std::min(uri.size(), kMaxStringLen);
 
         const auto& sym_list = symbols.symbols();
         if (sym_list.size() > std::numeric_limits<uint32_t>::max() ||
-            events.size() > std::numeric_limits<uint32_t>::max()) {
+            events.size() > std::numeric_limits<uint32_t>::max() ||
+            queries.size() > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
 
@@ -63,7 +65,7 @@ bool serialize_trace(const TraceHeader& header_in,
         header.event_count = static_cast<uint32_t>(events.size());
         header.method_len = static_cast<uint16_t>(method_len);
         header.uri_len = static_cast<uint16_t>(uri_len);
-        header.reserved = 0;
+        header.query_count = static_cast<uint32_t>(queries.size());
 
         size_t total_size = sizeof(TraceHeader) + method_len + uri_len;
         for (const Symbol& sym : sym_list) {
@@ -72,6 +74,12 @@ bool serialize_trace(const TraceHeader& header_in,
             total_size += std::min(sym.filename.size(), kMaxStringLen);
         }
         total_size += events.size() * sizeof(Event);
+        for (const QueryRecord& q : queries) {
+            total_size += sizeof(QueryRecordHeader);
+            total_size += std::min(q.sql.size(), kMaxStringLen);
+            total_size += std::min(q.origin_file.size(), kMaxStringLen);
+            total_size += std::min(q.origin_func.size(), kMaxStringLen);
+        }
 
         out.clear();
         out.reserve(total_size);
@@ -100,6 +108,28 @@ bool serialize_trace(const TraceHeader& header_in,
             append_bytes(out, events.data(), events.size() * sizeof(Event));
         }
 
+        for (const QueryRecord& q : queries) {
+            const size_t sql_len = std::min(q.sql.size(), kMaxStringLen);
+            const size_t file_len = std::min(q.origin_file.size(), kMaxStringLen);
+            const size_t func_len = std::min(q.origin_func.size(), kMaxStringLen);
+
+            QueryRecordHeader qrec{};
+            qrec.start_ns = q.start_ns;
+            qrec.duration_ns = q.duration_ns;
+            qrec.origin_line = q.origin_line;
+            qrec.sql_len = static_cast<uint16_t>(sql_len);
+            qrec.origin_file_len = static_cast<uint16_t>(file_len);
+            qrec.origin_func_len = static_cast<uint16_t>(func_len);
+            qrec.driver_op = static_cast<uint8_t>(q.op);
+            qrec.flags = q.flags;
+            qrec.reserved = 0;
+
+            append_bytes(out, &qrec, sizeof(qrec));
+            append_bytes(out, q.sql.data(), sql_len);
+            append_bytes(out, q.origin_file.data(), file_len);
+            append_bytes(out, q.origin_func.data(), func_len);
+        }
+
         return true;
     } catch (...) {
         out.clear();
@@ -119,7 +149,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         if (std::memcmp(header.magic, kTraceMagic, sizeof(kTraceMagic)) != 0) {
             return false;
         }
-        if (header.version != kTraceFormatVersion) {
+        if (header.version != kTraceFormatVersionV1 && header.version != kTraceFormatVersion) {
             return false;
         }
 
@@ -174,13 +204,62 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         if (header.event_count != 0 && events_bytes / sizeof(Event) != header.event_count) {
             return false;
         }
-        if (bytes.size() - pos != events_bytes) {
+        if (bytes.size() - pos < events_bytes) {
             return false;
         }
 
         std::vector<Event> events(header.event_count);
         if (events_bytes > 0) {
             std::memcpy(events.data(), bytes.data() + pos, events_bytes);
+            pos += events_bytes;
+        }
+
+        std::vector<QueryRecord> queries;
+        const uint32_t qcount = (header.version >= kTraceFormatVersion) ? header.query_count : 0;
+        queries.reserve(qcount);
+
+        for (uint32_t i = 0; i < qcount; ++i) {
+            if (bytes.size() - pos < sizeof(QueryRecordHeader)) {
+                return false;
+            }
+            QueryRecordHeader qrec{};
+            std::memcpy(&qrec, bytes.data() + pos, sizeof(qrec));
+            pos += sizeof(qrec);
+
+            if (bytes.size() - pos < qrec.sql_len) {
+                return false;
+            }
+            std::string sql(reinterpret_cast<const char*>(bytes.data() + pos), qrec.sql_len);
+            pos += qrec.sql_len;
+
+            if (bytes.size() - pos < qrec.origin_file_len) {
+                return false;
+            }
+            std::string ofile(reinterpret_cast<const char*>(bytes.data() + pos),
+                              qrec.origin_file_len);
+            pos += qrec.origin_file_len;
+
+            if (bytes.size() - pos < qrec.origin_func_len) {
+                return false;
+            }
+            std::string ofunc(reinterpret_cast<const char*>(bytes.data() + pos),
+                              qrec.origin_func_len);
+            pos += qrec.origin_func_len;
+
+            QueryRecord qr;
+            qr.start_ns = qrec.start_ns;
+            qr.duration_ns = qrec.duration_ns;
+            qr.origin_line = qrec.origin_line;
+            qr.op = static_cast<QueryOp>(qrec.driver_op);
+            qr.flags = qrec.flags;
+            qr.sql = std::move(sql);
+            qr.origin_file = std::move(ofile);
+            qr.origin_func = std::move(ofunc);
+            queries.push_back(std::move(qr));
+        }
+
+        if (pos != bytes.size()) {
+            return false;
         }
 
         out.header = header;
@@ -188,6 +267,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         out.uri = std::move(uri);
         out.symbols = std::move(symbols);
         out.events = std::move(events);
+        out.queries = std::move(queries);
         return true;
     } catch (...) {
         return false;
@@ -199,13 +279,14 @@ bool write_trace_file(std::string_view path,
                       std::string_view method,
                       std::string_view uri,
                       const SymbolTable& symbols,
-                      std::span<const Event> events) noexcept {
+                      std::span<const Event> events,
+                      std::span<const QueryRecord> queries) noexcept {
     if (path.empty()) {
         return false;
     }
 
     std::vector<uint8_t> payload;
-    if (!serialize_trace(header, method, uri, symbols, events, payload)) {
+    if (!serialize_trace(header, method, uri, symbols, events, payload, queries)) {
         return false;
     }
 

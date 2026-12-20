@@ -31,6 +31,11 @@ bool Runtime::init(uint32_t buffer_capacity) noexcept {
         main_stack.fiber_id = 0;
         main_stack.frames.reserve(kInitialCallStackReserve);
         fiber_stacks_.push_back(std::move(main_stack));
+        queries_.clear();
+        queries_.reserve(64);
+        prepared_sqls_.clear();
+        pending_prepares_.clear();
+        pending_queries_.clear();
         active_fiber_index_ = 0;
         next_fiber_id_ = 1;
         last_trace_path_.clear();
@@ -44,6 +49,7 @@ bool Runtime::init(uint32_t buffer_capacity) noexcept {
     request_start_ns_ = 0;
     wall_start_ns_ = 0;
     last_request_duration_ns_ = 0;
+    dropped_queries_ = 0;
     socket_sent_count_ = 0;
     socket_failed_count_ = 0;
     pid_ = static_cast<uint32_t>(::getpid());
@@ -59,6 +65,11 @@ void Runtime::shutdown() noexcept {
     symbols_.reset();
     fiber_stacks_.clear();
     fiber_stacks_.shrink_to_fit();
+    queries_.clear();
+    queries_.shrink_to_fit();
+    prepared_sqls_.clear();
+    pending_prepares_.clear();
+    pending_queries_.clear();
     active_fiber_index_ = 0;
     next_fiber_id_ = 1;
     last_trace_path_.clear();
@@ -84,6 +95,11 @@ void Runtime::on_request_begin(bool enabled, Mode mode) noexcept {
 
     buffer_.reset();
     symbols_.reset();
+    queries_.clear();
+    prepared_sqls_.clear();
+    pending_prepares_.clear();
+    pending_queries_.clear();
+    dropped_queries_ = 0;
     if (!fiber_stacks_.empty()) {
         fiber_stacks_.resize(1);
         fiber_stacks_[0].ctx = 0;
@@ -172,8 +188,13 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                 path.append(std::to_string(request_count_));
                 path.append(".itrace");
 
-                if (write_trace_file(
-                        path, header, meta.method, meta.uri, symbols_, buffer_.view())) {
+                if (write_trace_file(path,
+                                     header,
+                                     meta.method,
+                                     meta.uri,
+                                     symbols_,
+                                     buffer_.view(),
+                                     queries_)) {
                     last_trace_path_ = std::move(path);
                 }
             } catch (...) {
@@ -188,7 +209,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                        meta.uri,
                                        symbols_,
                                        buffer_.view(),
-                                       meta.socket_timeout_ms)) {
+                                       meta.socket_timeout_ms,
+                                       queries_)) {
                 ++socket_sent_count_;
             } else {
                 ++socket_failed_count_;
@@ -206,6 +228,112 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
 
 void Runtime::mark_incomplete() noexcept {
     trace_incomplete_ = true;
+}
+
+void Runtime::on_pdo_prepare_begin(uintptr_t frame_ptr, std::string_view sql) noexcept {
+    if (!request_active_ || sql.empty()) {
+        return;
+    }
+    try {
+        const size_t len = std::min(sql.size(), kMaxSqlBytes);
+        pending_prepares_.push_back(PendingPrepare{
+            .frame_ptr = frame_ptr,
+            .sql = std::string(sql.data(), len),
+        });
+    } catch (...) {
+    }
+}
+
+void Runtime::on_pdo_prepare_end(uintptr_t frame_ptr, uint32_t stmt_obj_handle) noexcept {
+    if (!request_active_ || pending_prepares_.empty()) {
+        return;
+    }
+    for (auto it = pending_prepares_.rbegin(); it != pending_prepares_.rend(); ++it) {
+        if (it->frame_ptr == frame_ptr) {
+            try {
+                if (stmt_obj_handle != 0 && prepared_sqls_.size() < kMaxQueriesPerRequest) {
+                    prepared_sqls_[stmt_obj_handle] = std::move(it->sql);
+                }
+            } catch (...) {
+            }
+            pending_prepares_.erase(std::next(it).base());
+            return;
+        }
+    }
+}
+
+void Runtime::on_pdo_query_begin(uintptr_t frame_ptr,
+                                 QueryOp op,
+                                 std::string_view sql,
+                                 uint32_t stmt_obj_handle,
+                                 std::string_view origin_file,
+                                 uint32_t origin_line,
+                                 std::string_view origin_func) noexcept {
+    if (!request_active_) {
+        return;
+    }
+
+    std::string_view resolved_sql = sql;
+    if (resolved_sql.empty() && stmt_obj_handle != 0) {
+        if (auto it = prepared_sqls_.find(stmt_obj_handle); it != prepared_sqls_.end()) {
+            resolved_sql = it->second;
+        }
+    }
+    if (resolved_sql.empty()) {
+        return;
+    }
+
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t start_ns = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+
+    try {
+        const size_t len = std::min(resolved_sql.size(), kMaxSqlBytes);
+        pending_queries_.push_back(PendingQuery{
+            .frame_ptr = frame_ptr,
+            .start_ns = start_ns,
+            .origin_line = origin_line,
+            .op = op,
+            .sql = std::string(resolved_sql.data(), len),
+            .origin_file = std::string(origin_file),
+            .origin_func = std::string(origin_func),
+        });
+    } catch (...) {
+    }
+}
+
+void Runtime::on_pdo_query_end(uintptr_t frame_ptr, bool is_error) noexcept {
+    if (!request_active_ || pending_queries_.empty()) {
+        return;
+    }
+
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t end_ns = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+
+    for (auto it = pending_queries_.rbegin(); it != pending_queries_.rend(); ++it) {
+        if (it->frame_ptr == frame_ptr) {
+            if (queries_.size() >= kMaxQueriesPerRequest) {
+                ++dropped_queries_;
+            } else {
+                try {
+                    QueryRecord rec;
+                    rec.start_ns = it->start_ns;
+                    rec.duration_ns = (end_ns >= it->start_ns) ? (end_ns - it->start_ns) : 0;
+                    rec.origin_line = it->origin_line;
+                    rec.op = it->op;
+                    rec.flags = is_error ? static_cast<uint8_t>(QueryFlags::Error)
+                                         : static_cast<uint8_t>(QueryFlags::None);
+                    rec.sql = std::move(it->sql);
+                    rec.origin_file = std::move(it->origin_file);
+                    rec.origin_func = std::move(it->origin_func);
+                    queries_.push_back(std::move(rec));
+                } catch (...) {
+                    ++dropped_queries_;
+                }
+            }
+            pending_queries_.erase(std::next(it).base());
+            return;
+        }
+    }
 }
 
 Runtime::FiberStack* Runtime::find_or_create_fiber(uintptr_t ctx) noexcept {
@@ -357,6 +485,8 @@ RuntimeStats Runtime::stats() const noexcept {
         .event_count = static_cast<uint64_t>(buffer_.size()),
         .dropped_count = buffer_.dropped(),
         .symbol_count = static_cast<uint64_t>(symbols_.size()),
+        .query_count = static_cast<uint64_t>(queries_.size()),
+        .dropped_queries = dropped_queries_,
         .socket_sent_count = socket_sent_count_,
         .socket_failed_count = socket_failed_count_,
         .buffer_capacity = static_cast<uint32_t>(buffer_.capacity()),

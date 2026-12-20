@@ -236,6 +236,7 @@ AnalysisResult analyze_trace(const TraceData& trace) {
                   return a.symbol_id < b.symbol_id;
               });
 
+    result.query_analysis = analyze_queries(trace.queries);
     return result;
 }
 

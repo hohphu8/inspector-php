@@ -9,12 +9,14 @@
 #include <vector>
 
 #include "inspector/event.hpp"
+#include "inspector/query.hpp"
 #include "inspector/symbol_table.hpp"
 
 namespace inspector {
 
 inline constexpr uint8_t kTraceMagic[8] = {'I', 'N', 'S', 'P', 'T', 'R', 'C', '\0'};
-inline constexpr uint16_t kTraceFormatVersion = 1;
+inline constexpr uint16_t kTraceFormatVersionV1 = 1;
+inline constexpr uint16_t kTraceFormatVersion = 2;
 
 enum class TraceFlags : uint8_t {
     None = 0,
@@ -36,7 +38,7 @@ struct TraceHeader {
     uint32_t event_count;
     uint16_t method_len;
     uint16_t uri_len;
-    uint32_t reserved;
+    uint32_t query_count;  // v1: reserved (0); v2: number of QueryRecord entries
 };
 
 static_assert(sizeof(TraceHeader) == 64, "TraceHeader must be 64 bytes");
@@ -54,7 +56,7 @@ static_assert(offsetof(TraceHeader, symbol_count) == 48);
 static_assert(offsetof(TraceHeader, event_count) == 52);
 static_assert(offsetof(TraceHeader, method_len) == 56);
 static_assert(offsetof(TraceHeader, uri_len) == 58);
-static_assert(offsetof(TraceHeader, reserved) == 60);
+static_assert(offsetof(TraceHeader, query_count) == 60);
 static_assert(std::is_trivially_copyable_v<TraceHeader>);
 static_assert(std::is_standard_layout_v<TraceHeader>);
 
@@ -72,12 +74,30 @@ static_assert(alignof(SymbolRecordHeader) == 4, "SymbolRecordHeader must be 4-by
 static_assert(std::is_trivially_copyable_v<SymbolRecordHeader>);
 static_assert(std::is_standard_layout_v<SymbolRecordHeader>);
 
+struct QueryRecordHeader {
+    uint64_t start_ns;
+    uint64_t duration_ns;
+    uint32_t origin_line;
+    uint16_t sql_len;
+    uint16_t origin_file_len;
+    uint16_t origin_func_len;
+    uint8_t driver_op;
+    uint8_t flags;
+    uint32_t reserved;
+};
+
+static_assert(sizeof(QueryRecordHeader) == 32, "QueryRecordHeader must be 32 bytes");
+static_assert(alignof(QueryRecordHeader) == 8, "QueryRecordHeader must be 8-byte aligned");
+static_assert(std::is_trivially_copyable_v<QueryRecordHeader>);
+static_assert(std::is_standard_layout_v<QueryRecordHeader>);
+
 struct TraceData {
     TraceHeader header{};
     std::string method;
     std::string uri;
     std::vector<Symbol> symbols;
     std::vector<Event> events;
+    std::vector<QueryRecord> queries;
 };
 
 bool serialize_trace(const TraceHeader& header,
@@ -85,7 +105,8 @@ bool serialize_trace(const TraceHeader& header,
                      std::string_view uri,
                      const SymbolTable& symbols,
                      std::span<const Event> events,
-                     std::vector<uint8_t>& out) noexcept;
+                     std::vector<uint8_t>& out,
+                     std::span<const QueryRecord> queries = {}) noexcept;
 
 bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept;
 
@@ -94,7 +115,8 @@ bool write_trace_file(std::string_view path,
                       std::string_view method,
                       std::string_view uri,
                       const SymbolTable& symbols,
-                      std::span<const Event> events) noexcept;
+                      std::span<const Event> events,
+                      std::span<const QueryRecord> queries = {}) noexcept;
 
 bool read_trace_file(std::string_view path, TraceData& out) noexcept;
 
