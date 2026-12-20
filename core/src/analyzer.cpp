@@ -23,7 +23,10 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         trace.header.dropped_events > 0;
     const bool header_incomplete =
         (trace.header.flags & static_cast<uint8_t>(TraceFlags::Incomplete)) != 0;
-    result.incomplete = header_truncated || header_incomplete;
+    const bool queries_truncated =
+        (trace.header.flags & static_cast<uint8_t>(TraceFlags::QueriesTruncated)) != 0;
+    result.queries_truncated = queries_truncated;
+    result.incomplete = header_truncated || header_incomplete || queries_truncated;
 
     std::vector<FiberAnalysisState> fibers(1);
     uint32_t active_fiber = 0;

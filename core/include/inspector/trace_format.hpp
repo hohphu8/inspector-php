@@ -22,6 +22,7 @@ enum class TraceFlags : uint8_t {
     None = 0,
     Truncated = 1U << 0,
     Incomplete = 1U << 1,
+    QueriesTruncated = 1U << 2,
 };
 
 struct TraceHeader {

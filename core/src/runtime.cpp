@@ -166,6 +166,9 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         if (trace_incomplete_) {
             hdr_flags |= static_cast<uint8_t>(TraceFlags::Incomplete);
         }
+        if (dropped_queries_ > 0) {
+            hdr_flags |= static_cast<uint8_t>(TraceFlags::QueriesTruncated);
+        }
 
         TraceHeader header{};
         header.mode = static_cast<uint8_t>(current_mode_);
@@ -241,6 +244,7 @@ void Runtime::on_pdo_prepare_begin(uintptr_t frame_ptr, std::string_view sql) no
             .sql = std::string(sql.data(), len),
         });
     } catch (...) {
+        ++dropped_queries_;
     }
 }
 
@@ -298,6 +302,7 @@ void Runtime::on_pdo_query_begin(uintptr_t frame_ptr,
             .origin_func = std::string(origin_func),
         });
     } catch (...) {
+        ++dropped_queries_;
     }
 }
 
@@ -493,7 +498,7 @@ RuntimeStats Runtime::stats() const noexcept {
         .event_size = static_cast<uint32_t>(sizeof(Event)),
         .pid = pid_,
         .active = request_active_,
-        .incomplete = trace_incomplete_,
+        .incomplete = trace_incomplete_ || (dropped_queries_ > 0),
         .mode = current_mode_,
     };
 }

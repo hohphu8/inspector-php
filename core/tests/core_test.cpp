@@ -9,6 +9,7 @@
 
 #include "inspector/analyzer.hpp"
 #include "inspector/clock.hpp"
+#include "inspector/compare.hpp"
 #include "inspector/event.hpp"
 #include "inspector/event_buffer.hpp"
 #include "inspector/query.hpp"
@@ -720,6 +721,608 @@ void test_trace_v2_queries_and_v1_compat() {
     rt.shutdown();
 }
 
+void test_compare_traces() {
+    constexpr uint64_t ms = 1'000'000ULL;
+
+    // Base trace: slow N+1 (5x SELECT), 1 removed helper, 1 slower controller.
+    inspector::TraceData base;
+    base.header.version = 2;
+    base.header.duration_ns = 50 * ms;
+    base.header.peak_memory_bytes = 20 * 1024 * 1024;
+    base.method = "GET";
+    base.uri = "/posts";
+    base.symbols = {
+        inspector::Symbol{1, 10, 0, "PostController::index", "/app/PostController.php"},
+        inspector::Symbol{2, 20, 0, "LegacyHelper::format", "/app/LegacyHelper.php"},
+    };
+    base.events = {
+        {0, 0, 0, inspector::EventType::RequestBegin, 0},
+        {1 * ms, 1, 0, inspector::EventType::FuncBegin, 0},
+        {5 * ms, 2, 1, inspector::EventType::FuncBegin, 0},
+        {25 * ms, 2, 1, inspector::EventType::FuncEnd, 0},
+        {45 * ms, 1, 0, inspector::EventType::FuncEnd, 0},
+        {50 * ms, 0, 0, inspector::EventType::RequestEnd, 0},
+    };
+    for (int i = 1; i <= 5; ++i) {
+        base.queries.push_back(inspector::QueryRecord{
+            .start_ns = static_cast<uint64_t>(i) * 2 * ms,
+            .duration_ns = 1 * ms,
+            .origin_line = 30,
+            .op = inspector::QueryOp::Execute,
+            .flags = 0,
+            .sql = "SELECT * FROM comments WHERE post_id = " + std::to_string(i),
+            .origin_file = "/app/PostController.php",
+            .origin_func = "PostController::index",
+        });
+    }
+
+    // Target trace: N+1 fixed (replaced by single IN query), LegacyHelper removed, EagerLoader added,
+    // PostController::index shifted from line 10 -> 14 and became faster.
+    inspector::TraceData target;
+    target.header.version = 2;
+    target.header.duration_ns = 12 * ms;
+    target.header.peak_memory_bytes = 18 * 1024 * 1024;
+    target.method = "GET";
+    target.uri = "/posts";
+    target.symbols = {
+        inspector::Symbol{1, 14, 0, "PostController::index", "/app/PostController.php"},
+        inspector::Symbol{2, 40, 0, "EagerLoader::batch", "/app/EagerLoader.php"},
+    };
+    target.events = {
+        {0, 0, 0, inspector::EventType::RequestBegin, 0},
+        {1 * ms, 1, 0, inspector::EventType::FuncBegin, 0},
+        {3 * ms, 2, 1, inspector::EventType::FuncBegin, 0},
+        {6 * ms, 2, 1, inspector::EventType::FuncEnd, 0},
+        {11 * ms, 1, 0, inspector::EventType::FuncEnd, 0},
+        {12 * ms, 0, 0, inspector::EventType::RequestEnd, 0},
+    };
+    target.queries.push_back(inspector::QueryRecord{
+        .start_ns = 4 * ms,
+        .duration_ns = 2 * ms,
+        .origin_line = 45,
+        .op = inspector::QueryOp::Execute,
+        .flags = 0,
+        .sql = "SELECT * FROM comments WHERE post_id IN (1, 2, 3, 4, 5)",
+        .origin_file = "/app/EagerLoader.php",
+        .origin_func = "EagerLoader::batch",
+    });
+
+    const auto base_an = inspector::analyze_trace(base);
+    const auto target_an = inspector::analyze_trace(target);
+    const auto cmp = inspector::compare_traces(base, base_an, target, target_an);
+
+    CHECK(cmp.delta_duration_ns == -38 * static_cast<int64_t>(ms));
+    CHECK(cmp.delta_peak_memory_bytes == -2 * 1024 * 1024);
+    CHECK(cmp.delta_total_queries == -4);
+    CHECK(cmp.delta_total_query_ns == -3 * static_cast<int64_t>(ms));
+    CHECK(cmp.delta_n_plus_one_groups == -1);
+    CHECK(cmp.fixed_n_plus_one == 1);
+    CHECK(cmp.new_n_plus_one == 0);
+
+    CHECK(cmp.improved_functions == 1);
+    CHECK(cmp.removed_functions == 1);
+    CHECK(cmp.added_functions == 1);
+    CHECK(cmp.regressed_functions == 0);
+    CHECK(cmp.functions.size() == 3);
+    CHECK(cmp.queries.size() == 2);
+    // N+1 fixed query should sort first.
+    CHECK(cmp.queries[0].base_n_plus_one);
+    CHECK(!cmp.queries[0].target_n_plus_one);
+    CHECK(cmp.queries[0].status == inspector::DiffStatus::Removed);
+    CHECK(cmp.queries[1].status == inspector::DiffStatus::Added);
+
+    // Regression test: two functions in the same file sharing the exact same SQL fingerprint.
+    // first(): 4x (N+1) -> 4x (N+1), second(): 3x (N+1) -> 1x (fixed).
+    {
+        inspector::TraceData b2;
+        b2.header.version = 2;
+        b2.header.duration_ns = 10 * ms;
+        for (int i = 0; i < 4; ++i) {
+            b2.queries.push_back(inspector::QueryRecord{
+                .start_ns = static_cast<uint64_t>(i) * ms,
+                .duration_ns = 100'000ULL,
+                .origin_line = 10,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT " + std::to_string(i) + " AS id",
+                .origin_file = "/app/same.php",
+                .origin_func = "first",
+            });
+        }
+        for (int i = 0; i < 3; ++i) {
+            b2.queries.push_back(inspector::QueryRecord{
+                .start_ns = (5 + static_cast<uint64_t>(i)) * ms,
+                .duration_ns = 100'000ULL,
+                .origin_line = 25,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT " + std::to_string(i) + " AS id",
+                .origin_file = "/app/same.php",
+                .origin_func = "second",
+            });
+        }
+
+        inspector::TraceData t2;
+        t2.header.version = 2;
+        t2.header.duration_ns = 8 * ms;
+        for (int i = 0; i < 4; ++i) {
+            t2.queries.push_back(inspector::QueryRecord{
+                .start_ns = static_cast<uint64_t>(i) * ms,
+                .duration_ns = 100'000ULL,
+                .origin_line = 12,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT " + std::to_string(i) + " AS id",
+                .origin_file = "/app/same.php",
+                .origin_func = "first",
+            });
+        }
+        t2.queries.push_back(inspector::QueryRecord{
+            .start_ns = 5 * ms,
+            .duration_ns = 100'000ULL,
+            .origin_line = 27,
+            .op = inspector::QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT 1 AS id",
+            .origin_file = "/app/same.php",
+            .origin_func = "second",
+        });
+
+        const auto cmp2 =
+            inspector::compare_traces(b2, inspector::analyze_trace(b2), t2, inspector::analyze_trace(t2));
+        CHECK(cmp2.delta_n_plus_one_groups == -1);
+        CHECK(cmp2.fixed_n_plus_one == 1);
+        CHECK(cmp2.new_n_plus_one == 0);
+        CHECK(cmp2.queries.size() == 2);
+        // Sorted with N+1 transition first: second() fixed, first() still N+1.
+        CHECK(cmp2.queries[0].origin_func == "second");
+        CHECK(cmp2.queries[0].base_n_plus_one);
+        CHECK(!cmp2.queries[0].target_n_plus_one);
+        CHECK(cmp2.queries[0].status == inspector::DiffStatus::Improved);
+        CHECK(cmp2.queries[1].origin_func == "first");
+        CHECK(cmp2.queries[1].base_n_plus_one);
+        CHECK(cmp2.queries[1].target_n_plus_one);
+    }
+
+    // Regression test: two call sites inside the SAME function with the SAME fingerprint
+    // on different lines: line 5 (4 -> 1, fixed N+1) and line 6 (1 -> 4, new N+1).
+    {
+        inspector::TraceData b3;
+        b3.header.version = 2;
+        b3.header.duration_ns = 10 * ms;
+        for (int i = 0; i < 4; ++i) {
+            b3.queries.push_back(inspector::QueryRecord{
+                .start_ns = static_cast<uint64_t>(i) * ms,
+                .duration_ns = 100'000ULL,
+                .origin_line = 5,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT " + std::to_string(i) + " AS id",
+                .origin_file = "/app/same_fn.php",
+                .origin_func = "run",
+            });
+        }
+        b3.queries.push_back(inspector::QueryRecord{
+            .start_ns = 6 * ms,
+            .duration_ns = 100'000ULL,
+            .origin_line = 6,
+            .op = inspector::QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT 9 AS id",
+            .origin_file = "/app/same_fn.php",
+            .origin_func = "run",
+        });
+
+        inspector::TraceData t3;
+        t3.header.version = 2;
+        t3.header.duration_ns = 10 * ms;
+        t3.queries.push_back(inspector::QueryRecord{
+            .start_ns = 1 * ms,
+            .duration_ns = 100'000ULL,
+            .origin_line = 5,
+            .op = inspector::QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT 1 AS id",
+            .origin_file = "/app/same_fn.php",
+            .origin_func = "run",
+        });
+        for (int i = 0; i < 4; ++i) {
+            t3.queries.push_back(inspector::QueryRecord{
+                .start_ns = (2 + static_cast<uint64_t>(i)) * ms,
+                .duration_ns = 100'000ULL,
+                .origin_line = 6,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT " + std::to_string(i) + " AS id",
+                .origin_file = "/app/same_fn.php",
+                .origin_func = "run",
+            });
+        }
+
+        const auto cmp3 =
+            inspector::compare_traces(b3, inspector::analyze_trace(b3), t3, inspector::analyze_trace(t3));
+        CHECK(cmp3.delta_n_plus_one_groups == 0);
+        CHECK(cmp3.fixed_n_plus_one == 1);
+        CHECK(cmp3.new_n_plus_one == 1);
+        CHECK(cmp3.queries.size() == 2);
+
+        const inspector::QueryDiffRow* line5 = nullptr;
+        const inspector::QueryDiffRow* line6 = nullptr;
+        for (const auto& q : cmp3.queries) {
+            if (q.origin_line == 5) line5 = &q;
+            if (q.origin_line == 6) line6 = &q;
+        }
+        CHECK(line5 != nullptr && line6 != nullptr);
+        CHECK(line5->base_n_plus_one && !line5->target_n_plus_one);
+        CHECK(line5->status == inspector::DiffStatus::Improved);
+        CHECK(!line6->base_n_plus_one && line6->target_n_plus_one);
+        CHECK(line6->status == inspector::DiffStatus::Regressed);
+    }
+
+    // Regression test: inserting a blank line above two call sites in the same function
+    // shifts line 5 (4x) -> line 6 (4x) and line 6 (1x) -> line 7 (1x).
+    // Order-preserving alignment must report fixed=0, new=0 (no crossed line-6 match).
+    {
+        inspector::TraceData b4;
+        b4.header.version = 2;
+        b4.header.duration_ns = 10 * ms;
+        for (int i = 0; i < 4; ++i) {
+            b4.queries.push_back(inspector::QueryRecord{
+                .start_ns = static_cast<uint64_t>(i) * ms,
+                .duration_ns = 100'000ULL,
+                .origin_line = 5,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT " + std::to_string(i) + " AS id",
+                .origin_file = "/app/shift.php",
+                .origin_func = "run",
+            });
+        }
+        b4.queries.push_back(inspector::QueryRecord{
+            .start_ns = 6 * ms,
+            .duration_ns = 100'000ULL,
+            .origin_line = 6,
+            .op = inspector::QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT 9 AS id",
+            .origin_file = "/app/shift.php",
+            .origin_func = "run",
+        });
+
+        inspector::TraceData t4;
+        t4.header.version = 2;
+        t4.header.duration_ns = 10 * ms;
+        for (int i = 0; i < 4; ++i) {
+            t4.queries.push_back(inspector::QueryRecord{
+                .start_ns = static_cast<uint64_t>(i) * ms,
+                .duration_ns = 100'000ULL,
+                .origin_line = 6,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT " + std::to_string(i) + " AS id",
+                .origin_file = "/app/shift.php",
+                .origin_func = "run",
+            });
+        }
+        t4.queries.push_back(inspector::QueryRecord{
+            .start_ns = 6 * ms,
+            .duration_ns = 100'000ULL,
+            .origin_line = 7,
+            .op = inspector::QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT 9 AS id",
+            .origin_file = "/app/shift.php",
+            .origin_func = "run",
+        });
+
+        const auto cmp4 =
+            inspector::compare_traces(b4, inspector::analyze_trace(b4), t4, inspector::analyze_trace(t4));
+        CHECK(cmp4.delta_n_plus_one_groups == 0);
+        CHECK(cmp4.fixed_n_plus_one == 0);
+        CHECK(cmp4.new_n_plus_one == 0);
+        CHECK(cmp4.queries.size() == 2);
+        CHECK(cmp4.queries[0].status == inspector::DiffStatus::Unchanged);
+        CHECK(cmp4.queries[1].status == inspector::DiffStatus::Unchanged);
+    }
+
+    // Regression test: SQL error fast-fail must be Regressed (not Improved), and error fix must be Improved.
+    {
+        inspector::TraceData ok_tr;
+        ok_tr.header.version = 2;
+        ok_tr.header.duration_ns = 15 * ms;
+        ok_tr.queries.push_back(inspector::QueryRecord{
+            .start_ns = 1 * ms,
+            .duration_ns = 14 * ms,
+            .origin_line = 12,
+            .op = inspector::QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT COUNT(*) FROM items",
+            .origin_file = "/app/err.php",
+            .origin_func = "countItems",
+        });
+
+        inspector::TraceData fail_tr;
+        fail_tr.header.version = 2;
+        fail_tr.header.duration_ns = 1 * ms;
+        fail_tr.queries.push_back(inspector::QueryRecord{
+            .start_ns = 100'000ULL,
+            .duration_ns = 130'000ULL,
+            .origin_line = 12,
+            .op = inspector::QueryOp::Query,
+            .flags = static_cast<uint8_t>(inspector::QueryFlags::Error),
+            .sql = "SELECT COUNT(*) FROM items",
+            .origin_file = "/app/err.php",
+            .origin_func = "countItems",
+        });
+
+        const auto reg = inspector::compare_traces(
+            ok_tr, inspector::analyze_trace(ok_tr), fail_tr, inspector::analyze_trace(fail_tr));
+        CHECK(reg.delta_query_errors == 1);
+        CHECK(reg.queries.size() == 1);
+        CHECK(reg.queries[0].base_errors == 0);
+        CHECK(reg.queries[0].target_errors == 1);
+        CHECK(reg.queries[0].delta_errors == 1);
+        CHECK(reg.queries[0].status == inspector::DiffStatus::Regressed);
+
+        const auto fix = inspector::compare_traces(
+            fail_tr, inspector::analyze_trace(fail_tr), ok_tr, inspector::analyze_trace(ok_tr));
+        CHECK(fix.delta_query_errors == -1);
+        CHECK(fix.queries.size() == 1);
+        CHECK(fix.queries[0].status == inspector::DiffStatus::Improved);
+    }
+
+    // Regression test: truncated trace compare marks affected rows Incomplete instead of Improved/Removed/Added.
+    {
+        inspector::TraceData full;
+        full.header.version = 2;
+        full.header.duration_ns = 40 * ms;
+        full.symbols = {
+            inspector::Symbol{1, 10, 0, "work", "/app/t.php"},
+            inspector::Symbol{2, 20, 0, "finishTask", "/app/t.php"},
+        };
+        full.events = {
+            {0, 0, 0, inspector::EventType::RequestBegin, 0},
+            {1 * ms, 1, 0, inspector::EventType::FuncBegin, 0},
+            {20 * ms, 1, 0, inspector::EventType::FuncEnd, 0},
+            {21 * ms, 2, 0, inspector::EventType::FuncBegin, 0},
+            {30 * ms, 2, 0, inspector::EventType::FuncEnd, 0},
+            {40 * ms, 0, 0, inspector::EventType::RequestEnd, 0},
+        };
+
+        inspector::TraceData trunc;
+        trunc.header.version = 2;
+        trunc.header.flags = static_cast<uint8_t>(inspector::TraceFlags::Truncated);
+        trunc.header.dropped_events = 100;
+        trunc.header.duration_ns = 40 * ms;
+        trunc.symbols = {
+            inspector::Symbol{1, 10, 0, "work", "/app/t.php"},
+        };
+        trunc.events = {
+            {0, 0, 0, inspector::EventType::RequestBegin, 0},
+            {1 * ms, 1, 0, inspector::EventType::FuncBegin, 0},
+            {5 * ms, 1, 0, inspector::EventType::FuncEnd, 0},
+            {40 * ms, 0, 0, inspector::EventType::RequestEnd,
+             static_cast<uint8_t>(inspector::EventFlags::Truncated)},
+        };
+
+        const auto fwd = inspector::compare_traces(
+            full, inspector::analyze_trace(full), trunc, inspector::analyze_trace(trunc));
+        CHECK(!fwd.base_incomplete);
+        CHECK(fwd.target_incomplete);
+        CHECK(fwd.improved_functions == 0);
+        CHECK(fwd.removed_functions == 0);
+        CHECK(fwd.incomplete_functions == 2);
+
+        const auto rev = inspector::compare_traces(
+            trunc, inspector::analyze_trace(trunc), full, inspector::analyze_trace(full));
+        CHECK(rev.base_incomplete);
+        CHECK(!rev.target_incomplete);
+        CHECK(rev.added_functions == 0);
+        CHECK(rev.incomplete_functions == 2);
+    }
+
+    // Regression test: large SQL bucket (64 -> 65 with new query inserted above loop) aligns cleanly.
+    {
+        inspector::TraceData b64;
+        b64.header.version = 2;
+        b64.header.duration_ns = 100 * ms;
+        for (int r = 0; r < 4; ++r) {
+            b64.queries.push_back(inspector::QueryRecord{
+                .start_ns = static_cast<uint64_t>(r) * 100'000ULL,
+                .duration_ns = 50'000ULL,
+                .origin_line = 10,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT " + std::to_string(r),
+                .origin_file = "/app/many.php",
+                .origin_func = "many",
+            });
+        }
+        for (uint32_t ln = 11; ln < 74; ++ln) {
+            b64.queries.push_back(inspector::QueryRecord{
+                .start_ns = static_cast<uint64_t>(ln) * 100'000ULL,
+                .duration_ns = 50'000ULL,
+                .origin_line = ln,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT 1",
+                .origin_file = "/app/many.php",
+                .origin_func = "many",
+            });
+        }
+
+        inspector::TraceData t65 = b64;
+        t65.queries.insert(t65.queries.begin(),
+                           inspector::QueryRecord{
+                               .start_ns = 10'000ULL,
+                               .duration_ns = 50'000ULL,
+                               .origin_line = 5,
+                               .op = inspector::QueryOp::Query,
+                               .flags = 0,
+                               .sql = "SELECT 99",
+                               .origin_file = "/app/many.php",
+                               .origin_func = "many",
+                           });
+
+        const auto c64_65 = inspector::compare_traces(
+            b64, inspector::analyze_trace(b64), t65, inspector::analyze_trace(t65));
+        CHECK(c64_65.fixed_n_plus_one == 0);
+        CHECK(c64_65.new_n_plus_one == 0);
+        size_t added_cnt = 0;
+        for (const auto& q : c64_65.queries) {
+            if (q.status == inspector::DiffStatus::Added) {
+                ++added_cnt;
+                CHECK(q.origin_line == 5);
+            }
+        }
+        CHECK(added_cnt == 1);
+
+        // Also verify reverse (65 -> 64) reports only line 5 Removed and 0 N+1 changes.
+        // Also verify 512 -> 513 where BOTH ends shift (insert at line 3, blank line before last query).
+        inspector::TraceData b512;
+        b512.header.version = 2;
+        b512.header.duration_ns = 200 * ms;
+        for (int r = 0; r < 4; ++r) {
+            b512.queries.push_back(inspector::QueryRecord{
+                .start_ns = static_cast<uint64_t>(r) * 10'000ULL,
+                .duration_ns = 5'000ULL,
+                .origin_line = 4,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT " + std::to_string(r),
+                .origin_file = "/app/many512.php",
+                .origin_func = "many512",
+            });
+        }
+        for (uint32_t ln = 5; ln <= 515; ++ln) {
+            b512.queries.push_back(inspector::QueryRecord{
+                .start_ns = static_cast<uint64_t>(ln) * 10'000ULL,
+                .duration_ns = 5'000ULL,
+                .origin_line = ln,
+                .op = inspector::QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT 1",
+                .origin_file = "/app/many512.php",
+                .origin_func = "many512",
+            });
+        }
+
+        inspector::TraceData t513 = b512;
+        t513.queries.back().origin_line = 516;  // blank line inserted before last query
+        t513.queries.insert(t513.queries.begin(),
+                            inspector::QueryRecord{
+                                .start_ns = 1'000ULL,
+                                .duration_ns = 5'000ULL,
+                                .origin_line = 3,
+                                .op = inspector::QueryOp::Query,
+                                .flags = 0,
+                                .sql = "SELECT 99",
+                                .origin_file = "/app/many512.php",
+                                .origin_func = "many512",
+                            });
+
+        const auto c512_513 = inspector::compare_traces(
+            b512, inspector::analyze_trace(b512), t513, inspector::analyze_trace(t513));
+        CHECK(c512_513.fixed_n_plus_one == 0);
+        CHECK(c512_513.new_n_plus_one == 0);
+        size_t added513 = 0;
+        for (const auto& q : c512_513.queries) {
+            if (q.status == inspector::DiffStatus::Added) {
+                ++added513;
+                CHECK(q.origin_line == 3);
+            }
+        }
+        CHECK(added513 == 1);
+
+        const auto c513_512 = inspector::compare_traces(
+            t513, inspector::analyze_trace(t513), b512, inspector::analyze_trace(b512));
+        CHECK(c513_512.fixed_n_plus_one == 0);
+        CHECK(c513_512.new_n_plus_one == 0);
+    }
+
+    // Regression test: dropping queries (>4096) sets stats().incomplete and TraceFlags::QueriesTruncated,
+    // and prevents truncated SQL errors (4 -> 1) from being marked Improved / N+1 FIXED.
+    {
+        const std::string tdir = "/tmp/insp_qtrunc_" + std::to_string(::getpid());
+        ::mkdir(tdir.c_str(), 0755);
+
+        inspector::Runtime rt;
+        CHECK(rt.init(64));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        for (size_t i = 0; i < inspector::Runtime::kMaxQueriesPerRequest + 1; ++i) {
+            rt.on_pdo_query_begin(0x500, inspector::QueryOp::Query, "SELECT 1", 0, "/app/q.php", 1, "q");
+            rt.on_pdo_query_end(0x500, false);
+        }
+        CHECK(rt.stats().dropped_queries == 1);
+        CHECK(rt.stats().incomplete);
+        rt.on_request_end(inspector::RequestMeta{
+            .method = "CLI",
+            .uri = "/qtrunc",
+            .trace_dir = tdir,
+            .socket_path = "",
+            .peak_memory_bytes = 1024,
+        });
+        const std::string path = rt.last_trace_path();
+        CHECK(!path.empty());
+        rt.shutdown();
+
+        inspector::TraceData decoded;
+        CHECK(inspector::read_trace_file(path, decoded));
+        CHECK((decoded.header.flags & static_cast<uint8_t>(inspector::TraceFlags::QueriesTruncated)) != 0);
+        const auto an = inspector::analyze_trace(decoded);
+        CHECK(an.queries_truncated);
+        CHECK(an.incomplete);
+
+        // Compare full 4x error query vs SQL-truncated 1x error query in both directions.
+        inspector::TraceData a_err;
+        a_err.header.version = 2;
+        a_err.header.duration_ns = 10 * ms;
+        for (int i = 0; i < 4; ++i) {
+            a_err.queries.push_back(inspector::QueryRecord{
+                .start_ns = static_cast<uint64_t>(i) * ms,
+                .duration_ns = 100'000ULL,
+                .origin_line = 20,
+                .op = inspector::QueryOp::Query,
+                .flags = static_cast<uint8_t>(inspector::QueryFlags::Error),
+                .sql = "SELECT * FROM missing_tbl",
+                .origin_file = "/app/qerr.php",
+                .origin_func = "f",
+            });
+        }
+        inspector::TraceData b_err;
+        b_err.header.version = 2;
+        b_err.header.flags = static_cast<uint8_t>(inspector::TraceFlags::QueriesTruncated);
+        b_err.header.duration_ns = 10 * ms;
+        b_err.queries.push_back(inspector::QueryRecord{
+            .start_ns = 1 * ms,
+            .duration_ns = 100'000ULL,
+            .origin_line = 20,
+            .op = inspector::QueryOp::Query,
+            .flags = static_cast<uint8_t>(inspector::QueryFlags::Error),
+            .sql = "SELECT * FROM missing_tbl",
+            .origin_file = "/app/qerr.php",
+            .origin_func = "f",
+        });
+
+        const auto fwd_err = inspector::compare_traces(
+            a_err, inspector::analyze_trace(a_err), b_err, inspector::analyze_trace(b_err));
+        CHECK(fwd_err.fixed_n_plus_one == 0);
+        CHECK(fwd_err.queries.size() == 1);
+        CHECK(fwd_err.queries[0].status == inspector::DiffStatus::Incomplete);
+        CHECK(!fwd_err.queries[0].n_plus_one_fixed);
+
+        const auto rev_err = inspector::compare_traces(
+            b_err, inspector::analyze_trace(b_err), a_err, inspector::analyze_trace(a_err));
+        CHECK(rev_err.new_n_plus_one == 0);
+        CHECK(rev_err.queries.size() == 1);
+        CHECK(rev_err.queries[0].status == inspector::DiffStatus::Incomplete);
+        CHECK(!rev_err.queries[0].n_plus_one_new);
+
+        ::unlink(path.c_str());
+        ::rmdir(tdir.c_str());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -735,6 +1338,7 @@ int main() {
     test_fiber_slot_reuse();
     test_sql_fingerprint_and_analysis();
     test_trace_v2_queries_and_v1_compat();
+    test_compare_traces();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

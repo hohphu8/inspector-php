@@ -48,6 +48,7 @@ struct FunctionSummary {
 struct AnalysisResult {
     bool balanced = true;
     bool incomplete = false;
+    bool queries_truncated = false;
     uint32_t unclosed_frames = 0;
     uint32_t mismatched_ends = 0;
     uint32_t fiber_switches = 0;
