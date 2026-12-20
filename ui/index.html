@@ -54,6 +54,7 @@
 
         <nav class="tabs">
           <button class="tab active" data-tab="flame">Timeline / Flame Graph</button>
+          <button class="tab" data-tab="database">Database <span id="tab-db-badge" class="badge badge-muted">0</span></button>
           <button class="tab" data-tab="hotspots">Hotspots</button>
           <button class="tab" data-tab="tree">Call Tree</button>
         </nav>
@@ -66,6 +67,25 @@
           <div class="flame-wrap">
             <canvas id="flame-canvas"></canvas>
             <div id="flame-tooltip" class="tooltip hidden"></div>
+          </div>
+        </div>
+
+        <div id="tab-database" class="tab-panel">
+          <div id="db-alerts" class="db-alerts"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="num">#</th>
+                  <th class="num">Start (ms)</th>
+                  <th class="num">Dur (ms)</th>
+                  <th>Op</th>
+                  <th>Origin</th>
+                  <th>SQL</th>
+                </tr>
+              </thead>
+              <tbody id="db-queries-body"></tbody>
+            </table>
           </div>
         </div>
 

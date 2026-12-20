@@ -8,7 +8,7 @@
     detail: null,
     nodesById: new Map(),
     activeTab: "flame",
-    dirtyTabs: { flame: false, hotspots: false, tree: false },
+    dirtyTabs: { flame: false, database: false, hotspots: false, tree: false },
     activeAbort: null,
     requestSeq: 0,
     listAbort: null,
@@ -17,6 +17,7 @@
     sortDesc: true,
     zoomStartNs: 0,
     zoomEndNs: 0,
+    highlightedQueryIdx: null,
     rects: [],
     expandedNodes: new Set(),
     visibleTreeRows: [],
@@ -42,6 +43,9 @@
     tooltip: document.getElementById("flame-tooltip"),
     hotspotsNote: document.getElementById("hotspots-note"),
     hotspotsBody: document.getElementById("hotspots-body"),
+    tabDbBadge: document.getElementById("tab-db-badge"),
+    dbAlerts: document.getElementById("db-alerts"),
+    dbQueriesBody: document.getElementById("db-queries-body"),
     treeInfo: document.getElementById("tree-info"),
     treeViewport: document.getElementById("tree-viewport"),
     treeSpacer: document.getElementById("tree-spacer"),
@@ -119,6 +123,8 @@
       .map((t) => {
         const active = t.id === state.selectedId ? " active" : "";
         const warn = t.incomplete ? ' <span class="badge badge-warn">incomplete</span>' : "";
+        const sqlTag = t.query_count > 0 ? ` · ${t.query_count} SQL` : "";
+        const n1Badge = t.n_plus_one_count > 0 ? ' <span class="badge badge-err">N+1</span>' : "";
         return `
           <div class="trace-item${active}" data-id="${t.id}">
             <div class="trace-row-top">
@@ -126,8 +132,8 @@
               <span class="uri-text" title="${esc(t.uri)}">${esc(t.uri)}</span>
             </div>
             <div class="trace-row-sub">
-              <span>${fmtMs(t.duration_ns)} ms · ${fmtMem(t.peak_memory_bytes)}</span>
-              <span>${t.total_calls} calls${warn}</span>
+              <span>${fmtMs(t.duration_ns)} ms · ${fmtMem(t.peak_memory_bytes)}${sqlTag}</span>
+              <span>${t.total_calls} calls${n1Badge}${warn}</span>
             </div>
           </div>`;
       })
@@ -169,9 +175,10 @@
       state.nodesById = new Map(detail.nodes.map((n) => [n.id, n]));
       state.zoomStartNs = 0;
       state.zoomEndNs = Math.max(1, detail.summary.duration_ns);
+      state.highlightedQueryIdx = null;
       state.expandedNodes = new Set();
       state.visibleTreeRows = [];
-      state.dirtyTabs = { flame: true, hotspots: true, tree: true };
+      state.dirtyTabs = { flame: true, database: true, hotspots: true, tree: true };
       renderDetail();
     } catch (err) {
       if (err && err.name === "AbortError") {
@@ -193,6 +200,9 @@
     if (state.activeTab === "flame" && state.dirtyTabs.flame) {
       state.dirtyTabs.flame = false;
       renderFlameGraph();
+    } else if (state.activeTab === "database" && state.dirtyTabs.database) {
+      state.dirtyTabs.database = false;
+      renderDatabase();
     } else if (state.activeTab === "hotspots" && state.dirtyTabs.hotspots) {
       state.dirtyTabs.hotspots = false;
       renderHotspots();
@@ -226,12 +236,47 @@
       ? '<span class="badge badge-warn">incomplete</span>'
       : '<span class="badge badge-ok">complete</span>';
 
+    const queries = d.queries || [];
+    const queryErrors = queries.reduce((acc, q) => acc + (q.error ? 1 : 0), 0);
+
+    els.tabDbBadge.textContent = String(a.total_queries || 0);
+    els.tabDbBadge.className =
+      a.n_plus_one_groups > 0 || queryErrors > 0
+        ? "badge badge-err"
+        : a.duplicate_queries > 0
+          ? "badge badge-warn"
+          : a.total_queries > 0
+            ? "badge badge-ok"
+            : "badge badge-muted";
+
+    const sqlKpi =
+      a.total_queries > 0
+        ? `${a.total_queries} (${fmtMs(a.total_query_ns)} ms)`
+        : "0";
+
+    const healthBadges = [];
+    if (a.n_plus_one_groups > 0) {
+      healthBadges.push(`<span class="badge badge-err">${a.n_plus_one_groups} N+1</span>`);
+    }
+    if (queryErrors > 0) {
+      healthBadges.push(
+        `<span class="badge badge-err">${queryErrors} ${queryErrors === 1 ? "error" : "errors"}</span>`
+      );
+    }
+    if (a.duplicate_queries > 0 && a.n_plus_one_groups === 0) {
+      healthBadges.push(`<span class="badge badge-warn">${a.duplicate_queries} dup</span>`);
+    }
+    const sqlHealthKpi =
+      healthBadges.length > 0
+        ? `<span class="kpi-badges">${healthBadges.join(" ")}</span>`
+        : '<span class="badge badge-ok">clean</span>';
+
     els.kpiStrip.innerHTML = [
       ["Duration", `${fmtMs(s.duration_ns)} ms`],
       ["Peak Memory", fmtMem(s.peak_memory_bytes)],
       ["Calls", String(a.total_calls)],
-      ["Symbols", String(s.symbol_count)],
-      ["Unobserved Tail", `${fmtMs(a.unobserved_tail_ns)} ms`],
+      ["SQL Queries", sqlKpi],
+      ["SQL Health", sqlHealthKpi],
       ["Status", statusBadge],
     ]
       .map(
@@ -244,6 +289,70 @@
       .join("");
 
     renderActiveTab();
+  }
+
+  function renderDatabase() {
+    const d = state.detail;
+    if (!d) return;
+    const queries = d.queries || [];
+    const groups = d.query_groups || [];
+
+    const alerts = groups.filter((g) => g.is_n_plus_one || g.is_duplicate || g.error_count > 0);
+    if (alerts.length === 0) {
+      els.dbAlerts.innerHTML = "";
+    } else {
+      els.dbAlerts.innerHTML = alerts
+        .map((g) => {
+          const isSevere = g.is_n_plus_one || g.error_count > 0;
+          const cls = isSevere ? "db-alert-card n-plus-one" : "db-alert-card";
+          const tags = [];
+          if (g.is_n_plus_one) {
+            tags.push('<span class="badge badge-err">Potential N+1</span>');
+          } else if (g.is_duplicate) {
+            tags.push('<span class="badge badge-warn">Duplicate Query</span>');
+          }
+          if (g.error_count > 0) {
+            tags.push(
+              `<span class="badge badge-err">${g.error_count} ${g.error_count === 1 ? "SQL Error" : "SQL Errors"}</span>`
+            );
+          }
+          const origin = g.origin_file
+            ? `${g.origin_file}:${g.origin_line}` + (g.origin_func ? ` (${g.origin_func})` : "")
+            : "(unknown origin)";
+          return `
+            <div class="${cls}">
+              <div class="db-alert-head">
+                <div>${tags.join(" ")} <strong>Executed ${g.count} ${g.count === 1 ? "time" : "times"}</strong></div>
+                <div>Total: ${fmtMs(g.total_ns)} ms · Max: ${fmtMs(g.max_ns)} ms</div>
+              </div>
+              <div class="db-alert-sql">${esc(g.fingerprint)}</div>
+              <div class="db-alert-origin">Origin: ${esc(origin)}</div>
+            </div>`;
+        })
+        .join("");
+    }
+
+    if (queries.length === 0) {
+      els.dbQueriesBody.innerHTML =
+        '<tr><td colspan="6" class="muted">No PDO queries recorded for this request.</td></tr>';
+      return;
+    }
+
+    els.dbQueriesBody.innerHTML = queries
+      .map((q, idx) => {
+        const origin = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "-";
+        const errTag = q.error ? ' <span class="badge badge-err">error</span>' : "";
+        return `
+          <tr class="db-query-row" data-query-idx="${idx}" title="Click to zoom to this query on Timeline">
+            <td class="num">${idx + 1}</td>
+            <td class="num">${fmtMs(q.start_ns)}</td>
+            <td class="num"><strong>${fmtMs(q.duration_ns)}</strong></td>
+            <td>${esc(q.op)}${errTag}</td>
+            <td title="${esc(q.origin_func || "")}">${esc(origin)}</td>
+            <td class="sql-cell" title="${esc(q.sql)}">${esc(q.sql)}</td>
+          </tr>`;
+      })
+      .join("");
   }
 
   function renderHotspots() {
@@ -408,6 +517,52 @@
       totalRows += maxDepth + 2;
     }
 
+    const viewStart = state.zoomStartNs;
+    const viewEnd = Math.max(viewStart + 1, state.zoomEndNs);
+    const viewSpan = viewEnd - viewStart;
+    const plotW = parentWidth - padX * 2;
+
+    const queries = d.queries || [];
+    const sqlRow = totalRows;
+    const sqlPlaced = [];
+    let sqlLaneCount = 0;
+    if (queries.length > 0) {
+      const laneEnds = [];
+      const maxSqlLanes = 6;
+      for (let idx = 0; idx < queries.length; idx++) {
+        const q = queries[idx];
+        const qEnd = Math.max(q.start_ns + q.duration_ns, q.start_ns + 1);
+        if (qEnd < viewStart || q.start_ns > viewEnd) continue;
+
+        const x0 = padX + Math.max(0, (q.start_ns - viewStart) / viewSpan) * plotW;
+        const x1 = padX + Math.min(1, (qEnd - viewStart) / viewSpan) * plotW;
+        const w = Math.max(2.5, x1 - x0);
+
+        let lane = -1;
+        for (let l = 0; l < laneEnds.length; l++) {
+          if (laneEnds[l] <= x0 - 1) {
+            lane = l;
+            break;
+          }
+        }
+        if (lane === -1) {
+          if (laneEnds.length < maxSqlLanes) {
+            lane = laneEnds.length;
+            laneEnds.push(0);
+          } else {
+            lane = 0;
+            for (let l = 1; l < laneEnds.length; l++) {
+              if (laneEnds[l] < laneEnds[lane]) lane = l;
+            }
+          }
+        }
+        laneEnds[lane] = x0 + w;
+        sqlPlaced.push({ idx, q, x0, w, lane });
+      }
+      sqlLaneCount = Math.max(1, laneEnds.length);
+      totalRows += 1 + sqlLaneCount;
+    }
+
     const cssHeight = Math.max(260, padTop + totalRows * rowH + 20);
     canvas.width = Math.floor(parentWidth * dpr);
     canvas.height = Math.floor(cssHeight * dpr);
@@ -417,11 +572,6 @@
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, parentWidth, cssHeight);
-
-    const viewStart = state.zoomStartNs;
-    const viewEnd = Math.max(viewStart + 1, state.zoomEndNs);
-    const viewSpan = viewEnd - viewStart;
-    const plotW = parentWidth - padX * 2;
 
     els.zoomInfo.textContent =
       `Window: ${fmtMs(viewStart)} ms - ${fmtMs(viewEnd)} ms (${fmtMs(viewSpan)} ms)`;
@@ -489,6 +639,40 @@
 
       state.rects.push({ x: x0, y, w, h, node: n, sym });
     }
+
+    // Draw dedicated SQL timeline track if queries exist (packed into sub-lanes when overlapping).
+    if (queries.length > 0) {
+      const ySqlHdr = padTop + sqlRow * rowH + 8;
+      ctx.fillStyle = "#5eead4";
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.fillText(`SQL Queries (${queries.length})`, padX, ySqlHdr);
+
+      const hSql = rowH - 3;
+      ctx.font = "11px ui-monospace, monospace";
+      for (const item of sqlPlaced) {
+        const { idx, q, x0, w, lane } = item;
+        const ySql = padTop + (sqlRow + 1 + lane) * rowH;
+        const isHighlighted = state.highlightedQueryIdx === idx;
+
+        ctx.fillStyle = q.error ? "#991b1b" : "#0f766e";
+        ctx.fillRect(x0, ySql, w, hSql);
+        ctx.strokeStyle = isHighlighted ? "#f8fafc" : "rgba(15, 17, 23, 0.7)";
+        ctx.lineWidth = isHighlighted ? 2 : 1;
+        ctx.strokeRect(x0 + 0.5, ySql + 0.5, Math.max(0, w - 1), hSql - 1);
+
+        if (w >= 44) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x0 + 3, ySql, w - 6, hSql);
+          ctx.clip();
+          ctx.fillStyle = "#f0fdfa";
+          ctx.fillText(`SQL: ${q.sql}`, x0 + 4, ySql + 13);
+          ctx.restore();
+        }
+
+        state.rects.push({ x: x0, y: ySql, w, h: hSql, query: q, queryIdx: idx });
+      }
+    }
   }
 
   function findRectAt(mx, my) {
@@ -554,15 +738,40 @@
     renderDetail();
   });
 
+  function activateTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll(".tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tabName);
+    });
+    document.querySelectorAll(".tab-panel").forEach((p) => {
+      p.classList.toggle("active", p.id === `tab-${tabName}`);
+    });
+    renderActiveTab();
+  }
+
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.activeTab = btn.dataset.tab;
-      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      document.getElementById(`tab-${state.activeTab}`).classList.add("active");
-      renderActiveTab();
+      activateTab(btn.dataset.tab);
     });
+  });
+
+  els.dbQueriesBody.addEventListener("click", (e) => {
+    const row = e.target.closest("tr[data-query-idx]");
+    if (!row || !state.detail || !state.detail.queries) return;
+    const idx = Number(row.dataset.queryIdx);
+    const q = state.detail.queries[idx];
+    if (!q) return;
+
+    const qDur = Math.max(1, q.duration_ns);
+    const qEnd = q.start_ns + qDur;
+    const totalDur = Math.max(1, state.detail.summary.duration_ns, qEnd);
+    const pad = Math.max(qDur * 2, 20_000);
+
+    state.zoomStartNs = Math.max(0, q.start_ns - pad);
+    state.zoomEndNs = Math.min(totalDur, qEnd + pad);
+    state.highlightedQueryIdx = idx;
+    state.dirtyTabs.flame = true;
+    activateTab("flame");
   });
 
   els.treeViewport.addEventListener("scroll", () => {
@@ -628,15 +837,26 @@
       els.tooltip.classList.add("hidden");
       return;
     }
-    const n = hit.node;
-    const s = hit.sym;
-    const loc = s.filename ? `${s.filename}:${s.line}` : "(internal)";
-    els.tooltip.innerHTML =
-      `<strong>${esc(s.name)}</strong><br>` +
-      `<span class="muted">${esc(loc)}</span><br>` +
-      `wall: ${fmtMs(n.wall_ns)} ms · active: ${fmtMs(n.active_ns)} ms<br>` +
-      `self: ${fmtMs(n.observed_self_ns)} ms · susp: ${fmtMs(n.suspended_ns)} ms` +
-      (n.unobserved_ns > 0 ? `<br>unobserved: ${fmtMs(n.unobserved_ns)} ms` : "");
+    if (hit.query) {
+      const q = hit.query;
+      const loc = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "(unknown origin)";
+      const errBadge = q.error ? ' <span class="badge badge-err">error</span>' : "";
+      els.tooltip.innerHTML =
+        `<strong>SQL (${esc(q.op)})</strong>${errBadge}<br>` +
+        `<span class="muted">${esc(loc)}</span><br>` +
+        `duration: ${fmtMs(q.duration_ns)} ms · start: ${fmtMs(q.start_ns)} ms<br>` +
+        `${esc(q.sql.slice(0, 220))}`;
+    } else {
+      const n = hit.node;
+      const s = hit.sym;
+      const loc = s.filename ? `${s.filename}:${s.line}` : "(internal)";
+      els.tooltip.innerHTML =
+        `<strong>${esc(s.name)}</strong><br>` +
+        `<span class="muted">${esc(loc)}</span><br>` +
+        `wall: ${fmtMs(n.wall_ns)} ms · active: ${fmtMs(n.active_ns)} ms<br>` +
+        `self: ${fmtMs(n.observed_self_ns)} ms · susp: ${fmtMs(n.suspended_ns)} ms` +
+        (n.unobserved_ns > 0 ? `<br>unobserved: ${fmtMs(n.unobserved_ns)} ms` : "");
+    }
     els.tooltip.style.left = `${Math.min(window.innerWidth - 320, e.clientX + 14)}px`;
     els.tooltip.style.top = `${Math.min(window.innerHeight - 120, e.clientY + 14)}px`;
     els.tooltip.classList.remove("hidden");
@@ -650,8 +870,15 @@
     const bounds = els.canvas.getBoundingClientRect();
     const hit = findRectAt(e.clientX - bounds.left, e.clientY - bounds.top);
     if (!hit) return;
-    state.zoomStartNs = hit.node.start_ns;
-    state.zoomEndNs = Math.max(hit.node.start_ns + 1, hit.node.end_ns);
+    if (hit.query) {
+      state.zoomStartNs = hit.query.start_ns;
+      state.zoomEndNs = Math.max(hit.query.start_ns + 1, hit.query.start_ns + hit.query.duration_ns);
+      state.highlightedQueryIdx = hit.queryIdx ?? null;
+    } else {
+      state.zoomStartNs = hit.node.start_ns;
+      state.zoomEndNs = Math.max(hit.node.start_ns + 1, hit.node.end_ns);
+      state.highlightedQueryIdx = null;
+    }
     renderFlameGraph();
   });
 
@@ -659,6 +886,7 @@
     if (!state.detail) return;
     state.zoomStartNs = 0;
     state.zoomEndNs = Math.max(1, state.detail.summary.duration_ns);
+    state.highlightedQueryIdx = null;
     renderFlameGraph();
   });
 
@@ -666,6 +894,7 @@
     if (!state.detail) return;
     state.zoomStartNs = 0;
     state.zoomEndNs = Math.max(1, state.detail.summary.duration_ns);
+    state.highlightedQueryIdx = null;
     renderFlameGraph();
   });
 

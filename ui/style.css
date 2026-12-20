@@ -495,3 +495,63 @@ input[type="search"]:focus {
   color: var(--muted);
   font-size: 11px;
 }
+
+.db-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.db-alert-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn);
+  border-radius: 5px;
+  padding: 10px 12px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.db-alert-card.n-plus-one {
+  border-left-color: var(--err);
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.db-alert-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.db-alert-sql {
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 4px 0;
+}
+
+.db-alert-origin {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.kpi-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.db-query-row {
+  cursor: pointer;
+}
+
+.sql-cell {
+  max-width: 560px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
