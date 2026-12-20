@@ -68,3 +68,4 @@ php8.4 -d extension=ext/modules/inspector.so -d inspector.enabled=1 -r 'var_dump
 - [CK06](docs/ck06.md): Non-blocking Unix domain socket transport, epoll `inspectord`, and SQLite storage
 - [CK07](docs/ck07.md): Multi-worker PHP-FPM + OPcache integrity, backpressure, batched SQLite ingest, and 1/4/8/16 worker benchmarks
 - [CK08-CK09](docs/ck08.md): Embedded HTTP/SSE API and DevTools Web UI (realtime list, Canvas timeline/flame graph, hotspots, call tree)
+- [CK10-CK11](docs/ck10.md): PDO SQL instrumentation, `/vendor/` origin resolution, `.itrace` v2, SQL fingerprinting, N+1 detection, and Database UI tab
