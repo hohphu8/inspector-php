@@ -1,12 +1,60 @@
 (() => {
-  const TREE_ROW_HEIGHT = 24;
+  const TREE_ROW_HEIGHT = 28;
   const TREE_OVERSCAN = 12;
+  const FLAME_ROW_H = 26;
+  const FLAME_PAD_TOP = 28;
+  const FLAME_PAD_X = 8;
+  const MINIMAP_H = 48;
+  const DEFAULT_SIDEBAR_W = 380;
+  const PREFS_KEY = "inspector_php_ui_prefs_v1";
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(PREFS_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function savePrefs(patch) {
+    try {
+      const cur = loadPrefs();
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ ...cur, ...patch }));
+    } catch (_) {
+      // Ignore storage quota or private mode errors.
+    }
+  }
+
+  const initialPrefs = loadPrefs();
 
   const state = {
     traces: [],
+    quickFilter: "all",
     selectedId: null,
     detail: null,
+    baseline: null, // snapshot { id, method, uri, duration_ns, peak_memory_bytes, total_calls, total_queries, total_query_ns, n_plus_one_groups, query_errors }
+
+    // Chronological geometry
     nodesById: new Map(),
+    parentById: new Map(),
+    fiberIds: [0],
+    fiberRowOffset: new Map(),
+    baseTotalRows: 2,
+    maxSelfNs: 1,
+
+    // Aggregated Left-Heavy Flame geometry
+    aggNodes: [],
+    aggById: new Map(),
+    aggTotalNs: 1,
+    aggMaxDepth: 0,
+    aggMaxSelfNs: 1,
+
+    // Layout & Tabs
+    sidebarWidth: Number.isFinite(initialPrefs.sidebarWidth)
+      ? Math.max(240, Math.min(580, initialPrefs.sidebarWidth))
+      : DEFAULT_SIDEBAR_W,
+    sidebarCollapsed: Boolean(initialPrefs.sidebarCollapsed),
     activeTab: "flame",
     dirtyTabs: { flame: false, database: false, hotspots: false, tree: false },
     activeAbort: null,
@@ -15,19 +63,69 @@
     listSeq: 0,
     sortKey: "observed_self_ns",
     sortDesc: true,
+
+    // Timeline / Flame viewport & animation
+    viewMode: initialPrefs.viewMode === "flame" ? "flame" : "timeline",
+    colorMode: ["namespace", "heat", "category"].includes(initialPrefs.colorMode)
+      ? initialPrefs.colorMode
+      : "namespace",
     zoomStartNs: 0,
-    zoomEndNs: 0,
-    highlightedQueryIdx: null,
+    zoomEndNs: 1,
+    zoomAnimRaf: null,
+    flameRaf: null,
     rects: [],
+    sceneCache: null,
+    sceneW: 0,
+    sceneH: 0,
+    minimapCache: null,
+    minimapCacheKey: "",
+
+    // Selection, hover, search, range
+    selectedSpan: null, // { type: "php", nodeId } | { type: "sql", queryIdx } | { type: "agg", aggId }
+    hoveredRect: null,
+    hoverX: null,
+    rangeSelect: null, // { startNs, endNs }
+    searchQuery: "",
+    searchMatchNodes: new Set(),
+    searchMatchQueries: new Set(),
+    searchMatchAgg: new Set(),
+    searchMatches: [],
+    searchSummaryText: "",
+    searchCursor: -1,
+
+    // Call tree
     expandedNodes: new Set(),
     visibleTreeRows: [],
+    highlightedTreeNodeId: null,
+
+    // Live SSE pause
+    livePaused: false,
+    pendingLiveTraces: [],
+
+    // Drag states
+    canvasDrag: null,
+    minimapDrag: null,
+    sidebarDrag: null,
+
+    // Toast timer
+    toastTimer: null,
   };
 
   const els = {
+    layout: document.getElementById("layout"),
+    sidebar: document.getElementById("sidebar"),
+    sidebarResizer: document.getElementById("sidebar-resizer"),
+    btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
     sseBadge: document.getElementById("sse-badge"),
+    btnPauseLive: document.getElementById("btn-pause-live"),
+    baselinePill: document.getElementById("baseline-pill"),
+    baselinePillText: document.getElementById("baseline-pill-text"),
+    btnUnpinBaseline: document.getElementById("btn-unpin-baseline"),
     filterUri: document.getElementById("filter-uri"),
+    quickFilters: document.getElementById("quick-filters"),
     btnRefresh: document.getElementById("btn-refresh"),
     btnClear: document.getElementById("btn-clear"),
+    btnShortcuts: document.getElementById("btn-shortcuts"),
     reqCount: document.getElementById("req-count"),
     traceList: document.getElementById("trace-list"),
     emptyState: document.getElementById("empty-state"),
@@ -35,12 +133,23 @@
     dMethod: document.getElementById("d-method"),
     dUri: document.getElementById("d-uri"),
     dMeta: document.getElementById("d-meta"),
+    btnPinBaseline: document.getElementById("btn-pin-baseline"),
     btnPerfetto: document.getElementById("btn-perfetto"),
     kpiStrip: document.getElementById("kpi-strip"),
+    btnModeTimeline: document.getElementById("btn-mode-timeline"),
+    btnModeFlame: document.getElementById("btn-mode-flame"),
+    flameSearch: document.getElementById("flame-search"),
+    flameSearchInfo: document.getElementById("flame-search-info"),
+    btnMatchPrev: document.getElementById("btn-match-prev"),
+    btnMatchNext: document.getElementById("btn-match-next"),
+    flameColorMode: document.getElementById("flame-color-mode"),
     zoomInfo: document.getElementById("zoom-info"),
     btnResetZoom: document.getElementById("btn-reset-zoom"),
+    minimap: document.getElementById("flame-minimap"),
+    flameWrap: document.getElementById("flame-wrap"),
     canvas: document.getElementById("flame-canvas"),
     tooltip: document.getElementById("flame-tooltip"),
+    spanInspector: document.getElementById("span-inspector"),
     hotspotsNote: document.getElementById("hotspots-note"),
     hotspotsBody: document.getElementById("hotspots-body"),
     tabDbBadge: document.getElementById("tab-db-badge"),
@@ -52,7 +161,14 @@
     treeRows: document.getElementById("tree-rows"),
     btnTreeExpandRoots: document.getElementById("btn-tree-expand-roots"),
     btnTreeCollapseAll: document.getElementById("btn-tree-collapse-all"),
+    shortcutsModal: document.getElementById("shortcuts-modal"),
+    btnCloseShortcuts: document.getElementById("btn-close-shortcuts"),
+    toast: document.getElementById("toast"),
   };
+
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
 
   function fmtMs(ns) {
     return (ns / 1e6).toFixed(3);
@@ -70,18 +186,304 @@
       .replace(/"/g, "&quot;");
   }
 
-  function colorForName(name, flags, unclosed) {
+  function shortSymbolName(name) {
+    if (!name) return "<unknown>";
+    const idx = name.lastIndexOf("\\");
+    return idx !== -1 ? name.slice(idx + 1) : name;
+  }
+
+  function activeTotalDurNs() {
+    if (!state.detail) return 1;
+    if (state.viewMode === "flame") {
+      return Math.max(1, state.aggTotalNs);
+    }
+    let dur = Math.max(1, state.detail.summary.duration_ns || 1);
+    const qs = state.detail.queries || [];
+    for (let i = 0; i < qs.length; i++) {
+      const end = qs[i].start_ns + Math.max(1, qs[i].duration_ns);
+      if (end > dur) dur = end;
+    }
+    return dur;
+  }
+
+  function showToast(msg) {
+    els.toast.textContent = msg;
+    els.toast.classList.remove("hidden");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      els.toast.classList.add("hidden");
+    }, 1800);
+  }
+
+  async function copyText(text, label = "Copied") {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast(label);
+        return;
+      }
+    } catch (_) {
+      // Fallback below.
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast(label);
+    } catch (_) {
+      showToast("Copy failed");
+    }
+    document.body.removeChild(ta);
+  }
+
+  // ---- Layout / Sidebar Preferences ----
+
+  function applySidebarState() {
+    document.documentElement.style.setProperty("--sidebar-w", `${state.sidebarWidth}px`);
+    els.layout.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+    els.btnToggleSidebar.classList.toggle("btn-primary", !state.sidebarCollapsed);
+  }
+
+  function toggleSidebar() {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    applySidebarState();
+    savePrefs({ sidebarCollapsed: state.sidebarCollapsed });
+    if (state.detail) {
+      state.minimapCacheKey = "";
+      state.dirtyTabs.flame = true;
+      state.dirtyTabs.tree = true;
+      renderActiveTab();
+    }
+  }
+
+  function applyViewModeUI() {
+    els.btnModeTimeline.classList.toggle("active", state.viewMode === "timeline");
+    els.btnModeFlame.classList.toggle("active", state.viewMode === "flame");
+    els.flameColorMode.value = state.colorMode;
+  }
+
+  function setViewMode(mode) {
+    if (mode !== "timeline" && mode !== "flame") return;
+    if (state.viewMode === mode) return;
+    state.viewMode = mode;
+    savePrefs({ viewMode: mode });
+    applyViewModeUI();
+    state.selectedSpan = null;
+    state.hoveredRect = null;
+    state.rangeSelect = null;
+    state.minimapCacheKey = "";
+    if (state.detail) {
+      cancelZoomAnim();
+      state.zoomStartNs = 0;
+      state.zoomEndNs = activeTotalDurNs();
+      recomputeFlameSearch();
+      if (state.activeTab === "flame") {
+        renderFlameGraph();
+        renderSpanInspector();
+      } else {
+        state.dirtyTabs.flame = true;
+      }
+    }
+  }
+
+  // ---- Color & Label Helpers ----
+
+  function colorForMetrics(selfNs, maxSelf, flags, unclosed, sym) {
     if (unclosed) return "#92400e";
     if ((flags & 2) !== 0) return "#991b1b";
+
+    if (state.colorMode === "heat") {
+      const ratio = clamp(Math.sqrt((selfNs || 0) / Math.max(1, maxSelf)), 0, 1);
+      const hue = Math.round(215 - ratio * 211);
+      const sat = Math.round(46 + ratio * 38);
+      const light = Math.round(31 + ratio * 16);
+      return `hsl(${hue}, ${sat}%, ${light}%)`;
+    }
+
+    if (state.colorMode === "category") {
+      if ((flags & 1) !== 0) return "#475569";
+      const fn = (sym && sym.filename) || "";
+      if (fn.includes("/vendor/")) return "#6d28d9";
+      return "#1d4ed8";
+    }
+
+    const name = (sym && sym.name) || "<unknown>";
+    const nsIdx = name.lastIndexOf("::");
+    const key = nsIdx > 0 ? name.slice(0, nsIdx) : name;
     let h = 2166136261;
-    for (let i = 0; i < name.length; i++) {
-      h ^= name.charCodeAt(i);
+    for (let i = 0; i < key.length; i++) {
+      h ^= key.charCodeAt(i);
       h = Math.imul(h, 16777619);
     }
     const hue = Math.abs(h) % 360;
-    const sat = (flags & 1) !== 0 ? 32 : 52;
-    const light = (flags & 1) !== 0 ? 30 : 36;
-    return `hsl(${hue}, ${sat}%, ${light}%)`;
+    return `hsl(${hue}, 54%, 38%)`;
+  }
+
+  function formatSpanLabel(ctx, name, suffix, maxWidth) {
+    const full = `${name} ${suffix}`;
+    if (ctx.measureText(full).width <= maxWidth) return full;
+    if (ctx.measureText(name).width <= maxWidth) return name;
+
+    const sep = name.lastIndexOf("\\");
+    if (sep !== -1) {
+      const shortCls = name.slice(sep + 1);
+      const shortFull = `${shortCls} ${suffix}`;
+      if (ctx.measureText(shortFull).width <= maxWidth) return shortFull;
+      if (ctx.measureText(shortCls).width <= maxWidth) return shortCls;
+    }
+
+    const methodSep = name.lastIndexOf("::");
+    if (methodSep !== -1) {
+      return name.slice(methodSep + 2);
+    }
+    return name;
+  }
+
+  // ---- Live SSE Pause ----
+
+  function updatePauseButton() {
+    if (state.livePaused) {
+      const n = state.pendingLiveTraces.length;
+      els.btnPauseLive.textContent = n > 0 ? `Resume (+${n})` : "Resume";
+      els.btnPauseLive.classList.add("btn-warn");
+    } else {
+      els.btnPauseLive.textContent = "Pause";
+      els.btnPauseLive.classList.remove("btn-warn");
+    }
+  }
+
+  function toggleLivePause() {
+    state.livePaused = !state.livePaused;
+    if (!state.livePaused && state.pendingLiveTraces.length > 0) {
+      const filter = els.filterUri.value.trim().toLowerCase();
+      const merged = [...state.pendingLiveTraces, ...state.traces];
+      const seen = new Set();
+      const deduped = [];
+      for (const t of merged) {
+        if (seen.has(t.id)) continue;
+        seen.add(t.id);
+        if (!filter || t.uri.toLowerCase().includes(filter)) {
+          deduped.push(t);
+        }
+        if (deduped.length >= 200) break;
+      }
+      const added = state.pendingLiveTraces.length;
+      state.pendingLiveTraces = [];
+      state.traces = deduped;
+      renderTraceList();
+      showToast(`Live stream resumed (+${added} traces)`);
+    } else {
+      showToast(state.livePaused ? "Live stream paused" : "Live stream resumed");
+    }
+    updatePauseButton();
+  }
+
+  // ---- Baseline Comparison ----
+
+  function makeBaselineSnapshot(detail) {
+    const queries = detail.queries || [];
+    const queryErrors = queries.reduce((acc, q) => acc + (q.error ? 1 : 0), 0);
+    return {
+      id: detail.summary.id,
+      method: detail.summary.method,
+      uri: detail.summary.uri,
+      duration_ns: detail.summary.duration_ns,
+      peak_memory_bytes: detail.summary.peak_memory_bytes,
+      total_calls: detail.analysis.total_calls,
+      total_queries: detail.analysis.total_queries || 0,
+      total_query_ns: detail.analysis.total_query_ns || 0,
+      n_plus_one_groups: detail.analysis.n_plus_one_groups || 0,
+      query_errors: queryErrors,
+    };
+  }
+
+  function updateBaselineUI() {
+    if (state.baseline) {
+      els.baselinePillText.textContent = `Baseline #${state.baseline.id}`;
+      els.baselinePill.title = `${state.baseline.method} ${state.baseline.uri} (${fmtMs(state.baseline.duration_ns)} ms)`;
+      els.baselinePill.classList.remove("hidden");
+    } else {
+      els.baselinePill.classList.add("hidden");
+    }
+
+    if (state.detail && state.baseline && state.baseline.id === state.detail.summary.id) {
+      els.btnPinBaseline.textContent = "Unpin Baseline";
+      els.btnPinBaseline.classList.add("btn-primary");
+    } else {
+      els.btnPinBaseline.textContent = "Pin Baseline";
+      els.btnPinBaseline.classList.remove("btn-primary");
+    }
+  }
+
+  function formatDeltaHtml(diff, unitFmt, baseVal, lowerIsBetter = true) {
+    if (diff === 0) {
+      return '<div class="kpi-delta neutral">±0 vs base</div>';
+    }
+    const sign = diff > 0 ? "+" : "-";
+    const absStr = unitFmt(Math.abs(diff));
+    const pct = baseVal > 0 ? ` (${sign}${((Math.abs(diff) * 100) / baseVal).toFixed(1)}%)` : "";
+    const isBetter = lowerIsBetter ? diff < 0 : diff > 0;
+    const cls = isBetter ? "better" : "worse";
+    return `<div class="kpi-delta ${cls}">${sign}${absStr}${pct}</div>`;
+  }
+
+  // ---- Sidebar Trace List & Quick Filters ----
+
+  function computeSlowThresholdNs(list) {
+    if (list.length === 0) return 50_000_000;
+    const durs = list.map((t) => t.duration_ns || 0).sort((a, b) => a - b);
+    const median = durs[Math.floor(durs.length / 2)];
+    return Math.max(10_000_000, median * 2);
+  }
+
+  function getFilteredTraces() {
+    const list = state.traces;
+    const slowThr = computeSlowThresholdNs(list);
+    if (state.quickFilter === "n1") {
+      return list.filter((t) => (t.n_plus_one_count || 0) > 0);
+    }
+    if (state.quickFilter === "sql") {
+      return list.filter((t) => (t.query_count || 0) > 0);
+    }
+    if (state.quickFilter === "slow") {
+      return list.filter((t) => (t.duration_ns || 0) >= slowThr);
+    }
+    if (state.quickFilter === "incomplete") {
+      return list.filter((t) => Boolean(t.incomplete));
+    }
+    return list;
+  }
+
+  function updateQuickFilterCounts() {
+    const list = state.traces;
+    const slowThr = computeSlowThresholdNs(list);
+    const counts = {
+      all: list.length,
+      n1: list.filter((t) => (t.n_plus_one_count || 0) > 0).length,
+      sql: list.filter((t) => (t.query_count || 0) > 0).length,
+      slow: list.filter((t) => (t.duration_ns || 0) >= slowThr).length,
+      incomplete: list.filter((t) => Boolean(t.incomplete)).length,
+    };
+    const labels = {
+      all: "All",
+      n1: "N+1",
+      sql: "SQL",
+      slow: "Slow",
+      incomplete: "Incomplete",
+    };
+    els.quickFilters.querySelectorAll(".chip").forEach((btn) => {
+      const k = btn.dataset.qfilter;
+      const c = counts[k] || 0;
+      btn.textContent = k === "all" || c === 0 ? labels[k] : `${labels[k]} (${c})`;
+      btn.classList.toggle("active", state.quickFilter === k);
+      if (k === "slow") {
+        btn.title = `Duration >= ${fmtMs(slowThr)} ms (max(10ms, 2x median))`;
+      }
+    });
   }
 
   async function fetchTraces() {
@@ -92,58 +494,229 @@
     state.listAbort = controller;
     const seq = ++state.listSeq;
 
-    const q = els.filterUri.value.trim();
-    const url = q ? `/api/traces?limit=100&uri=${encodeURIComponent(q)}` : "/api/traces?limit=100";
+    const uri = els.filterUri.value.trim();
+    const qs = new URLSearchParams({ limit: "100" });
+    if (uri) qs.set("uri", uri);
+
     try {
-      const resp = await fetch(url, { signal: controller.signal });
+      const resp = await fetch(`/api/traces?${qs.toString()}`, { signal: controller.signal });
+      if (seq !== state.listSeq) return;
       if (!resp.ok) return;
       const data = await resp.json();
       if (seq !== state.listSeq) return;
       state.traces = data.traces || [];
+      state.pendingLiveTraces = [];
+      updatePauseButton();
       renderTraceList();
       if (state.selectedId === null && state.traces.length > 0) {
         selectTrace(state.traces[0].id);
       }
     } catch (err) {
-      if (err && err.name === "AbortError") {
-        return;
-      }
-      console.error("Failed to fetch traces:", err);
+      if (err && err.name === "AbortError") return;
     }
   }
 
   function renderTraceList() {
-    els.reqCount.textContent = String(state.traces.length);
-    if (state.traces.length === 0) {
-      els.traceList.innerHTML = '<div class="empty-state">No traces yet</div>';
+    updateQuickFilterCounts();
+    const visible = getFilteredTraces();
+    els.reqCount.textContent =
+      visible.length === state.traces.length
+        ? String(state.traces.length)
+        : `${visible.length} / ${state.traces.length}`;
+
+    if (visible.length === 0) {
+      els.traceList.innerHTML =
+        state.traces.length === 0
+          ? '<div class="empty-state">No traces yet.</div>'
+          : '<div class="empty-state">No requests match this filter.</div>';
       return;
     }
 
-    els.traceList.innerHTML = state.traces
+    let maxDur = 1;
+    for (const t of visible) {
+      if (t.duration_ns > maxDur) maxDur = t.duration_ns;
+    }
+
+    els.traceList.innerHTML = visible
       .map((t) => {
         const active = t.id === state.selectedId ? " active" : "";
         const warn = t.incomplete ? ' <span class="badge badge-warn">incomplete</span>' : "";
         const sqlTag = t.query_count > 0 ? ` · ${t.query_count} SQL` : "";
         const n1Badge = t.n_plus_one_count > 0 ? ' <span class="badge badge-err">N+1</span>' : "";
+        const baseBadge =
+          state.baseline && state.baseline.id === t.id
+            ? ' <span class="badge badge-accent">base</span>'
+            : "";
+        const pctNum = clamp((t.duration_ns * 100) / maxDur, 2, 100);
+        const barCls =
+          t.n_plus_one_count > 0 || pctNum >= 85
+            ? "trace-dur-bar err"
+            : pctNum >= 55
+              ? "trace-dur-bar warn"
+              : "trace-dur-bar";
+
         return `
           <div class="trace-item${active}" data-id="${t.id}">
             <div class="trace-row-top">
               <span class="method-tag">${esc(t.method)}</span>
               <span class="uri-text" title="${esc(t.uri)}">${esc(t.uri)}</span>
+              ${baseBadge}
             </div>
             <div class="trace-row-sub">
               <span>${fmtMs(t.duration_ns)} ms · ${fmtMem(t.peak_memory_bytes)}${sqlTag}</span>
               <span>${t.total_calls} calls${n1Badge}${warn}</span>
             </div>
+            <div class="${barCls}" style="width:${pctNum.toFixed(1)}%"></div>
           </div>`;
       })
       .join("");
+  }
+
+  // ---- Geometry Precomputation (Chronological + Left-Heavy Aggregated Flame) ----
+
+  function buildAggregatedFlame(detail) {
+    const virtualRoot = {
+      id: -1,
+      childrenMap: new Map(),
+      children: [],
+    };
+    let nextId = 1;
+    const allAgg = [];
+    const byId = new Map();
+
+    // Iterative traversal to safely merge even deep recursive stacks.
+    const stack = [];
+    const roots = detail.root_nodes || [];
+    for (let i = roots.length - 1; i >= 0; i--) {
+      stack.push({ origId: roots[i], parentAgg: virtualRoot, depth: 0 });
+    }
+
+    while (stack.length > 0) {
+      const { origId, parentAgg, depth } = stack.pop();
+      const orig = state.nodesById.get(origId);
+      if (!orig) continue;
+
+      let agg = parentAgg.childrenMap.get(orig.symbol_id);
+      if (!agg) {
+        agg = {
+          id: nextId++,
+          symbol_id: orig.symbol_id,
+          depth,
+          parentId: parentAgg.id === -1 ? null : parentAgg.id,
+          totalWallNs: 0,
+          totalActiveNs: 0,
+          totalSelfNs: 0,
+          callCount: 0,
+          flags: 0,
+          unclosed: false,
+          childrenMap: new Map(),
+          children: [],
+          startNs: 0,
+          endNs: 0,
+        };
+        parentAgg.childrenMap.set(orig.symbol_id, agg);
+        parentAgg.children.push(agg);
+        allAgg.push(agg);
+        byId.set(agg.id, agg);
+      }
+
+      agg.totalWallNs += Math.max(0, orig.wall_ns || 0);
+      agg.totalActiveNs += Math.max(0, orig.active_ns || 0);
+      agg.totalSelfNs += Math.max(0, orig.observed_self_ns || 0);
+      agg.callCount += 1;
+      agg.flags |= orig.flags || 0;
+      if (orig.unclosed) agg.unclosed = true;
+
+      if (orig.children && orig.children.length > 0) {
+        for (let i = orig.children.length - 1; i >= 0; i--) {
+          stack.push({ origId: orig.children[i], parentAgg: agg, depth: depth + 1 });
+        }
+      }
+    }
+
+    // Left-heavy sort (descending by totalWallNs) & assign deterministic horizontal positions.
+    let maxDepth = 0;
+    let maxSelf = 1;
+    virtualRoot.children.sort((a, b) => b.totalWallNs - a.totalWallNs);
+
+    let rootCursor = 0;
+    const layoutStack = [];
+    for (const r of virtualRoot.children) {
+      const w = Math.max(1, r.totalWallNs);
+      r.startNs = rootCursor;
+      r.endNs = rootCursor + w;
+      rootCursor += w;
+      layoutStack.push(r);
+    }
+
+    while (layoutStack.length > 0) {
+      const cur = layoutStack.pop();
+      if (cur.depth > maxDepth) maxDepth = cur.depth;
+      if (cur.totalSelfNs > maxSelf) maxSelf = cur.totalSelfNs;
+      if (cur.children.length === 0) continue;
+
+      cur.children.sort((a, b) => b.totalWallNs - a.totalWallNs);
+      let childCursor = cur.startNs;
+      for (const ch of cur.children) {
+        const avail = Math.max(0, cur.endNs - childCursor);
+        const w = Math.min(avail, Math.max(1, ch.totalWallNs));
+        ch.startNs = childCursor;
+        ch.endNs = childCursor + w;
+        childCursor += w;
+        layoutStack.push(ch);
+      }
+    }
+
+    state.aggNodes = allAgg;
+    state.aggById = byId;
+    state.aggTotalNs = Math.max(1, rootCursor);
+    state.aggMaxDepth = maxDepth;
+    state.aggMaxSelfNs = maxSelf;
+  }
+
+  function precomputeTraceGeometry(detail) {
+    state.nodesById = new Map();
+    state.parentById = new Map();
+    let maxSelf = 1;
+    const fiberMaxDepth = new Map();
+
+    for (const n of detail.nodes) {
+      state.nodesById.set(n.id, n);
+      if (n.observed_self_ns > maxSelf) maxSelf = n.observed_self_ns;
+      const prevD = fiberMaxDepth.get(n.fiber_id);
+      if (prevD === undefined || n.depth > prevD) {
+        fiberMaxDepth.set(n.fiber_id, n.depth);
+      }
+      if (n.children) {
+        for (const cid of n.children) {
+          state.parentById.set(cid, n.id);
+        }
+      }
+    }
+
+    state.maxSelfNs = maxSelf;
+    const fids = Array.from(fiberMaxDepth.keys()).sort((a, b) => a - b);
+    if (fids.length === 0) {
+      fids.push(0);
+      fiberMaxDepth.set(0, 0);
+    }
+    state.fiberIds = fids;
+    state.fiberRowOffset = new Map();
+    let rows = 0;
+    for (const fid of fids) {
+      state.fiberRowOffset.set(fid, rows);
+      rows += (fiberMaxDepth.get(fid) || 0) + 2;
+    }
+    state.baseTotalRows = rows;
+
+    buildAggregatedFlame(detail);
   }
 
   async function selectTrace(id) {
     if (state.activeAbort) {
       state.activeAbort.abort();
     }
+    cancelZoomAnim();
     const controller = new AbortController();
     state.activeAbort = controller;
     const seq = ++state.requestSeq;
@@ -153,69 +726,93 @@
 
     try {
       const resp = await fetch(`/api/traces/${id}`, { signal: controller.signal });
-      if (seq !== state.requestSeq || state.selectedId !== id) {
-        return;
-      }
+      if (seq !== state.requestSeq || state.selectedId !== id) return;
       if (!resp.ok) {
         state.detail = null;
         state.nodesById.clear();
+        state.parentById.clear();
+        state.aggNodes = [];
+        state.aggById.clear();
         state.visibleTreeRows = [];
         els.emptyState.innerHTML = `<p>Trace #${esc(id)} could not be loaded (HTTP ${resp.status}).</p>`;
         renderDetail();
         return;
       }
       const detail = await resp.json();
-
-      // Guard against out-of-order responses if another request was selected while fetching.
-      if (seq !== state.requestSeq || state.selectedId !== id) {
-        return;
-      }
+      if (seq !== state.requestSeq || state.selectedId !== id) return;
 
       state.detail = detail;
-      state.nodesById = new Map(detail.nodes.map((n) => [n.id, n]));
+      precomputeTraceGeometry(detail);
       state.zoomStartNs = 0;
-      state.zoomEndNs = Math.max(1, detail.summary.duration_ns);
-      state.highlightedQueryIdx = null;
+      state.zoomEndNs = activeTotalDurNs();
+      state.selectedSpan = null;
+      state.hoveredRect = null;
+      state.hoverX = null;
+      state.rangeSelect = null;
       state.expandedNodes = new Set();
       state.visibleTreeRows = [];
+      state.highlightedTreeNodeId = null;
+      state.minimapCacheKey = "";
       state.dirtyTabs = { flame: true, database: true, hotspots: true, tree: true };
+
+      recomputeFlameSearch();
       renderDetail();
     } catch (err) {
-      if (err && err.name === "AbortError") {
-        return;
-      }
+      if (err && err.name === "AbortError") return;
       if (seq === state.requestSeq && state.selectedId === id) {
         state.detail = null;
         state.nodesById.clear();
+        state.parentById.clear();
+        state.aggNodes = [];
+        state.aggById.clear();
         state.visibleTreeRows = [];
         els.emptyState.innerHTML = `<p>Failed to load trace #${esc(id)}.</p>`;
         renderDetail();
       }
-      console.error("Failed to load trace detail:", err);
     }
   }
 
   function renderActiveTab() {
     if (!state.detail) return;
-    if (state.activeTab === "flame" && state.dirtyTabs.flame) {
-      state.dirtyTabs.flame = false;
-      renderFlameGraph();
-    } else if (state.activeTab === "database" && state.dirtyTabs.database) {
-      state.dirtyTabs.database = false;
-      renderDatabase();
-    } else if (state.activeTab === "hotspots" && state.dirtyTabs.hotspots) {
-      state.dirtyTabs.hotspots = false;
-      renderHotspots();
-    } else if (state.activeTab === "tree" && state.dirtyTabs.tree) {
-      state.dirtyTabs.tree = false;
-      rebuildVisibleTreeRows();
-      els.treeViewport.scrollTop = 0;
-      renderTreeViewport();
+    if (state.activeTab === "flame") {
+      if (state.dirtyTabs.flame) {
+        renderFlameGraph();
+        renderSpanInspector();
+        state.dirtyTabs.flame = false;
+      }
+    } else if (state.activeTab === "database") {
+      if (state.dirtyTabs.database) {
+        renderDatabase();
+        state.dirtyTabs.database = false;
+      }
+    } else if (state.activeTab === "hotspots") {
+      if (state.dirtyTabs.hotspots) {
+        renderHotspots();
+        state.dirtyTabs.hotspots = false;
+      }
+    } else if (state.activeTab === "tree") {
+      if (state.dirtyTabs.tree) {
+        rebuildVisibleTreeRows();
+        renderTreeViewport();
+        state.dirtyTabs.tree = false;
+      }
     }
+  }
+
+  function activateTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll(".tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tabName);
+    });
+    document.querySelectorAll(".tab-panel").forEach((p) => {
+      p.classList.toggle("active", p.id === `tab-${tabName}`);
+    });
+    renderActiveTab();
   }
 
   function renderDetail() {
     const d = state.detail;
+    updateBaselineUI();
     if (!d) {
       els.emptyState.classList.remove("hidden");
       els.traceView.classList.add("hidden");
@@ -271,25 +868,1077 @@
         ? `<span class="kpi-badges">${healthBadges.join(" ")}</span>`
         : '<span class="badge badge-ok">clean</span>';
 
+    const base = state.baseline && state.baseline.id !== s.id ? state.baseline : null;
+    const durDelta = base
+      ? formatDeltaHtml(s.duration_ns - base.duration_ns, (v) => `${fmtMs(v)} ms`, base.duration_ns)
+      : "";
+    const memDelta = base
+      ? formatDeltaHtml(
+          s.peak_memory_bytes - base.peak_memory_bytes,
+          (v) => fmtMem(v),
+          base.peak_memory_bytes
+        )
+      : "";
+    const callDelta = base
+      ? formatDeltaHtml(a.total_calls - base.total_calls, (v) => String(v), base.total_calls)
+      : "";
+    const sqlDelta = base
+      ? formatDeltaHtml(
+          (a.total_queries || 0) - base.total_queries,
+          (v) => `${v} SQL`,
+          base.total_queries
+        )
+      : "";
+    const healthDiff = base
+      ? (a.n_plus_one_groups || 0) + queryErrors - (base.n_plus_one_groups + base.query_errors)
+      : 0;
+    const healthDelta = base
+      ? formatDeltaHtml(healthDiff, (v) => `${v} issues`, base.n_plus_one_groups + base.query_errors)
+      : "";
+
     els.kpiStrip.innerHTML = [
-      ["Duration", `${fmtMs(s.duration_ns)} ms`],
-      ["Peak Memory", fmtMem(s.peak_memory_bytes)],
-      ["Calls", String(a.total_calls)],
-      ["SQL Queries", sqlKpi],
-      ["SQL Health", sqlHealthKpi],
-      ["Status", statusBadge],
+      ["Duration", `${fmtMs(s.duration_ns)} ms`, durDelta],
+      ["Peak Memory", fmtMem(s.peak_memory_bytes), memDelta],
+      ["Calls", String(a.total_calls), callDelta],
+      ["SQL Queries", sqlKpi, sqlDelta],
+      ["SQL Health", sqlHealthKpi, healthDelta],
+      ["Status", statusBadge, ""],
     ]
       .map(
-        ([k, v]) => `
+        ([k, v, delta]) => `
         <div class="kpi">
           <div class="kpi-label">${k}</div>
           <div class="kpi-value">${v}</div>
+          ${delta}
         </div>`
       )
       .join("");
 
     renderActiveTab();
   }
+
+  // ---- Flame Graph Search & Highlight ----
+
+  function mergeIntervalsTotalNs(intervals) {
+    if (intervals.length === 0) return 0;
+    const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
+    let total = 0;
+    let curStart = sorted[0][0];
+    let curEnd = sorted[0][1];
+    for (let i = 1; i < sorted.length; i++) {
+      const [s, e] = sorted[i];
+      if (s <= curEnd) {
+        if (e > curEnd) curEnd = e;
+      } else {
+        total += curEnd - curStart;
+        curStart = s;
+        curEnd = e;
+      }
+    }
+    total += curEnd - curStart;
+    return total;
+  }
+
+  function recomputeFlameSearch() {
+    state.searchMatchNodes.clear();
+    state.searchMatchQueries.clear();
+    state.searchMatchAgg.clear();
+    state.searchMatches = [];
+    state.searchSummaryText = "";
+    state.searchCursor = -1;
+
+    const q = state.searchQuery.trim().toLowerCase();
+    if (!q || !state.detail) {
+      els.flameSearchInfo.classList.add("hidden");
+      els.btnMatchPrev.classList.add("hidden");
+      els.btnMatchNext.classList.add("hidden");
+      return;
+    }
+
+    const d = state.detail;
+    const intervals = [];
+
+    if (state.viewMode === "flame") {
+      for (const agg of state.aggNodes) {
+        const sym = d.symbols[String(agg.symbol_id)];
+        const name = sym ? sym.name.toLowerCase() : "";
+        const file = sym ? sym.filename.toLowerCase() : "";
+        if (name.includes(q) || file.includes(q)) {
+          state.searchMatchAgg.add(agg.id);
+          state.searchMatches.push({
+            type: "agg",
+            aggId: agg.id,
+            startNs: agg.startNs,
+            endNs: agg.endNs,
+          });
+          intervals.push([agg.startNs, agg.endNs]);
+        }
+      }
+    } else {
+      for (const n of d.nodes) {
+        const sym = d.symbols[String(n.symbol_id)];
+        const name = sym ? sym.name.toLowerCase() : "";
+        const file = sym ? sym.filename.toLowerCase() : "";
+        if (name.includes(q) || file.includes(q)) {
+          state.searchMatchNodes.add(n.id);
+          const end = Math.max(n.end_ns, n.start_ns + 1);
+          state.searchMatches.push({ type: "php", nodeId: n.id, startNs: n.start_ns, endNs: end });
+          intervals.push([n.start_ns, end]);
+        }
+      }
+
+      const queries = d.queries || [];
+      for (let i = 0; i < queries.length; i++) {
+        const qr = queries[i];
+        const hay = `${qr.sql} ${qr.fingerprint || ""} ${qr.origin_file || ""} ${qr.origin_func || ""}`.toLowerCase();
+        if (hay.includes(q)) {
+          state.searchMatchQueries.add(i);
+          const end = qr.start_ns + Math.max(1, qr.duration_ns);
+          state.searchMatches.push({ type: "sql", queryIdx: i, startNs: qr.start_ns, endNs: end });
+          intervals.push([qr.start_ns, end]);
+        }
+      }
+    }
+
+    state.searchMatches.sort((a, b) => a.startNs - b.startNs);
+
+    const matchedNs = mergeIntervalsTotalNs(intervals);
+    const totalNs = activeTotalDurNs();
+    const pct = ((matchedNs * 100) / totalNs).toFixed(1);
+
+    if (state.searchMatches.length === 0) {
+      els.flameSearchInfo.textContent = "0 matches";
+      els.flameSearchInfo.classList.remove("hidden");
+      els.btnMatchPrev.classList.add("hidden");
+      els.btnMatchNext.classList.add("hidden");
+    } else {
+      state.searchSummaryText = `${fmtMs(matchedNs)} ms (${pct}%)`;
+      els.flameSearchInfo.textContent =
+        `${state.searchMatches.length} matches · ${state.searchSummaryText}`;
+      els.flameSearchInfo.classList.remove("hidden");
+      els.btnMatchPrev.classList.remove("hidden");
+      els.btnMatchNext.classList.remove("hidden");
+    }
+  }
+
+  function jumpToSearchMatch(delta) {
+    const list = state.searchMatches;
+    if (list.length === 0) return;
+    if (state.searchCursor === -1) {
+      state.searchCursor = delta >= 0 ? 0 : list.length - 1;
+    } else {
+      state.searchCursor = (state.searchCursor + delta + list.length) % list.length;
+    }
+    const m = list[state.searchCursor];
+    if (m.type === "php") {
+      state.selectedSpan = { type: "php", nodeId: m.nodeId };
+    } else if (m.type === "sql") {
+      state.selectedSpan = { type: "sql", queryIdx: m.queryIdx };
+    } else {
+      state.selectedSpan = { type: "agg", aggId: m.aggId };
+    }
+    state.rangeSelect = null;
+    const dur = Math.max(1, m.endNs - m.startNs);
+    const pad = Math.max(dur * 1.2, 20_000);
+    const total = activeTotalDurNs();
+    animateZoom(Math.max(0, m.startNs - pad), Math.min(total, m.endNs + pad));
+    renderSpanInspector();
+    els.flameSearchInfo.textContent =
+      `${state.searchCursor + 1}/${list.length} · ${state.searchSummaryText}`;
+  }
+
+  // ---- Smooth Zoom & Viewport Helpers ----
+
+  function cancelZoomAnim() {
+    if (state.zoomAnimRaf !== null) {
+      cancelAnimationFrame(state.zoomAnimRaf);
+      state.zoomAnimRaf = null;
+    }
+  }
+
+  function clampViewport(startNs, endNs) {
+    const total = activeTotalDurNs();
+    const minSpan = Math.min(total, 1_000);
+    const span = clamp(endNs - startNs, minSpan, total);
+    const s = clamp(startNs, 0, Math.max(0, total - span));
+    const e = Math.min(total, s + span);
+    return [s, Math.max(s + 1, e)];
+  }
+
+  function animateZoom(targetStart, targetEnd, durationMs = 140) {
+    cancelZoomAnim();
+    const [tStart, tEnd] = clampViewport(targetStart, targetEnd);
+    const s0 = state.zoomStartNs;
+    const e0 = state.zoomEndNs;
+    if (Math.abs(tStart - s0) < 1 && Math.abs(tEnd - e0) < 1) {
+      renderFlameGraph();
+      return;
+    }
+    const t0 = performance.now();
+    const step = (now) => {
+      const p = clamp((now - t0) / durationMs, 0, 1);
+      const ease = 1 - Math.pow(1 - p, 3);
+      state.zoomStartNs = s0 + (tStart - s0) * ease;
+      state.zoomEndNs = e0 + (tEnd - e0) * ease;
+      renderFlameGraph();
+      if (p < 1) {
+        state.zoomAnimRaf = requestAnimationFrame(step);
+      } else {
+        state.zoomAnimRaf = null;
+      }
+    };
+    state.zoomAnimRaf = requestAnimationFrame(step);
+  }
+
+  function scheduleFlameRender() {
+    if (state.flameRaf !== null) return;
+    state.flameRaf = requestAnimationFrame(() => {
+      state.flameRaf = null;
+      renderFlameGraph();
+    });
+  }
+
+  function zoomAroundFraction(frac, factor, animated = false) {
+    const total = activeTotalDurNs();
+    const curStart = state.zoomStartNs;
+    const curEnd = state.zoomEndNs;
+    const curSpan = Math.max(1, curEnd - curStart);
+    const anchorNs = curStart + frac * curSpan;
+    const minSpan = Math.min(total, 1_000);
+    const nextSpan = clamp(curSpan * factor, minSpan, total);
+    let nextStart = anchorNs - frac * nextSpan;
+    let nextEnd = nextStart + nextSpan;
+    if (nextStart < 0) {
+      nextStart = 0;
+      nextEnd = nextSpan;
+    }
+    if (nextEnd > total) {
+      nextEnd = total;
+      nextStart = Math.max(0, total - nextSpan);
+    }
+    if (animated) {
+      animateZoom(nextStart, nextEnd, 110);
+    } else {
+      cancelZoomAnim();
+      state.zoomStartNs = nextStart;
+      state.zoomEndNs = nextEnd;
+      scheduleFlameRender();
+    }
+  }
+
+  function panByFraction(deltaFrac, animated = false) {
+    const total = activeTotalDurNs();
+    const span = Math.max(1, state.zoomEndNs - state.zoomStartNs);
+    const nextStart = clamp(state.zoomStartNs + deltaFrac * span, 0, Math.max(0, total - span));
+    const nextEnd = Math.min(total, nextStart + span);
+    if (animated) {
+      animateZoom(nextStart, nextEnd, 100);
+    } else {
+      cancelZoomAnim();
+      state.zoomStartNs = nextStart;
+      state.zoomEndNs = nextEnd;
+      scheduleFlameRender();
+    }
+  }
+
+  function focusSelectedOrRange() {
+    if (!state.detail) return;
+    const total = activeTotalDurNs();
+    if (state.rangeSelect && state.rangeSelect.endNs > state.rangeSelect.startNs) {
+      const { startNs, endNs } = state.rangeSelect;
+      state.rangeSelect = null;
+      animateZoom(startNs, endNs);
+      renderSpanInspector();
+      return;
+    }
+    if (!state.selectedSpan) return;
+    if (state.selectedSpan.type === "php") {
+      const n = state.nodesById.get(state.selectedSpan.nodeId);
+      if (!n) return;
+      const dur = Math.max(1, n.end_ns - n.start_ns);
+      const pad = dur * 0.04;
+      animateZoom(Math.max(0, n.start_ns - pad), Math.min(total, n.end_ns + pad));
+    } else if (state.selectedSpan.type === "sql") {
+      const q = (state.detail.queries || [])[state.selectedSpan.queryIdx];
+      if (!q) return;
+      const dur = Math.max(1, q.duration_ns);
+      const pad = Math.max(dur * 2, 20_000);
+      animateZoom(Math.max(0, q.start_ns - pad), Math.min(total, q.start_ns + dur + pad));
+    } else if (state.selectedSpan.type === "agg") {
+      const a = state.aggById.get(state.selectedSpan.aggId);
+      if (!a) return;
+      const dur = Math.max(1, a.endNs - a.startNs);
+      const pad = dur * 0.03;
+      animateZoom(Math.max(0, a.startNs - pad), Math.min(total, a.endNs + pad));
+    }
+  }
+
+  function resetZoom(animated = true) {
+    if (!state.detail) return;
+    state.rangeSelect = null;
+    if (animated) {
+      animateZoom(0, activeTotalDurNs());
+    } else {
+      cancelZoomAnim();
+      state.zoomStartNs = 0;
+      state.zoomEndNs = activeTotalDurNs();
+      renderFlameGraph();
+    }
+    renderSpanInspector();
+  }
+
+  // ---- Minimap Overview ----
+
+  function buildMinimapCache(width, height, dpr) {
+    const d = state.detail;
+    const totalDur = activeTotalDurNs();
+    const key = `${d.summary.id}:${state.viewMode}:${state.colorMode}:${width}:${dpr}`;
+    if (state.minimapCache && state.minimapCacheKey === key) {
+      return state.minimapCache;
+    }
+
+    const off = document.createElement("canvas");
+    off.width = Math.floor(width * dpr);
+    off.height = Math.floor(height * dpr);
+    const ctx = off.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    ctx.fillStyle = "#12151e";
+    ctx.fillRect(0, 0, width, height);
+
+    const padX = FLAME_PAD_X;
+    const plotW = Math.max(1, width - padX * 2);
+
+    if (state.viewMode === "flame") {
+      const maxRows = Math.max(1, state.aggMaxDepth + 1);
+      const rowStep = clamp((height - 4) / maxRows, 1.5, 4.5);
+      const rowLastX = new Map();
+      for (const a of state.aggNodes) {
+        const y = 2 + a.depth * rowStep;
+        if (y >= height - 2) continue;
+        const x0 = padX + (a.startNs / totalDur) * plotW;
+        const x1 = padX + (a.endNs / totalDur) * plotW;
+        const w = Math.max(1, x1 - x0);
+        const last = rowLastX.get(a.depth) ?? -999;
+        if (w < 1.5 && x0 < last) continue;
+        rowLastX.set(a.depth, x0 + w);
+        const sym = d.symbols[String(a.symbol_id)];
+        ctx.fillStyle = colorForMetrics(a.totalSelfNs, state.aggMaxSelfNs, a.flags, a.unclosed, sym);
+        ctx.fillRect(x0, y, w, Math.max(1, rowStep - 0.5));
+      }
+    } else {
+      const queries = d.queries || [];
+      const sqlStripH = queries.length > 0 ? 8 : 0;
+      const phpAreaH = height - 4 - sqlStripH;
+      const maxRows = Math.max(1, state.baseTotalRows);
+      const rowStep = clamp(phpAreaH / maxRows, 1.5, 4.5);
+
+      const rowLastX = new Map();
+      for (const n of d.nodes) {
+        const row = (state.fiberRowOffset.get(n.fiber_id) || 0) + n.depth;
+        const y = 2 + row * rowStep;
+        if (y >= phpAreaH + 2) continue;
+        const x0 = padX + (n.start_ns / totalDur) * plotW;
+        const x1 = padX + (Math.max(n.end_ns, n.start_ns + 1) / totalDur) * plotW;
+        const w = Math.max(1, x1 - x0);
+        const last = rowLastX.get(row) ?? -999;
+        if (w < 1.5 && x0 < last) continue;
+        rowLastX.set(row, x0 + w);
+        const sym = d.symbols[String(n.symbol_id)];
+        ctx.fillStyle = colorForMetrics(n.observed_self_ns, state.maxSelfNs, n.flags, n.unclosed, sym);
+        ctx.fillRect(x0, y, w, Math.max(1, rowStep - 0.5));
+      }
+
+      if (queries.length > 0) {
+        const ySql = height - sqlStripH + 1;
+        for (const q of queries) {
+          const x0 = padX + (q.start_ns / totalDur) * plotW;
+          const x1 = padX + ((q.start_ns + Math.max(1, q.duration_ns)) / totalDur) * plotW;
+          ctx.fillStyle = q.error ? "#ef4444" : "#14b8a6";
+          ctx.fillRect(x0, ySql, Math.max(1.5, x1 - x0), 5);
+        }
+      }
+    }
+
+    state.minimapCache = off;
+    state.minimapCacheKey = key;
+    return off;
+  }
+
+  function renderMinimap() {
+    const d = state.detail;
+    if (!d) return;
+    const mm = els.minimap;
+    const width = Math.max(400, mm.parentElement.clientWidth - 2);
+    const height = MINIMAP_H;
+    const dpr = window.devicePixelRatio || 1;
+
+    if (mm.width !== Math.floor(width * dpr) || mm.height !== Math.floor(height * dpr)) {
+      mm.width = Math.floor(width * dpr);
+      mm.height = Math.floor(height * dpr);
+      mm.style.width = `${width}px`;
+      mm.style.height = `${height}px`;
+    }
+
+    const cache = buildMinimapCache(width, height, dpr);
+    const ctx = mm.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.drawImage(cache, 0, 0, width, height);
+
+    const padX = FLAME_PAD_X;
+    const plotW = Math.max(1, width - padX * 2);
+    const totalDur = activeTotalDurNs();
+    const rawX0 = padX + clamp(state.zoomStartNs / totalDur, 0, 1) * plotW;
+    const rawX1 = padX + clamp(state.zoomEndNs / totalDur, 0, 1) * plotW;
+    const bw = Math.min(plotW, Math.max(10, rawX1 - rawX0));
+    const rightEdge = Math.min(padX + plotW, rawX0 + bw);
+    const bx0 = rightEdge - bw;
+
+    ctx.fillStyle = "rgba(9, 11, 16, 0.62)";
+    if (bx0 > 0) ctx.fillRect(0, 0, bx0, height);
+    if (rightEdge < width) ctx.fillRect(rightEdge, 0, width - rightEdge, height);
+
+    ctx.fillStyle = "rgba(59, 130, 246, 0.14)";
+    ctx.fillRect(bx0, 1, bw, height - 2);
+    ctx.strokeStyle = "#60a5fa";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(bx0 + 0.5, 1, bw - 1, height - 2);
+
+    ctx.fillStyle = "#93c5fd";
+    ctx.fillRect(bx0 - 1.5, 9, 3, height - 18);
+    ctx.fillRect(rightEdge - 1.5, 9, 3, height - 18);
+  }
+
+  // ---- Main Flame Graph Canvas (Scene Cache + Fast Overlay) ----
+
+  function renderFlameOverlay() {
+    const canvas = els.canvas;
+    if (!state.sceneCache || !state.detail) return;
+    const dpr = window.devicePixelRatio || 1;
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, state.sceneW, state.sceneH);
+    ctx.drawImage(state.sceneCache, 0, 0, state.sceneW, state.sceneH);
+
+    const viewStart = state.zoomStartNs;
+    const viewEnd = Math.max(viewStart + 1, state.zoomEndNs);
+    const viewSpan = viewEnd - viewStart;
+    const plotW = Math.max(1, state.sceneW - FLAME_PAD_X * 2);
+
+    if (state.rangeSelect && state.rangeSelect.endNs > state.rangeSelect.startNs) {
+      const rx0 = FLAME_PAD_X + clamp((state.rangeSelect.startNs - viewStart) / viewSpan, 0, 1) * plotW;
+      const rx1 = FLAME_PAD_X + clamp((state.rangeSelect.endNs - viewStart) / viewSpan, 0, 1) * plotW;
+      const rw = Math.max(2, rx1 - rx0);
+      ctx.fillStyle = "rgba(56, 189, 248, 0.18)";
+      ctx.fillRect(rx0, 20, rw, state.sceneH - 20);
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(rx0 + 0.5, 20);
+      ctx.lineTo(rx0 + 0.5, state.sceneH);
+      ctx.moveTo(rx0 + rw - 0.5, 20);
+      ctx.lineTo(rx0 + rw - 0.5, state.sceneH);
+      ctx.stroke();
+
+      const deltaText = `Δ ${fmtMs(state.rangeSelect.endNs - state.rangeSelect.startNs)} ms`;
+      ctx.font = "11px ui-monospace, monospace";
+      const tw = ctx.measureText(deltaText).width + 12;
+      const lx = clamp(rx0 + rw / 2 - tw / 2, 4, state.sceneW - tw - 4);
+      ctx.fillStyle = "#0369a1";
+      ctx.fillRect(lx, 2, tw, 17);
+      ctx.fillStyle = "#f0f9ff";
+      ctx.fillText(deltaText, lx + 6, 14);
+    }
+
+    if (state.hoveredRect) {
+      const r = state.hoveredRect;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeStyle = "#f8fafc";
+      ctx.lineWidth = 1.3;
+      ctx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(0, r.w - 1), r.h - 1);
+    }
+
+    if (state.hoverX !== null && state.hoverX >= FLAME_PAD_X && state.hoverX <= FLAME_PAD_X + plotW) {
+      const x = Math.round(state.hoverX) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.48)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(x, 20);
+      ctx.lineTo(x, state.sceneH);
+      ctx.stroke();
+      ctx.restore();
+
+      const frac = clamp((state.hoverX - FLAME_PAD_X) / plotW, 0, 1);
+      const tsNs = viewStart + frac * viewSpan;
+      const label =
+        state.viewMode === "flame"
+          ? `${((tsNs * 100) / activeTotalDurNs()).toFixed(1)}% · ${fmtMs(tsNs)} ms`
+          : `${fmtMs(tsNs)} ms`;
+      ctx.font = "11px ui-monospace, monospace";
+      const pillW = ctx.measureText(label).width + 12;
+      const pillX = clamp(state.hoverX - pillW / 2, 2, state.sceneW - pillW - 2);
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(pillX, 2, pillW, 17);
+      ctx.strokeStyle = "#475569";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(pillX + 0.5, 2.5, pillW - 1, 16);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillText(label, pillX + 6, 14);
+    }
+  }
+
+  function renderFlameGraph() {
+    const d = state.detail;
+    if (!d) return;
+
+    renderMinimap();
+
+    const canvas = els.canvas;
+    const parentWidth = Math.max(400, els.flameWrap.clientWidth - 2);
+    const dpr = window.devicePixelRatio || 1;
+    const rowH = FLAME_ROW_H;
+    const padTop = FLAME_PAD_TOP;
+    const padX = FLAME_PAD_X;
+
+    const viewStart = state.zoomStartNs;
+    const viewEnd = Math.max(viewStart + 1, state.zoomEndNs);
+    const viewSpan = viewEnd - viewStart;
+    const plotW = Math.max(1, parentWidth - padX * 2);
+
+    let totalRows = 1;
+    const queries = d.queries || [];
+    const sqlPlaced = [];
+    const sqlRow = state.baseTotalRows;
+
+    if (state.viewMode === "flame") {
+      totalRows = Math.max(2, state.aggMaxDepth + 2);
+    } else {
+      totalRows = state.baseTotalRows;
+      if (queries.length > 0) {
+        const laneEnds = [];
+        const maxSqlLanes = 6;
+        for (let idx = 0; idx < queries.length; idx++) {
+          const q = queries[idx];
+          const qEnd = Math.max(q.start_ns + q.duration_ns, q.start_ns + 1);
+          if (qEnd < viewStart || q.start_ns > viewEnd) continue;
+
+          const x0 = padX + Math.max(0, (q.start_ns - viewStart) / viewSpan) * plotW;
+          const x1 = padX + Math.min(1, (qEnd - viewStart) / viewSpan) * plotW;
+          const w = Math.max(2.5, x1 - x0);
+
+          let lane = -1;
+          for (let l = 0; l < laneEnds.length; l++) {
+            if (laneEnds[l] <= x0 - 1) {
+              lane = l;
+              break;
+            }
+          }
+          if (lane === -1) {
+            if (laneEnds.length < maxSqlLanes) {
+              lane = laneEnds.length;
+              laneEnds.push(0);
+            } else {
+              lane = 0;
+              for (let l = 1; l < laneEnds.length; l++) {
+                if (laneEnds[l] < laneEnds[lane]) lane = l;
+              }
+            }
+          }
+          laneEnds[lane] = x0 + w;
+          sqlPlaced.push({ idx, q, x0, w, lane });
+        }
+        totalRows += 1 + Math.max(1, laneEnds.length);
+      }
+    }
+
+    const cssHeight = Math.max(260, padTop + totalRows * rowH + 20);
+    if (canvas.width !== Math.floor(parentWidth * dpr) || canvas.height !== Math.floor(cssHeight * dpr)) {
+      canvas.width = Math.floor(parentWidth * dpr);
+      canvas.height = Math.floor(cssHeight * dpr);
+      canvas.style.width = `${parentWidth}px`;
+      canvas.style.height = `${cssHeight}px`;
+    }
+
+    if (!state.sceneCache) {
+      state.sceneCache = document.createElement("canvas");
+    }
+    state.sceneCache.width = Math.floor(parentWidth * dpr);
+    state.sceneCache.height = Math.floor(cssHeight * dpr);
+    state.sceneW = parentWidth;
+    state.sceneH = cssHeight;
+
+    const ctx = state.sceneCache.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, parentWidth, cssHeight);
+
+    els.zoomInfo.textContent =
+      state.viewMode === "flame"
+        ? `Left-Heavy · ${fmtMs(viewSpan)} ms (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`
+        : `${fmtMs(viewStart)} - ${fmtMs(viewEnd)} ms (${fmtMs(viewSpan)} ms)`;
+
+    // Time grid & ruler ticks
+    ctx.fillStyle = "#8b95ab";
+    ctx.font = "11.5px ui-monospace, monospace";
+    const ticks = Math.max(4, Math.min(10, Math.floor(plotW / 150)));
+    for (let i = 0; i <= ticks; i++) {
+      const frac = i / ticks;
+      const x = padX + frac * plotW;
+      const ts = viewStart + frac * viewSpan;
+      ctx.strokeStyle = "rgba(139, 149, 171, 0.14)";
+      ctx.beginPath();
+      ctx.moveTo(x, 20);
+      ctx.lineTo(x, cssHeight);
+      ctx.stroke();
+      const tickLabel =
+        state.viewMode === "flame"
+          ? `${((ts * 100) / activeTotalDurNs()).toFixed(0)}%`
+          : `${fmtMs(ts)}ms`;
+      ctx.fillText(tickLabel, Math.min(parentWidth - 68, x + 3), 15);
+    }
+
+    state.rects = [];
+    const hasSearch = state.searchQuery.trim().length > 0;
+    const h = rowH - 3;
+
+    if (state.viewMode === "flame") {
+      const selectedAggId =
+        state.selectedSpan && state.selectedSpan.type === "agg" ? state.selectedSpan.aggId : null;
+      const totalAgg = activeTotalDurNs();
+
+      ctx.font = "12px ui-monospace, monospace";
+      const rowLastSubPx = new Map();
+
+      for (const agg of state.aggNodes) {
+        if (agg.endNs < viewStart || agg.startNs > viewEnd) continue;
+        const x0 = padX + Math.max(0, (agg.startNs - viewStart) / viewSpan) * plotW;
+        const x1 = padX + Math.min(1, (agg.endNs - viewStart) / viewSpan) * plotW;
+        const rawW = x1 - x0;
+        const w = Math.max(1.5, rawW);
+        const y = padTop + agg.depth * rowH;
+
+        const isSelected = selectedAggId === agg.id;
+        const isMatch = hasSearch && state.searchMatchAgg.has(agg.id);
+
+        if (rawW < 0.65 && !isSelected && !isMatch) {
+          const lastX = rowLastSubPx.get(agg.depth) ?? -999;
+          if (x0 < lastX + 1.0) continue;
+          rowLastSubPx.set(agg.depth, x0);
+        }
+
+        const sym = d.symbols[String(agg.symbol_id)] || { name: "<unknown>", filename: "", line: 0 };
+        const dim = (hasSearch && !isMatch) || (!hasSearch && state.selectedSpan && !isSelected);
+
+        ctx.globalAlpha = dim ? 0.34 : 1.0;
+        ctx.fillStyle = isMatch
+          ? "#d97706"
+          : colorForMetrics(agg.totalSelfNs, state.aggMaxSelfNs, agg.flags, agg.unclosed, sym);
+        ctx.fillRect(x0, y, w, h);
+
+        if (w >= 2.5 || isSelected || isMatch) {
+          ctx.strokeStyle = isSelected
+            ? "#f8fafc"
+            : isMatch
+              ? "#fde047"
+              : "rgba(15, 17, 23, 0.72)";
+          ctx.lineWidth = isSelected ? 2 : 1;
+          ctx.strokeRect(x0 + 0.5, y + 0.5, Math.max(0, w - 1), h - 1);
+        }
+
+        if (w >= 36) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x0 + 4, y, w - 8, h);
+          ctx.clip();
+          ctx.fillStyle = "#f8fafc";
+          const pct = ((agg.totalWallNs * 100) / totalAgg).toFixed(1);
+          const suffix = `(${fmtMs(agg.totalWallNs)}ms · ${pct}%${agg.callCount > 1 ? ` · x${agg.callCount}` : ""})`;
+          const label = formatSpanLabel(ctx, sym.name, suffix, w - 10);
+          ctx.fillText(label, x0 + 5, y + 16);
+          ctx.restore();
+        }
+
+        state.rects.push({ x: x0, y, w, h, agg, sym });
+      }
+      ctx.globalAlpha = 1.0;
+      renderFlameOverlay();
+      return;
+    }
+
+    // ---- Chronological Timeline Mode ----
+
+    if (d.analysis.unobserved_tail_ns > 0 && d.analysis.last_observed_ns < viewEnd) {
+      const x0 = padX + Math.max(0, (d.analysis.last_observed_ns - viewStart) / viewSpan) * plotW;
+      ctx.fillStyle = "rgba(245, 158, 11, 0.08)";
+      ctx.fillRect(x0, padTop, padX + plotW - x0, cssHeight - padTop);
+    }
+
+    for (const fid of state.fiberIds) {
+      if (state.fiberIds.length > 1) {
+        const yHdr = padTop + state.fiberRowOffset.get(fid) * rowH - 4;
+        ctx.fillStyle = "#8b95ab";
+        ctx.font = "11px ui-monospace, monospace";
+        ctx.fillText(fid === 0 ? "Main Fiber" : `Fiber #${fid}`, padX, yHdr);
+      }
+    }
+
+    const selectedPhpId =
+      state.selectedSpan && state.selectedSpan.type === "php" ? state.selectedSpan.nodeId : null;
+    const selectedSqlIdx =
+      state.selectedSpan && state.selectedSpan.type === "sql" ? state.selectedSpan.queryIdx : null;
+
+    ctx.font = "12px ui-monospace, monospace";
+    const rowLastSubPx = new Map();
+
+    for (const n of d.nodes) {
+      const nEnd = Math.max(n.end_ns, n.start_ns + 1);
+      if (nEnd < viewStart || n.start_ns > viewEnd) continue;
+
+      const x0 = padX + Math.max(0, (n.start_ns - viewStart) / viewSpan) * plotW;
+      const x1 = padX + Math.min(1, (nEnd - viewStart) / viewSpan) * plotW;
+      const rawW = x1 - x0;
+      const w = Math.max(1.5, rawW);
+      const rowKey = (state.fiberRowOffset.get(n.fiber_id) || 0) + n.depth;
+      const y = padTop + rowKey * rowH;
+
+      const isSelected = selectedPhpId === n.id;
+      const isMatch = hasSearch && state.searchMatchNodes.has(n.id);
+
+      if (rawW < 0.65 && !isSelected && !isMatch) {
+        const lastX = rowLastSubPx.get(rowKey) ?? -999;
+        if (x0 < lastX + 1.0) continue;
+        rowLastSubPx.set(rowKey, x0);
+      }
+
+      const sym = d.symbols[String(n.symbol_id)] || { name: "<unknown>", filename: "", line: 0 };
+      const dim = (hasSearch && !isMatch) || (!hasSearch && state.selectedSpan && !isSelected);
+
+      ctx.globalAlpha = dim ? 0.34 : 1.0;
+      ctx.fillStyle = isMatch
+        ? "#d97706"
+        : colorForMetrics(n.observed_self_ns, state.maxSelfNs, n.flags, n.unclosed, sym);
+      ctx.fillRect(x0, y, w, h);
+
+      if (w >= 2.5 || isSelected || isMatch) {
+        ctx.strokeStyle = isSelected
+          ? "#f8fafc"
+          : isMatch
+            ? "#fde047"
+            : "rgba(15, 17, 23, 0.72)";
+        ctx.lineWidth = isSelected ? 2 : 1;
+        ctx.strokeRect(x0 + 0.5, y + 0.5, Math.max(0, w - 1), h - 1);
+      }
+
+      if (w >= 36) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x0 + 4, y, w - 8, h);
+        ctx.clip();
+        ctx.fillStyle = "#f8fafc";
+        const label = formatSpanLabel(ctx, sym.name, `(${fmtMs(n.wall_ns)}ms)`, w - 10);
+        ctx.fillText(label, x0 + 5, y + 16);
+        ctx.restore();
+      }
+
+      state.rects.push({ x: x0, y, w, h, node: n, sym });
+    }
+    ctx.globalAlpha = 1.0;
+
+    if (queries.length > 0) {
+      const ySqlHdr = padTop + sqlRow * rowH + 10;
+      ctx.fillStyle = "#5eead4";
+      ctx.font = "11px ui-monospace, monospace";
+      ctx.fillText(`SQL Queries (${queries.length})`, padX, ySqlHdr);
+
+      ctx.font = "12px ui-monospace, monospace";
+      for (const item of sqlPlaced) {
+        const { idx, q, x0, w, lane } = item;
+        const ySql = padTop + (sqlRow + 1 + lane) * rowH;
+        const isSelected = selectedSqlIdx === idx;
+        const isMatch = hasSearch && state.searchMatchQueries.has(idx);
+        const dim = (hasSearch && !isMatch) || (!hasSearch && state.selectedSpan && !isSelected);
+
+        ctx.globalAlpha = dim ? 0.34 : 1.0;
+        ctx.fillStyle = q.error ? "#991b1b" : isMatch ? "#d97706" : "#0f766e";
+        ctx.fillRect(x0, ySql, w, h);
+        ctx.strokeStyle = isSelected
+          ? "#f8fafc"
+          : isMatch
+            ? "#fde047"
+            : "rgba(15, 17, 23, 0.72)";
+        ctx.lineWidth = isSelected ? 2 : 1;
+        ctx.strokeRect(x0 + 0.5, ySql + 0.5, Math.max(0, w - 1), h - 1);
+
+        if (w >= 48) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x0 + 4, ySql, w - 8, h);
+          ctx.clip();
+          ctx.fillStyle = "#f0fdfa";
+          ctx.fillText(`SQL: ${q.sql}`, x0 + 5, ySql + 16);
+          ctx.restore();
+        }
+
+        state.rects.push({ x: x0, y: ySql, w, h, query: q, queryIdx: idx });
+      }
+      ctx.globalAlpha = 1.0;
+    }
+
+    renderFlameOverlay();
+  }
+
+  function findRectAt(mx, my) {
+    for (let i = state.rects.length - 1; i >= 0; i--) {
+      const r = state.rects[i];
+      if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) {
+        return r;
+      }
+    }
+    return null;
+  }
+
+  // ---- Breadcrumbs & Bottom Span Inspector ----
+
+  function buildPhpBreadcrumbHtml(nodeId) {
+    const d = state.detail;
+    const chain = [];
+    let cur = nodeId;
+    while (cur !== undefined && cur !== null) {
+      const n = state.nodesById.get(cur);
+      if (!n) break;
+      chain.push(n);
+      cur = state.parentById.get(cur);
+    }
+    chain.reverse();
+    if (chain.length <= 1) return "";
+    const parts = chain.map((n, idx) => {
+      const sym = d.symbols[String(n.symbol_id)];
+      const label = shortSymbolName(sym ? sym.name : "<unknown>");
+      if (idx === chain.length - 1) {
+        return `<span class="crumb-current">${esc(label)}</span>`;
+      }
+      return `<button class="crumb-btn" data-crumb-node="${n.id}" title="${esc(sym ? sym.name : "")}">${esc(label)}</button>`;
+    });
+    return `<div class="inspector-breadcrumbs">${parts.join('<span class="crumb-sep">&rsaquo;</span>')}</div>`;
+  }
+
+  function buildAggBreadcrumbHtml(aggId) {
+    const d = state.detail;
+    const chain = [];
+    let cur = aggId;
+    while (cur !== undefined && cur !== null) {
+      const a = state.aggById.get(cur);
+      if (!a) break;
+      chain.push(a);
+      cur = a.parentId;
+    }
+    chain.reverse();
+    if (chain.length <= 1) return "";
+    const parts = chain.map((a, idx) => {
+      const sym = d.symbols[String(a.symbol_id)];
+      const label = shortSymbolName(sym ? sym.name : "<unknown>");
+      if (idx === chain.length - 1) {
+        return `<span class="crumb-current">${esc(label)}</span>`;
+      }
+      return `<button class="crumb-btn" data-crumb-agg="${a.id}" title="${esc(sym ? sym.name : "")}">${esc(label)}</button>`;
+    });
+    return `<div class="inspector-breadcrumbs">${parts.join('<span class="crumb-sep">&rsaquo;</span>')}</div>`;
+  }
+
+  function findEnclosingPhpNodeForSql(q) {
+    const d = state.detail;
+    let best = null;
+    for (const n of d.nodes) {
+      if (n.start_ns <= q.start_ns && n.end_ns >= q.start_ns) {
+        if (!best || n.depth > best.depth) {
+          best = n;
+        }
+      }
+    }
+    return best;
+  }
+
+  function renderSpanInspector() {
+    const el = els.spanInspector;
+    const d = state.detail;
+    if (!d) {
+      el.classList.add("hidden");
+      return;
+    }
+
+    if (state.rangeSelect && state.rangeSelect.endNs > state.rangeSelect.startNs) {
+      const { startNs, endNs } = state.rangeSelect;
+      let callsIn = 0;
+      for (const n of d.nodes) {
+        if (n.end_ns >= startNs && n.start_ns <= endNs) callsIn++;
+      }
+      let sqlIn = 0;
+      let sqlNs = 0;
+      for (const q of d.queries || []) {
+        const qe = q.start_ns + Math.max(1, q.duration_ns);
+        if (qe >= startNs && q.start_ns <= endNs) {
+          sqlIn++;
+          sqlNs += q.duration_ns;
+        }
+      }
+
+      el.className = "span-inspector is-range";
+      el.innerHTML = `
+        <div class="inspector-top">
+          <div class="inspector-title">
+            <span class="badge badge-accent">Range Selection</span>
+            <span>${fmtMs(startNs)} ms &rarr; ${fmtMs(endNs)} ms (Δ ${fmtMs(endNs - startNs)} ms)</span>
+          </div>
+          <div class="inspector-actions">
+            <button class="btn btn-sm btn-primary" data-insp-act="zoom-range">Zoom to Range (F)</button>
+            <button class="btn btn-sm" data-insp-act="close">Clear</button>
+          </div>
+        </div>
+        <div class="inspector-meta">
+          <span>Overlapping PHP spans: <strong>${callsIn}</strong></span>
+          <span>SQL queries in range: <strong>${sqlIn}</strong> (${fmtMs(sqlNs)} ms)</span>
+        </div>`;
+      return;
+    }
+
+    if (!state.selectedSpan) {
+      el.classList.add("hidden");
+      return;
+    }
+
+    if (state.selectedSpan.type === "agg") {
+      const a = state.aggById.get(state.selectedSpan.aggId);
+      if (!a) {
+        el.classList.add("hidden");
+        return;
+      }
+      const sym = d.symbols[String(a.symbol_id)] || { name: "<unknown>", filename: "", line: 0 };
+      const loc = sym.filename ? `${sym.filename}:${sym.line}` : "(internal)";
+      const pct = ((a.totalWallNs * 100) / activeTotalDurNs()).toFixed(1);
+      const avgNs = a.totalWallNs / Math.max(1, a.callCount);
+
+      el.className = "span-inspector";
+      el.innerHTML = `
+        <div class="inspector-top">
+          <div class="inspector-title">
+            <span class="badge badge-accent">Aggregated ×${a.callCount}</span>
+            <span>${esc(sym.name)}</span>
+          </div>
+          <div class="inspector-actions">
+            <button class="btn btn-sm btn-primary" data-insp-act="zoom">Zoom (F)</button>
+            <button class="btn btn-sm" data-insp-act="find-in-timeline">Find in Timeline</button>
+            ${sym.filename ? '<button class="btn btn-sm" data-insp-act="copy-loc">Copy Path</button>' : ""}
+            <button class="btn btn-sm" data-insp-act="close">Close</button>
+          </div>
+        </div>
+        ${buildAggBreadcrumbHtml(a.id)}
+        <div class="inspector-meta">
+          <span>Origin: <strong>${esc(loc)}</strong></span>
+          <span>Total Wall: <strong>${fmtMs(a.totalWallNs)} ms (${pct}%)</strong></span>
+          <span>Total Obs Self: <strong>${fmtMs(a.totalSelfNs)} ms</strong></span>
+          <span>Avg/Call: <strong>${fmtMs(avgNs)} ms</strong></span>
+        </div>`;
+      return;
+    }
+
+    if (state.selectedSpan.type === "php") {
+      const n = state.nodesById.get(state.selectedSpan.nodeId);
+      if (!n) {
+        el.classList.add("hidden");
+        return;
+      }
+      const sym = d.symbols[String(n.symbol_id)] || { name: "<unknown>", filename: "", line: 0 };
+      const loc = sym.filename ? `${sym.filename}:${sym.line}` : "(internal)";
+      const badges = [];
+      if (n.fiber_id > 0) badges.push(`<span class="badge badge-accent">fiber=${n.fiber_id}</span>`);
+      if ((n.flags & 1) !== 0) badges.push('<span class="badge badge-muted">internal</span>');
+      if ((n.flags & 2) !== 0) badges.push('<span class="badge badge-err">unwound</span>');
+      if (n.unclosed) badges.push('<span class="badge badge-warn">unclosed</span>');
+
+      el.className = `span-inspector${(n.flags & 2) !== 0 ? " is-error" : ""}`;
+      el.innerHTML = `
+        <div class="inspector-top">
+          <div class="inspector-title">
+            <span>${esc(sym.name)}</span>
+            ${badges.join(" ")}
+          </div>
+          <div class="inspector-actions">
+            <button class="btn btn-sm btn-primary" data-insp-act="zoom">Zoom (F)</button>
+            <button class="btn btn-sm" data-insp-act="jump-tree">Call Tree</button>
+            ${sym.filename ? '<button class="btn btn-sm" data-insp-act="copy-loc">Copy Path</button>' : ""}
+            <button class="btn btn-sm" data-insp-act="close">Close</button>
+          </div>
+        </div>
+        ${buildPhpBreadcrumbHtml(n.id)}
+        <div class="inspector-meta">
+          <span>Origin: <strong>${esc(loc)}</strong></span>
+          <span>Start: <strong>${fmtMs(n.start_ns)} ms</strong></span>
+          <span>Wall: <strong>${fmtMs(n.wall_ns)} ms</strong></span>
+          <span>Active: <strong>${fmtMs(n.active_ns)} ms</strong></span>
+          <span>Obs Self: <strong>${fmtMs(n.observed_self_ns)} ms</strong></span>
+          ${n.suspended_ns > 0 ? `<span>Susp: <strong>${fmtMs(n.suspended_ns)} ms</strong></span>` : ""}
+          ${n.unobserved_ns > 0 ? `<span>Unobs: <strong>${fmtMs(n.unobserved_ns)} ms</strong></span>` : ""}
+        </div>`;
+      return;
+    }
+
+    if (state.selectedSpan.type === "sql") {
+      const q = (d.queries || [])[state.selectedSpan.queryIdx];
+      if (!q) {
+        el.classList.add("hidden");
+        return;
+      }
+      const loc = q.origin_file
+        ? `${q.origin_file}:${q.origin_line}` + (q.origin_func ? ` (${q.origin_func})` : "")
+        : "(unknown origin)";
+      const errBadge = q.error ? '<span class="badge badge-err">error</span>' : "";
+      const caller = findEnclosingPhpNodeForSql(q);
+      let sqlCrumbHtml = "";
+      if (caller) {
+        const chain = [];
+        let cur = caller.id;
+        while (cur !== undefined && cur !== null) {
+          const n = state.nodesById.get(cur);
+          if (!n) break;
+          chain.push(n);
+          cur = state.parentById.get(cur);
+        }
+        chain.reverse();
+        const parts = chain.map((n) => {
+          const sym = d.symbols[String(n.symbol_id)];
+          return `<button class="crumb-btn" data-crumb-node="${n.id}" title="${esc(sym ? sym.name : "")}">${esc(shortSymbolName(sym ? sym.name : "<unknown>"))}</button>`;
+        });
+        parts.push(`<span class="crumb-current">SQL #${state.selectedSpan.queryIdx + 1}</span>`);
+        sqlCrumbHtml = `<div class="inspector-breadcrumbs">${parts.join('<span class="crumb-sep">&rsaquo;</span>')}</div>`;
+      }
+
+      el.className = `span-inspector ${q.error ? "is-error" : "is-sql"}`;
+      el.innerHTML = `
+        <div class="inspector-top">
+          <div class="inspector-title">
+            <span class="badge badge-ok">SQL #${state.selectedSpan.queryIdx + 1} · ${esc(q.op)}</span>
+            ${errBadge}
+            <span class="muted">${esc(loc)}</span>
+          </div>
+          <div class="inspector-actions">
+            <button class="btn btn-sm btn-primary" data-insp-act="zoom">Zoom (F)</button>
+            <button class="btn btn-sm" data-insp-act="copy-sql">Copy SQL</button>
+            <button class="btn btn-sm" data-insp-act="jump-db">Database</button>
+            <button class="btn btn-sm" data-insp-act="close">Close</button>
+          </div>
+        </div>
+        ${sqlCrumbHtml}
+        <div class="inspector-meta">
+          <span>Start: <strong>${fmtMs(q.start_ns)} ms</strong></span>
+          <span>Duration: <strong>${fmtMs(q.duration_ns)} ms</strong></span>
+        </div>
+        <div class="inspector-sql-box">${esc(q.sql)}</div>`;
+    }
+  }
+
+  // ---- Database Tab ----
 
   function renderDatabase() {
     const d = state.detail;
@@ -302,7 +1951,7 @@
       els.dbAlerts.innerHTML = "";
     } else {
       els.dbAlerts.innerHTML = alerts
-        .map((g) => {
+        .map((g, gIdx) => {
           const isSevere = g.is_n_plus_one || g.error_count > 0;
           const cls = isSevere ? "db-alert-card n-plus-one" : "db-alert-card";
           const tags = [];
@@ -326,7 +1975,10 @@
                 <div>Total: ${fmtMs(g.total_ns)} ms · Max: ${fmtMs(g.max_ns)} ms</div>
               </div>
               <div class="db-alert-sql">${esc(g.fingerprint)}</div>
-              <div class="db-alert-origin">Origin: ${esc(origin)}</div>
+              <div class="db-alert-origin">
+                <span>Origin: ${esc(origin)}</span>
+                <button class="btn btn-sm" data-copy-group="${gIdx}">Copy SQL</button>
+              </div>
             </div>`;
         })
         .join("");
@@ -334,7 +1986,7 @@
 
     if (queries.length === 0) {
       els.dbQueriesBody.innerHTML =
-        '<tr><td colspan="6" class="muted">No PDO queries recorded for this request.</td></tr>';
+        '<tr><td colspan="7" class="muted">No PDO queries recorded for this request.</td></tr>';
       return;
     }
 
@@ -350,10 +2002,13 @@
             <td>${esc(q.op)}${errTag}</td>
             <td title="${esc(q.origin_func || "")}">${esc(origin)}</td>
             <td class="sql-cell" title="${esc(q.sql)}">${esc(q.sql)}</td>
+            <td><button class="btn btn-sm" data-copy-sql="${idx}">Copy</button></td>
           </tr>`;
       })
       .join("");
   }
+
+  // ---- Hotspots Tab ----
 
   function renderHotspots() {
     const d = state.detail;
@@ -361,10 +2016,11 @@
 
     if (d.summary.mode === "always_on") {
       els.hotspotsNote.textContent =
-        "always_on mode filters internal and /vendor/ calls; Obs Self includes filtered callees.";
+        "always_on mode filters internal and /vendor/ calls; Obs Self includes filtered callees. Click any row to highlight on Timeline.";
       els.hotspotsNote.classList.remove("hidden");
     } else {
-      els.hotspotsNote.classList.add("hidden");
+      els.hotspotsNote.textContent = "Click any row to highlight all calls of that symbol on Timeline.";
+      els.hotspotsNote.classList.remove("hidden");
     }
 
     const rows = [...d.hotspots];
@@ -381,7 +2037,7 @@
         const inc = h.incomplete ? ' <span class="badge badge-warn">incomplete</span>' : "";
         const loc = h.filename ? `<span class="sym-file">${esc(h.filename)}:${h.line}</span>` : "";
         return `
-          <tr>
+          <tr class="clickable-row" data-hotspot-name="${esc(h.name)}" title="Click to highlight on Timeline">
             <td class="num">${h.call_count}</td>
             <td class="num">${h.recursive_calls}</td>
             <td class="num">${fmtMs(h.wall_ns)}</td>
@@ -396,6 +2052,8 @@
       .join("");
   }
 
+  // ---- Virtualized Call Tree Tab ----
+
   function rebuildVisibleTreeRows() {
     const d = state.detail;
     state.visibleTreeRows = [];
@@ -404,286 +2062,98 @@
       return;
     }
 
-    // Iterative DFS so deep recursion never overflows the JS call stack.
     const stack = [];
     for (let i = d.root_nodes.length - 1; i >= 0; i--) {
       stack.push({ id: d.root_nodes[i], depth: 0 });
     }
 
     while (stack.length > 0) {
-      const item = stack.pop();
-      const node = state.nodesById.get(item.id);
+      const { id, depth } = stack.pop();
+      const node = state.nodesById.get(id);
       if (!node) continue;
-      const hasChildren = node.children && node.children.length > 0;
-      const expanded = hasChildren && state.expandedNodes.has(node.id);
-      state.visibleTreeRows.push({
-        id: node.id,
-        depth: item.depth,
-        hasChildren,
-        expanded,
-      });
-      if (expanded) {
+      state.visibleTreeRows.push({ node, depth });
+      if (state.expandedNodes.has(id) && node.children && node.children.length > 0) {
         for (let i = node.children.length - 1; i >= 0; i--) {
-          stack.push({ id: node.children[i], depth: item.depth + 1 });
+          stack.push({ id: node.children[i], depth: depth + 1 });
         }
       }
     }
 
     els.treeInfo.textContent =
-      `${state.visibleTreeRows.length} visible / ${d.nodes.length} total nodes (collapsed by default)`;
+      `Showing ${state.visibleTreeRows.length.toLocaleString()} / ${d.nodes.length.toLocaleString()} nodes · click a row to inspect on Timeline`;
   }
 
   function renderTreeViewport() {
     const d = state.detail;
-    const rows = state.visibleTreeRows;
-    if (!d || rows.length === 0) {
+    if (!d || state.visibleTreeRows.length === 0) {
       els.treeSpacer.style.height = "0px";
-      els.treeRows.style.transform = "translateY(0px)";
-      els.treeRows.innerHTML = '<div class="empty-state">No function calls recorded.</div>';
+      els.treeRows.innerHTML = '<div class="empty-state">No call tree nodes.</div>';
       return;
     }
 
-    const totalHeight = rows.length * TREE_ROW_HEIGHT;
-    els.treeSpacer.style.height = `${totalHeight}px`;
+    const totalRows = state.visibleTreeRows.length;
+    els.treeSpacer.style.height = `${totalRows * TREE_ROW_HEIGHT}px`;
 
-    const scrollTop = els.treeViewport.scrollTop;
-    const viewHeight = els.treeViewport.clientHeight || 400;
-    const first = Math.max(0, Math.floor(scrollTop / TREE_ROW_HEIGHT) - TREE_OVERSCAN);
-    const last = Math.min(
-      rows.length,
-      Math.ceil((scrollTop + viewHeight) / TREE_ROW_HEIGHT) + TREE_OVERSCAN
-    );
+    const viewTop = els.treeViewport.scrollTop;
+    const viewHeight = els.treeViewport.clientHeight || 480;
+    const startIdx = Math.max(0, Math.floor(viewTop / TREE_ROW_HEIGHT) - TREE_OVERSCAN);
+    const endIdx = Math.min(totalRows, Math.ceil((viewTop + viewHeight) / TREE_ROW_HEIGHT) + TREE_OVERSCAN);
 
-    els.treeRows.style.transform = `translateY(${first * TREE_ROW_HEIGHT}px)`;
-
-    let html = "";
-    for (let i = first; i < last; i++) {
-      const r = rows[i];
-      const node = state.nodesById.get(r.id);
-      if (!node) continue;
+    const html = [];
+    for (let i = startIdx; i < endIdx; i++) {
+      const { node, depth } = state.visibleTreeRows[i];
       const sym = d.symbols[String(node.symbol_id)] || { name: "<unknown>", filename: "", line: 0 };
-      const toggleChar = r.hasChildren ? (r.expanded ? "-" : "+") : "·";
-      let tags = "";
-      if (node.fiber_id > 0) {
-        tags += ` <span class="badge badge-muted">fiber=${node.fiber_id}</span>`;
-      }
-      if ((node.flags & 1) !== 0) {
-        tags += ' <span class="badge badge-muted">internal</span>';
-      }
-      if ((node.flags & 2) !== 0) {
-        tags += ' <span class="badge badge-err">unwound</span>';
-      }
-      if (node.unclosed) {
-        tags += ` <span class="badge badge-warn">unclosed unobs=${fmtMs(node.unobserved_ns)}ms</span>`;
-      }
-      const susp = node.suspended_ns > 0 ? ` susp=${fmtMs(node.suspended_ns)}ms` : "";
-      const pad = 8 + r.depth * 16;
+      const hasChildren = node.children && node.children.length > 0;
+      const isExpanded = state.expandedNodes.has(node.id);
+      const toggleChar = hasChildren ? (isExpanded ? "▾" : "▸") : "·";
+      const badges = [];
+      if (node.fiber_id > 0) badges.push(`<span class="badge badge-muted">fiber=${node.fiber_id}</span>`);
+      if ((node.flags & 1) !== 0) badges.push('<span class="badge badge-muted">internal</span>');
+      if ((node.flags & 2) !== 0) badges.push('<span class="badge badge-err">unwound</span>');
+      if (node.unclosed) badges.push('<span class="badge badge-warn">unclosed</span>');
 
-      html +=
-        `<div class="tree-row" style="padding-left:${pad}px" data-node-id="${node.id}">` +
-        `<span class="tree-toggle" data-toggle-id="${node.id}">${toggleChar}</span>` +
-        `<span>${esc(sym.name)} ` +
-        `<span class="tree-metrics">wall=${fmtMs(node.wall_ns)}ms active=${fmtMs(node.active_ns)}ms${susp} self=${fmtMs(node.observed_self_ns)}ms</span>` +
-        `${tags}</span>` +
-        `</div>`;
+      const metrics =
+        node.suspended_ns > 0
+          ? `wall=${fmtMs(node.wall_ns)}ms active=${fmtMs(node.active_ns)}ms susp=${fmtMs(node.suspended_ns)}ms self=${fmtMs(node.observed_self_ns)}ms`
+          : `wall=${fmtMs(node.wall_ns)}ms self=${fmtMs(node.observed_self_ns)}ms`;
+
+      const childHint = hasChildren && !isExpanded ? ` <span class="muted">(${node.children.length})</span>` : "";
+      const padLeft = 10 + depth * 20;
+      const hl = state.highlightedTreeNodeId === node.id ? " tree-row-highlight" : "";
+
+      html.push(
+        `<div class="tree-row${hl}" data-tree-node-id="${node.id}" style="top:${i * TREE_ROW_HEIGHT}px;padding-left:${padLeft}px">` +
+          `<span class="tree-toggle" data-toggle-id="${node.id}">${toggleChar}</span>` +
+          `<span>${esc(sym.name)}${childHint}</span>` +
+          `<span class="tree-metrics">${metrics}</span>` +
+          `${badges.join(" ")}` +
+          `</div>`
+      );
     }
-    els.treeRows.innerHTML = html;
+
+    els.treeRows.innerHTML = html.join("");
   }
 
-  function renderFlameGraph() {
-    const d = state.detail;
-    if (!d) return;
-
-    const canvas = els.canvas;
-    const parentWidth = Math.max(400, canvas.parentElement.clientWidth - 2);
-    const dpr = window.devicePixelRatio || 1;
-    const rowH = 22;
-    const padTop = 26;
-    const padX = 8;
-
-    const fiberIds = Array.from(new Set(d.nodes.map((n) => n.fiber_id))).sort((a, b) => a - b);
-    if (fiberIds.length === 0) fiberIds.push(0);
-
-    const fiberRowOffset = new Map();
-    let totalRows = 0;
-    for (const fid of fiberIds) {
-      fiberRowOffset.set(fid, totalRows);
-      let maxDepth = 0;
-      for (const n of d.nodes) {
-        if (n.fiber_id === fid && n.depth > maxDepth) {
-          maxDepth = n.depth;
-        }
-      }
-      totalRows += maxDepth + 2;
+  function revealNodeInCallTree(nodeId) {
+    if (!state.detail || !state.nodesById.has(nodeId)) return;
+    let cur = state.parentById.get(nodeId);
+    while (cur !== undefined) {
+      state.expandedNodes.add(cur);
+      cur = state.parentById.get(cur);
     }
+    state.highlightedTreeNodeId = nodeId;
+    state.dirtyTabs.tree = true;
+    activateTab("tree");
 
-    const viewStart = state.zoomStartNs;
-    const viewEnd = Math.max(viewStart + 1, state.zoomEndNs);
-    const viewSpan = viewEnd - viewStart;
-    const plotW = parentWidth - padX * 2;
-
-    const queries = d.queries || [];
-    const sqlRow = totalRows;
-    const sqlPlaced = [];
-    let sqlLaneCount = 0;
-    if (queries.length > 0) {
-      const laneEnds = [];
-      const maxSqlLanes = 6;
-      for (let idx = 0; idx < queries.length; idx++) {
-        const q = queries[idx];
-        const qEnd = Math.max(q.start_ns + q.duration_ns, q.start_ns + 1);
-        if (qEnd < viewStart || q.start_ns > viewEnd) continue;
-
-        const x0 = padX + Math.max(0, (q.start_ns - viewStart) / viewSpan) * plotW;
-        const x1 = padX + Math.min(1, (qEnd - viewStart) / viewSpan) * plotW;
-        const w = Math.max(2.5, x1 - x0);
-
-        let lane = -1;
-        for (let l = 0; l < laneEnds.length; l++) {
-          if (laneEnds[l] <= x0 - 1) {
-            lane = l;
-            break;
-          }
-        }
-        if (lane === -1) {
-          if (laneEnds.length < maxSqlLanes) {
-            lane = laneEnds.length;
-            laneEnds.push(0);
-          } else {
-            lane = 0;
-            for (let l = 1; l < laneEnds.length; l++) {
-              if (laneEnds[l] < laneEnds[lane]) lane = l;
-            }
-          }
-        }
-        laneEnds[lane] = x0 + w;
-        sqlPlaced.push({ idx, q, x0, w, lane });
-      }
-      sqlLaneCount = Math.max(1, laneEnds.length);
-      totalRows += 1 + sqlLaneCount;
-    }
-
-    const cssHeight = Math.max(260, padTop + totalRows * rowH + 20);
-    canvas.width = Math.floor(parentWidth * dpr);
-    canvas.height = Math.floor(cssHeight * dpr);
-    canvas.style.width = `${parentWidth}px`;
-    canvas.style.height = `${cssHeight}px`;
-
-    const ctx = canvas.getContext("2d");
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, parentWidth, cssHeight);
-
-    els.zoomInfo.textContent =
-      `Window: ${fmtMs(viewStart)} ms - ${fmtMs(viewEnd)} ms (${fmtMs(viewSpan)} ms)`;
-
-    ctx.fillStyle = "#8b95ab";
-    ctx.font = "11px ui-monospace, monospace";
-    const ticks = 6;
-    for (let i = 0; i <= ticks; i++) {
-      const frac = i / ticks;
-      const x = padX + frac * plotW;
-      const ts = viewStart + frac * viewSpan;
-      ctx.strokeStyle = "rgba(139, 149, 171, 0.16)";
-      ctx.beginPath();
-      ctx.moveTo(x, 18);
-      ctx.lineTo(x, cssHeight);
-      ctx.stroke();
-      ctx.fillText(`${fmtMs(ts)}ms`, Math.min(parentWidth - 62, x + 2), 13);
-    }
-
-    if (d.analysis.unobserved_tail_ns > 0 && d.analysis.last_observed_ns < viewEnd) {
-      const x0 = padX + Math.max(0, (d.analysis.last_observed_ns - viewStart) / viewSpan) * plotW;
-      ctx.fillStyle = "rgba(245, 158, 11, 0.08)";
-      ctx.fillRect(x0, padTop, padX + plotW - x0, cssHeight - padTop);
-    }
-
-    state.rects = [];
-
-    for (const fid of fiberIds) {
-      if (fiberIds.length > 1) {
-        const yHdr = padTop + fiberRowOffset.get(fid) * rowH - 4;
-        ctx.fillStyle = "#8b95ab";
-        ctx.font = "10px ui-monospace, monospace";
-        ctx.fillText(fid === 0 ? "Main Fiber" : `Fiber #${fid}`, padX, yHdr);
-      }
-    }
-
-    ctx.font = "11px ui-monospace, monospace";
-    for (const n of d.nodes) {
-      const nEnd = Math.max(n.end_ns, n.start_ns + 1);
-      if (nEnd < viewStart || n.start_ns > viewEnd) continue;
-
-      const x0 = padX + Math.max(0, (n.start_ns - viewStart) / viewSpan) * plotW;
-      const x1 = padX + Math.min(1, (nEnd - viewStart) / viewSpan) * plotW;
-      const w = Math.max(1.5, x1 - x0);
-      const y = padTop + (fiberRowOffset.get(n.fiber_id) + n.depth) * rowH;
-      const h = rowH - 3;
-
-      const sym = d.symbols[String(n.symbol_id)] || { name: "<unknown>", filename: "", line: 0 };
-      ctx.fillStyle = colorForName(sym.name, n.flags, n.unclosed);
-      ctx.fillRect(x0, y, w, h);
-
-      ctx.strokeStyle = "rgba(15, 17, 23, 0.7)";
-      ctx.lineWidth = 1;
-      ctx.strokeRect(x0 + 0.5, y + 0.5, Math.max(0, w - 1), h - 1);
-
-      if (w >= 36) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(x0 + 3, y, w - 6, h);
-        ctx.clip();
-        ctx.fillStyle = "#f8fafc";
-        ctx.fillText(`${sym.name} (${fmtMs(n.wall_ns)}ms)`, x0 + 4, y + 13);
-        ctx.restore();
-      }
-
-      state.rects.push({ x: x0, y, w, h, node: n, sym });
-    }
-
-    // Draw dedicated SQL timeline track if queries exist (packed into sub-lanes when overlapping).
-    if (queries.length > 0) {
-      const ySqlHdr = padTop + sqlRow * rowH + 8;
-      ctx.fillStyle = "#5eead4";
-      ctx.font = "10px ui-monospace, monospace";
-      ctx.fillText(`SQL Queries (${queries.length})`, padX, ySqlHdr);
-
-      const hSql = rowH - 3;
-      ctx.font = "11px ui-monospace, monospace";
-      for (const item of sqlPlaced) {
-        const { idx, q, x0, w, lane } = item;
-        const ySql = padTop + (sqlRow + 1 + lane) * rowH;
-        const isHighlighted = state.highlightedQueryIdx === idx;
-
-        ctx.fillStyle = q.error ? "#991b1b" : "#0f766e";
-        ctx.fillRect(x0, ySql, w, hSql);
-        ctx.strokeStyle = isHighlighted ? "#f8fafc" : "rgba(15, 17, 23, 0.7)";
-        ctx.lineWidth = isHighlighted ? 2 : 1;
-        ctx.strokeRect(x0 + 0.5, ySql + 0.5, Math.max(0, w - 1), hSql - 1);
-
-        if (w >= 44) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(x0 + 3, ySql, w - 6, hSql);
-          ctx.clip();
-          ctx.fillStyle = "#f0fdfa";
-          ctx.fillText(`SQL: ${q.sql}`, x0 + 4, ySql + 13);
-          ctx.restore();
-        }
-
-        state.rects.push({ x: x0, y: ySql, w, h: hSql, query: q, queryIdx: idx });
-      }
+    const rowIdx = state.visibleTreeRows.findIndex((r) => r.node.id === nodeId);
+    if (rowIdx !== -1) {
+      const targetTop = Math.max(0, rowIdx * TREE_ROW_HEIGHT - (els.treeViewport.clientHeight || 400) / 3);
+      els.treeViewport.scrollTop = targetTop;
+      renderTreeViewport();
     }
   }
 
-  function findRectAt(mx, my) {
-    for (let i = state.rects.length - 1; i >= 0; i--) {
-      const r = state.rects[i];
-      if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) {
-        return r;
-      }
-    }
-    return null;
-  }
+  // ---- SSE Live Stream ----
 
   function connectSse() {
     const es = new EventSource("/api/events");
@@ -698,6 +2168,11 @@
     es.addEventListener("trace", (ev) => {
       try {
         const t = JSON.parse(ev.data);
+        if (state.livePaused) {
+          state.pendingLiveTraces = [t, ...state.pendingLiveTraces.filter((x) => x.id !== t.id)].slice(0, 200);
+          updatePauseButton();
+          return;
+        }
         const filter = els.filterUri.value.trim().toLowerCase();
         if (filter && !t.uri.toLowerCase().includes(filter)) {
           return;
@@ -707,47 +2182,118 @@
         if (state.selectedId === null) {
           selectTrace(t.id);
         }
-      } catch (_) {}
+      } catch (_) {
+        // Ignore malformed event payloads.
+      }
     });
   }
 
-  // Event bindings
+  // ---- UI Event Listeners ----
+
+  els.btnToggleSidebar.addEventListener("click", toggleSidebar);
+  els.btnPauseLive.addEventListener("click", toggleLivePause);
+
+  // Sidebar drag resize
+  els.sidebarResizer.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || state.sidebarCollapsed) return;
+    e.preventDefault();
+    state.sidebarDrag = {
+      startX: e.clientX,
+      origW: state.sidebarWidth,
+    };
+    els.sidebarResizer.classList.add("resizing");
+    document.body.style.cursor = "col-resize";
+  });
+
+  els.sidebarResizer.addEventListener("dblclick", () => {
+    state.sidebarWidth = DEFAULT_SIDEBAR_W;
+    applySidebarState();
+    savePrefs({ sidebarWidth: state.sidebarWidth });
+    if (state.detail) {
+      state.minimapCacheKey = "";
+      state.dirtyTabs.flame = true;
+      renderActiveTab();
+    }
+  });
+
+  // Quick filter chips
+  els.quickFilters.addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip[data-qfilter]");
+    if (!btn) return;
+    state.quickFilter = btn.dataset.qfilter;
+    renderTraceList();
+  });
+
+  // Pin / Unpin Baseline
+  els.btnPinBaseline.addEventListener("click", () => {
+    if (!state.detail) return;
+    if (state.baseline && state.baseline.id === state.detail.summary.id) {
+      state.baseline = null;
+      showToast("Baseline cleared");
+    } else {
+      state.baseline = makeBaselineSnapshot(state.detail);
+      showToast(`Pinned #${state.baseline.id} as baseline`);
+    }
+    renderTraceList();
+    renderDetail();
+  });
+
+  els.btnUnpinBaseline.addEventListener("click", () => {
+    state.baseline = null;
+    showToast("Baseline cleared");
+    renderTraceList();
+    renderDetail();
+  });
+
   els.traceList.addEventListener("click", (e) => {
     const item = e.target.closest(".trace-item");
     if (!item) return;
     selectTrace(Number(item.dataset.id));
   });
 
-  els.btnRefresh.addEventListener("click", fetchTraces);
-  els.filterUri.addEventListener("input", fetchTraces);
+  let filterTimer = null;
+  els.filterUri.addEventListener("input", () => {
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(fetchTraces, 160);
+  });
+
+  els.btnRefresh.addEventListener("click", () => {
+    fetchTraces();
+    showToast("Refreshed traces");
+  });
 
   els.btnClear.addEventListener("click", async () => {
-    if (state.activeAbort) {
-      state.activeAbort.abort();
-    }
-    ++state.requestSeq;
     await fetch("/api/traces", { method: "DELETE" });
     state.traces = [];
+    state.pendingLiveTraces = [];
+    state.baseline = null;
+    updatePauseButton();
     state.selectedId = null;
     state.detail = null;
     state.nodesById.clear();
+    state.parentById.clear();
+    state.aggNodes = [];
+    state.aggById.clear();
     state.visibleTreeRows = [];
     els.emptyState.innerHTML =
-      '<p>Select a request on the left or execute a PHP request with <code>inspector.enabled=1</code>.</p>';
+      '<p>Select a request on the left or execute a PHP request with <code>inspector.enabled=1</code>.</p>' +
+      '<p class="muted hint-line">Press <kbd>?</kbd> for shortcuts · <kbd>B</kbd> to toggle sidebar.</p>';
     renderTraceList();
     renderDetail();
+    showToast("Cleared all traces");
   });
 
-  function activateTab(tabName) {
-    state.activeTab = tabName;
-    document.querySelectorAll(".tab").forEach((b) => {
-      b.classList.toggle("active", b.dataset.tab === tabName);
-    });
-    document.querySelectorAll(".tab-panel").forEach((p) => {
-      p.classList.toggle("active", p.id === `tab-${tabName}`);
-    });
-    renderActiveTab();
-  }
+  els.btnShortcuts.addEventListener("click", () => {
+    els.shortcutsModal.classList.toggle("hidden");
+  });
+  els.btnCloseShortcuts.addEventListener("click", () => {
+    els.shortcutsModal.classList.add("hidden");
+  });
+  els.shortcutsModal.addEventListener("click", (e) => {
+    if (e.target === els.shortcutsModal) {
+      els.shortcutsModal.classList.add("hidden");
+    }
+  });
 
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -755,25 +2301,193 @@
     });
   });
 
+  // View mode toggle (Timeline <-> Aggregated Flame)
+  els.btnModeTimeline.addEventListener("click", () => setViewMode("timeline"));
+  els.btnModeFlame.addEventListener("click", () => setViewMode("flame"));
+
+  // Flame search & color mode
+  els.flameSearch.addEventListener("input", () => {
+    state.searchQuery = els.flameSearch.value;
+    recomputeFlameSearch();
+    if (state.activeTab === "flame") {
+      renderFlameGraph();
+    } else {
+      state.dirtyTabs.flame = true;
+    }
+  });
+
+  els.flameSearch.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      jumpToSearchMatch(e.shiftKey ? -1 : 1);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (els.flameSearch.value) {
+        els.flameSearch.value = "";
+        state.searchQuery = "";
+        recomputeFlameSearch();
+        renderFlameGraph();
+      }
+      els.flameSearch.blur();
+    }
+  });
+
+  els.btnMatchPrev.addEventListener("click", () => jumpToSearchMatch(-1));
+  els.btnMatchNext.addEventListener("click", () => jumpToSearchMatch(1));
+
+  els.flameColorMode.addEventListener("change", () => {
+    state.colorMode = els.flameColorMode.value;
+    savePrefs({ colorMode: state.colorMode });
+    state.minimapCacheKey = "";
+    renderFlameGraph();
+  });
+
+  els.btnResetZoom.addEventListener("click", () => resetZoom(true));
+
+  // Span Inspector actions & breadcrumb clicks
+  els.spanInspector.addEventListener("click", (e) => {
+    const crumbNode = e.target.closest("[data-crumb-node]");
+    if (crumbNode && state.detail) {
+      const nodeId = Number(crumbNode.dataset.crumbNode);
+      if (state.nodesById.has(nodeId)) {
+        state.selectedSpan = { type: "php", nodeId };
+        state.rangeSelect = null;
+        focusSelectedOrRange();
+        renderSpanInspector();
+      }
+      return;
+    }
+
+    const crumbAgg = e.target.closest("[data-crumb-agg]");
+    if (crumbAgg && state.detail) {
+      const aggId = Number(crumbAgg.dataset.crumbAgg);
+      if (state.aggById.has(aggId)) {
+        state.selectedSpan = { type: "agg", aggId };
+        state.rangeSelect = null;
+        focusSelectedOrRange();
+        renderSpanInspector();
+      }
+      return;
+    }
+
+    const btn = e.target.closest("[data-insp-act]");
+    if (!btn || !state.detail) return;
+    const act = btn.dataset.inspAct;
+    if (act === "zoom" || act === "zoom-range") {
+      focusSelectedOrRange();
+    } else if (act === "close") {
+      state.rangeSelect = null;
+      state.selectedSpan = null;
+      renderFlameGraph();
+      renderSpanInspector();
+    } else if (act === "jump-tree" && state.selectedSpan && state.selectedSpan.type === "php") {
+      revealNodeInCallTree(state.selectedSpan.nodeId);
+    } else if (act === "jump-db") {
+      activateTab("database");
+    } else if (act === "find-in-timeline" && state.selectedSpan && state.selectedSpan.type === "agg") {
+      const a = state.aggById.get(state.selectedSpan.aggId);
+      const sym = a && state.detail.symbols[String(a.symbol_id)];
+      if (sym) {
+        els.flameSearch.value = sym.name;
+        state.searchQuery = sym.name;
+        setViewMode("timeline");
+        if (state.searchMatches.length > 0) {
+          jumpToSearchMatch(1);
+        }
+      }
+    } else if (act === "copy-loc") {
+      let sym = null;
+      if (state.selectedSpan && state.selectedSpan.type === "php") {
+        const n = state.nodesById.get(state.selectedSpan.nodeId);
+        sym = n && state.detail.symbols[String(n.symbol_id)];
+      } else if (state.selectedSpan && state.selectedSpan.type === "agg") {
+        const a = state.aggById.get(state.selectedSpan.aggId);
+        sym = a && state.detail.symbols[String(a.symbol_id)];
+      }
+      if (sym && sym.filename) {
+        copyText(`${sym.filename}:${sym.line}`, "Copied file:line");
+      }
+    } else if (act === "copy-sql" && state.selectedSpan && state.selectedSpan.type === "sql") {
+      const q = (state.detail.queries || [])[state.selectedSpan.queryIdx];
+      if (q) copyText(q.sql, "Copied SQL query");
+    }
+  });
+
+  // Database tab interactions
+  els.dbAlerts.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-copy-group]");
+    if (!btn || !state.detail) return;
+    const alerts = (state.detail.query_groups || []).filter(
+      (g) => g.is_n_plus_one || g.is_duplicate || g.error_count > 0
+    );
+    const g = alerts[Number(btn.dataset.copyGroup)];
+    if (g) copyText(g.sample_sql || g.fingerprint, "Copied SQL");
+  });
+
   els.dbQueriesBody.addEventListener("click", (e) => {
+    const copyBtn = e.target.closest("[data-copy-sql]");
+    if (copyBtn && state.detail && state.detail.queries) {
+      e.stopPropagation();
+      const q = state.detail.queries[Number(copyBtn.dataset.copySql)];
+      if (q) copyText(q.sql, "Copied SQL query");
+      return;
+    }
+
     const row = e.target.closest("tr[data-query-idx]");
     if (!row || !state.detail || !state.detail.queries) return;
     const idx = Number(row.dataset.queryIdx);
     const q = state.detail.queries[idx];
     if (!q) return;
 
+    if (state.viewMode !== "timeline") {
+      setViewMode("timeline");
+    }
     const qDur = Math.max(1, q.duration_ns);
     const qEnd = q.start_ns + qDur;
-    const totalDur = Math.max(1, state.detail.summary.duration_ns, qEnd);
+    const totalDur = activeTotalDurNs();
     const pad = Math.max(qDur * 2, 20_000);
 
-    state.zoomStartNs = Math.max(0, q.start_ns - pad);
-    state.zoomEndNs = Math.min(totalDur, qEnd + pad);
-    state.highlightedQueryIdx = idx;
+    state.selectedSpan = { type: "sql", queryIdx: idx };
+    state.rangeSelect = null;
     state.dirtyTabs.flame = true;
     activateTab("flame");
+    animateZoom(Math.max(0, q.start_ns - pad), Math.min(totalDur, qEnd + pad));
+    renderSpanInspector();
   });
 
+  // Hotspots tab interactions
+  document.querySelectorAll(".data-table th[data-sort]").forEach((th) => {
+    th.addEventListener("click", () => {
+      const key = th.dataset.sort;
+      if (state.sortKey === key) {
+        state.sortDesc = !state.sortDesc;
+      } else {
+        state.sortKey = key;
+        state.sortDesc = true;
+      }
+      document.querySelectorAll(".data-table th").forEach((x) => x.classList.remove("sorted"));
+      th.classList.add("sorted");
+      renderHotspots();
+    });
+  });
+
+  els.hotspotsBody.addEventListener("click", (e) => {
+    const row = e.target.closest("tr[data-hotspot-name]");
+    if (!row || !state.detail) return;
+    const name = row.dataset.hotspotName;
+    els.flameSearch.value = name;
+    state.searchQuery = name;
+    recomputeFlameSearch();
+    state.dirtyTabs.flame = true;
+    activateTab("flame");
+    if (state.searchMatches.length > 0) {
+      jumpToSearchMatch(1);
+    }
+  });
+
+  // Call Tree interactions
   els.treeViewport.addEventListener("scroll", () => {
     if (state.activeTab === "tree") {
       renderTreeViewport();
@@ -782,18 +2496,38 @@
 
   els.treeRows.addEventListener("click", (e) => {
     const toggle = e.target.closest("[data-toggle-id]");
-    if (!toggle) return;
-    const nodeId = Number(toggle.dataset.toggleId);
-    const node = state.nodesById.get(nodeId);
-    if (!node || !node.children || node.children.length === 0) return;
+    if (toggle) {
+      const nodeId = Number(toggle.dataset.toggleId);
+      const node = state.nodesById.get(nodeId);
+      if (!node || !node.children || node.children.length === 0) return;
 
-    if (state.expandedNodes.has(nodeId)) {
-      state.expandedNodes.delete(nodeId);
-    } else {
-      state.expandedNodes.add(nodeId);
+      if (state.expandedNodes.has(nodeId)) {
+        state.expandedNodes.delete(nodeId);
+      } else {
+        state.expandedNodes.add(nodeId);
+      }
+      rebuildVisibleTreeRows();
+      renderTreeViewport();
+      return;
     }
-    rebuildVisibleTreeRows();
-    renderTreeViewport();
+
+    const row = e.target.closest("[data-tree-node-id]");
+    if (!row || !state.detail) return;
+    const nodeId = Number(row.dataset.treeNodeId);
+    const n = state.nodesById.get(nodeId);
+    if (!n) return;
+
+    if (state.viewMode !== "timeline") {
+      setViewMode("timeline");
+    }
+    state.selectedSpan = { type: "php", nodeId };
+    state.rangeSelect = null;
+    state.dirtyTabs.flame = true;
+    activateTab("flame");
+    const dur = Math.max(1, n.end_ns - n.start_ns);
+    const pad = Math.max(dur * 0.25, 10_000);
+    animateZoom(Math.max(0, n.start_ns - pad), Math.min(activeTotalDurNs(), n.end_ns + pad));
+    renderSpanInspector();
   });
 
   els.btnTreeExpandRoots.addEventListener("click", () => {
@@ -810,34 +2544,91 @@
 
   els.btnTreeCollapseAll.addEventListener("click", () => {
     state.expandedNodes.clear();
+    state.highlightedTreeNodeId = null;
     rebuildVisibleTreeRows();
     els.treeViewport.scrollTop = 0;
     renderTreeViewport();
   });
 
-  document.querySelectorAll(".data-table th[data-sort]").forEach((th) => {
-    th.addEventListener("click", () => {
-      const key = th.dataset.sort;
-      if (state.sortKey === key) {
-        state.sortDesc = !state.sortDesc;
-      } else {
-        state.sortKey = key;
-        state.sortDesc = true;
+  // ---- Flame Canvas Mouse, Wheel (Shift+Wheel vertical scroll fix!), 2D Pan & Shift+Drag Range ----
+
+  els.canvas.addEventListener(
+    "wheel",
+    (e) => {
+      if (!state.detail) return;
+
+      // Shift + Wheel scrolls vertically across all OSes (Windows/Linux map Shift+Wheel to deltaX).
+      if (e.shiftKey) {
+        e.preventDefault();
+        const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+        els.flameWrap.scrollTop += delta;
+        return;
       }
-      document.querySelectorAll(".data-table th").forEach((x) => x.classList.remove("sorted"));
-      th.classList.add("sorted");
-      renderHotspots();
-    });
+
+      e.preventDefault();
+      const bounds = els.canvas.getBoundingClientRect();
+      const plotW = Math.max(1, bounds.width - FLAME_PAD_X * 2);
+
+      // Horizontal trackpad swipe pans horizontally.
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 0) {
+        panByFraction(e.deltaX / plotW, false);
+        return;
+      }
+
+      const mx = e.clientX - bounds.left;
+      const frac = clamp((mx - FLAME_PAD_X) / plotW, 0, 1);
+      const factor = Math.pow(1.0022, clamp(e.deltaY, -350, 350));
+      zoomAroundFraction(frac, factor, false);
+    },
+    { passive: false }
+  );
+
+  els.canvas.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || !state.detail) return;
+    cancelZoomAnim();
+    const bounds = els.canvas.getBoundingClientRect();
+    const plotW = Math.max(1, bounds.width - FLAME_PAD_X * 2);
+    const mx = e.clientX - bounds.left;
+    const viewSpan = Math.max(1, state.zoomEndNs - state.zoomStartNs);
+    const startTs = state.zoomStartNs + clamp((mx - FLAME_PAD_X) / plotW, 0, 1) * viewSpan;
+
+    state.canvasDrag = {
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origStartNs: state.zoomStartNs,
+      origEndNs: state.zoomEndNs,
+      origScrollTop: els.flameWrap.scrollTop,
+      rangeAnchorNs: startTs,
+      isRange: e.shiftKey && state.viewMode === "timeline",
+      moved: false,
+    };
   });
 
   els.canvas.addEventListener("mousemove", (e) => {
+    if (!state.detail || state.canvasDrag) return;
     const bounds = els.canvas.getBoundingClientRect();
-    const hit = findRectAt(e.clientX - bounds.left, e.clientY - bounds.top);
+    const mx = e.clientX - bounds.left;
+    const my = e.clientY - bounds.top;
+    const hit = findRectAt(mx, my);
+    state.hoverX = mx;
+    state.hoveredRect = hit;
+    renderFlameOverlay();
+
     if (!hit) {
       els.tooltip.classList.add("hidden");
       return;
     }
-    if (hit.query) {
+    if (hit.agg) {
+      const a = hit.agg;
+      const s = hit.sym;
+      const pct = ((a.totalWallNs * 100) / activeTotalDurNs()).toFixed(1);
+      const loc = s.filename ? `${s.filename}:${s.line}` : "(internal)";
+      els.tooltip.innerHTML =
+        `<strong>${esc(s.name)}</strong> <span class="badge badge-accent">×${a.callCount}</span><br>` +
+        `<span class="muted">${esc(loc)}</span><br>` +
+        `total wall: ${fmtMs(a.totalWallNs)} ms (${pct}%) · self: ${fmtMs(a.totalSelfNs)} ms<br>` +
+        `avg: ${fmtMs(a.totalWallNs / Math.max(1, a.callCount))} ms/call`;
+    } else if (hit.query) {
       const q = hit.query;
       const loc = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "(unknown origin)";
       const errBadge = q.error ? ' <span class="badge badge-err">error</span>' : "";
@@ -857,54 +2648,404 @@
         `self: ${fmtMs(n.observed_self_ns)} ms · susp: ${fmtMs(n.suspended_ns)} ms` +
         (n.unobserved_ns > 0 ? `<br>unobserved: ${fmtMs(n.unobserved_ns)} ms` : "");
     }
-    els.tooltip.style.left = `${Math.min(window.innerWidth - 320, e.clientX + 14)}px`;
-    els.tooltip.style.top = `${Math.min(window.innerHeight - 120, e.clientY + 14)}px`;
+    els.tooltip.style.left = `${Math.min(window.innerWidth - 380, e.clientX + 14)}px`;
+    els.tooltip.style.top = `${Math.min(window.innerHeight - 140, e.clientY + 14)}px`;
     els.tooltip.classList.remove("hidden");
   });
 
   els.canvas.addEventListener("mouseleave", () => {
+    state.hoverX = null;
+    state.hoveredRect = null;
     els.tooltip.classList.add("hidden");
+    renderFlameOverlay();
   });
 
-  els.canvas.addEventListener("click", (e) => {
+  els.canvas.addEventListener("dblclick", (e) => {
+    if (!state.detail) return;
     const bounds = els.canvas.getBoundingClientRect();
     const hit = findRectAt(e.clientX - bounds.left, e.clientY - bounds.top);
-    if (!hit) return;
-    if (hit.query) {
-      state.zoomStartNs = hit.query.start_ns;
-      state.zoomEndNs = Math.max(hit.query.start_ns + 1, hit.query.start_ns + hit.query.duration_ns);
-      state.highlightedQueryIdx = hit.queryIdx ?? null;
-    } else {
-      state.zoomStartNs = hit.node.start_ns;
-      state.zoomEndNs = Math.max(hit.node.start_ns + 1, hit.node.end_ns);
-      state.highlightedQueryIdx = null;
+    if (!hit) {
+      resetZoom(true);
+      return;
     }
-    renderFlameGraph();
+    state.rangeSelect = null;
+    if (hit.agg) {
+      state.selectedSpan = { type: "agg", aggId: hit.agg.id };
+    } else if (hit.query) {
+      state.selectedSpan = { type: "sql", queryIdx: hit.queryIdx };
+    } else {
+      state.selectedSpan = { type: "php", nodeId: hit.node.id };
+    }
+    focusSelectedOrRange();
+    renderSpanInspector();
   });
 
-  els.canvas.addEventListener("dblclick", () => {
-    if (!state.detail) return;
-    state.zoomStartNs = 0;
-    state.zoomEndNs = Math.max(1, state.detail.summary.duration_ns);
-    state.highlightedQueryIdx = null;
-    renderFlameGraph();
+  // ---- Minimap Mouse Drag (Pan / Resize / Brush) ----
+
+  function minimapModeAt(mx, width) {
+    const padX = FLAME_PAD_X;
+    const plotW = Math.max(1, width - padX * 2);
+    const total = activeTotalDurNs();
+    const rawX0 = padX + clamp(state.zoomStartNs / total, 0, 1) * plotW;
+    const rawX1 = padX + clamp(state.zoomEndNs / total, 0, 1) * plotW;
+    const bw = Math.min(plotW, Math.max(10, rawX1 - rawX0));
+    const rightEdge = Math.min(padX + plotW, rawX0 + bw);
+    const leftEdge = rightEdge - bw;
+    if (Math.abs(mx - leftEdge) <= 4) return "resize-l";
+    if (Math.abs(mx - rightEdge) <= 4) return "resize-r";
+    if (mx > leftEdge && mx < rightEdge) return "pan";
+    return "brush";
+  }
+
+  els.minimap.addEventListener("mousemove", (e) => {
+    if (!state.detail || state.minimapDrag) return;
+    const bounds = els.minimap.getBoundingClientRect();
+    const mode = minimapModeAt(e.clientX - bounds.left, bounds.width);
+    els.minimap.style.cursor =
+      mode === "resize-l" || mode === "resize-r"
+        ? "ew-resize"
+        : mode === "pan"
+          ? "grab"
+          : "crosshair";
   });
 
-  els.btnResetZoom.addEventListener("click", () => {
-    if (!state.detail) return;
-    state.zoomStartNs = 0;
-    state.zoomEndNs = Math.max(1, state.detail.summary.duration_ns);
-    state.highlightedQueryIdx = null;
-    renderFlameGraph();
+  els.minimap.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || !state.detail) return;
+    cancelZoomAnim();
+    const bounds = els.minimap.getBoundingClientRect();
+    const mx = e.clientX - bounds.left;
+    const plotW = Math.max(1, bounds.width - FLAME_PAD_X * 2);
+    const total = activeTotalDurNs();
+    const mode = minimapModeAt(mx, bounds.width);
+    const anchorNs = clamp((mx - FLAME_PAD_X) / plotW, 0, 1) * total;
+
+    state.minimapDrag = {
+      mode,
+      startClientX: e.clientX,
+      origStartNs: state.zoomStartNs,
+      origEndNs: state.zoomEndNs,
+      anchorNs,
+    };
+  });
+
+  els.minimap.addEventListener("dblclick", () => resetZoom(true));
+
+  // Shared window mousemove / mouseup for sidebar resize, canvas drag, and minimap drag
+  window.addEventListener("mousemove", (e) => {
+    if (state.sidebarDrag) {
+      const nextW = clamp(state.sidebarDrag.origW + (e.clientX - state.sidebarDrag.startX), 240, 580);
+      state.sidebarWidth = Math.round(nextW);
+      applySidebarState();
+      if (state.detail && state.activeTab === "flame") {
+        state.minimapCacheKey = "";
+        scheduleFlameRender();
+      }
+      return;
+    }
+
+    if (state.canvasDrag && state.detail) {
+      const drag = state.canvasDrag;
+      const dx = e.clientX - drag.startClientX;
+      const dy = e.clientY - drag.startClientY;
+      if (!drag.moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) {
+        drag.moved = true;
+        els.tooltip.classList.add("hidden");
+        els.canvas.classList.add(drag.isRange ? "selecting" : "dragging");
+      }
+      if (!drag.moved) return;
+
+      const bounds = els.canvas.getBoundingClientRect();
+      const plotW = Math.max(1, bounds.width - FLAME_PAD_X * 2);
+      if (drag.isRange) {
+        const mx = e.clientX - bounds.left;
+        const viewSpan = Math.max(1, state.zoomEndNs - state.zoomStartNs);
+        const curTs = state.zoomStartNs + clamp((mx - FLAME_PAD_X) / plotW, 0, 1) * viewSpan;
+        state.rangeSelect = {
+          startNs: Math.min(drag.rangeAnchorNs, curTs),
+          endNs: Math.max(drag.rangeAnchorNs, curTs),
+        };
+        state.hoverX = mx;
+        renderFlameOverlay();
+      } else {
+        const total = activeTotalDurNs();
+        const span = Math.max(1, drag.origEndNs - drag.origStartNs);
+        const shiftNs = (-dx / plotW) * span;
+        const nextStart = clamp(drag.origStartNs + shiftNs, 0, Math.max(0, total - span));
+        state.zoomStartNs = nextStart;
+        state.zoomEndNs = Math.min(total, nextStart + span);
+        els.flameWrap.scrollTop = Math.max(0, drag.origScrollTop - dy);
+        scheduleFlameRender();
+      }
+      return;
+    }
+
+    if (state.minimapDrag && state.detail) {
+      const drag = state.minimapDrag;
+      const bounds = els.minimap.getBoundingClientRect();
+      const plotW = Math.max(1, bounds.width - FLAME_PAD_X * 2);
+      const total = activeTotalDurNs();
+      const minSpan = Math.min(total, 1_000);
+      const mx = e.clientX - bounds.left;
+      const curNs = clamp((mx - FLAME_PAD_X) / plotW, 0, 1) * total;
+
+      if (drag.mode === "pan") {
+        const span = Math.max(minSpan, drag.origEndNs - drag.origStartNs);
+        const deltaNs = ((e.clientX - drag.startClientX) / plotW) * total;
+        const s = clamp(drag.origStartNs + deltaNs, 0, Math.max(0, total - span));
+        state.zoomStartNs = s;
+        state.zoomEndNs = Math.min(total, s + span);
+      } else if (drag.mode === "resize-l") {
+        state.zoomStartNs = clamp(curNs, 0, Math.max(0, drag.origEndNs - minSpan));
+      } else if (drag.mode === "resize-r") {
+        state.zoomEndNs = clamp(curNs, Math.min(total, drag.origStartNs + minSpan), total);
+      } else {
+        const s = Math.min(drag.anchorNs, curNs);
+        const en = Math.max(drag.anchorNs, curNs);
+        if (en - s >= minSpan) {
+          state.zoomStartNs = s;
+          state.zoomEndNs = en;
+        }
+      }
+      scheduleFlameRender();
+    }
+  });
+
+  window.addEventListener("mouseup", (e) => {
+    if (state.sidebarDrag) {
+      state.sidebarDrag = null;
+      els.sidebarResizer.classList.remove("resizing");
+      document.body.style.cursor = "";
+      savePrefs({ sidebarWidth: state.sidebarWidth });
+      if (state.detail) {
+        state.minimapCacheKey = "";
+        state.dirtyTabs.flame = true;
+        state.dirtyTabs.tree = true;
+        renderActiveTab();
+      }
+    }
+
+    if (state.canvasDrag) {
+      const drag = state.canvasDrag;
+      state.canvasDrag = null;
+      els.canvas.classList.remove("dragging", "selecting");
+
+      if (!drag.moved && state.detail) {
+        const bounds = els.canvas.getBoundingClientRect();
+        const hit = findRectAt(e.clientX - bounds.left, e.clientY - bounds.top);
+        state.rangeSelect = null;
+        if (!hit) {
+          state.selectedSpan = null;
+        } else if (hit.agg) {
+          state.selectedSpan = { type: "agg", aggId: hit.agg.id };
+        } else if (hit.query) {
+          state.selectedSpan = { type: "sql", queryIdx: hit.queryIdx };
+        } else {
+          state.selectedSpan = { type: "php", nodeId: hit.node.id };
+        }
+        renderFlameGraph();
+        renderSpanInspector();
+      } else if (drag.moved && drag.isRange) {
+        renderSpanInspector();
+      }
+    }
+
+    if (state.minimapDrag) {
+      state.minimapDrag = null;
+    }
+  });
+
+  // ---- Global Keyboard Shortcuts ----
+
+  function isEditableTarget(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+  }
+
+  function stepSelectedTrace(delta) {
+    const visible = getFilteredTraces();
+    if (visible.length === 0) return;
+    const curIdx = visible.findIndex((t) => t.id === state.selectedId);
+    const nextIdx = curIdx === -1 ? 0 : clamp(curIdx + delta, 0, visible.length - 1);
+    const nextTrace = visible[nextIdx];
+    if (nextTrace && nextTrace.id !== state.selectedId) {
+      selectTrace(nextTrace.id);
+      const itemEl = els.traceList.querySelector(`.trace-item[data-id="${nextTrace.id}"]`);
+      if (itemEl) itemEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  window.addEventListener("keydown", (e) => {
+    // Ctrl/Cmd + B toggles Requests sidebar anywhere
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      toggleSidebar();
+      return;
+    }
+
+    // Ctrl/Cmd + K focuses active search anywhere
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (state.detail && state.activeTab === "flame") {
+        els.flameSearch.focus();
+        els.flameSearch.select();
+      } else {
+        if (state.sidebarCollapsed) toggleSidebar();
+        els.filterUri.focus();
+        els.filterUri.select();
+      }
+      return;
+    }
+
+    if (e.key === "Escape") {
+      if (!els.shortcutsModal.classList.contains("hidden")) {
+        els.shortcutsModal.classList.add("hidden");
+        return;
+      }
+      if (isEditableTarget(document.activeElement)) {
+        document.activeElement.blur();
+        return;
+      }
+      if (state.rangeSelect) {
+        state.rangeSelect = null;
+        renderFlameOverlay();
+        renderSpanInspector();
+        return;
+      }
+      if (state.selectedSpan) {
+        state.selectedSpan = null;
+        renderFlameGraph();
+        renderSpanInspector();
+        return;
+      }
+      if (state.searchQuery) {
+        els.flameSearch.value = "";
+        state.searchQuery = "";
+        recomputeFlameSearch();
+        renderFlameGraph();
+        return;
+      }
+      if (state.detail && state.activeTab === "flame") {
+        resetZoom(true);
+      }
+      return;
+    }
+
+    if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) {
+      return;
+    }
+
+    const key = e.key;
+    if (key === "?") {
+      e.preventDefault();
+      els.shortcutsModal.classList.toggle("hidden");
+      return;
+    }
+    if (!els.shortcutsModal.classList.contains("hidden")) {
+      return;
+    }
+
+    if (key === "/") {
+      e.preventDefault();
+      if (state.detail && state.activeTab === "flame") {
+        els.flameSearch.focus();
+        els.flameSearch.select();
+      } else {
+        if (state.sidebarCollapsed) toggleSidebar();
+        els.filterUri.focus();
+        els.filterUri.select();
+      }
+      return;
+    }
+
+    if (key === "b" || key === "B") {
+      e.preventDefault();
+      toggleSidebar();
+      return;
+    }
+
+    if (key === "1") {
+      activateTab("flame");
+      return;
+    }
+    if (key === "2") {
+      activateTab("database");
+      return;
+    }
+    if (key === "3") {
+      activateTab("hotspots");
+      return;
+    }
+    if (key === "4") {
+      activateTab("tree");
+      return;
+    }
+
+    if (key === "j" || key === "ArrowDown") {
+      e.preventDefault();
+      stepSelectedTrace(1);
+      return;
+    }
+    if (key === "k" || key === "ArrowUp") {
+      e.preventDefault();
+      stepSelectedTrace(-1);
+      return;
+    }
+
+    if (key === "p" || key === "P") {
+      toggleLivePause();
+      return;
+    }
+    if (key === "r" || key === "R") {
+      fetchTraces();
+      showToast("Refreshed traces");
+      return;
+    }
+
+    if (state.detail && state.activeTab === "flame") {
+      const k = key.toLowerCase();
+      if (k === "m") {
+        e.preventDefault();
+        setViewMode(state.viewMode === "timeline" ? "flame" : "timeline");
+      } else if (k === "w" || key === "+" || key === "=") {
+        e.preventDefault();
+        const plotW = Math.max(1, state.sceneW - FLAME_PAD_X * 2);
+        const frac = state.hoverX !== null ? clamp((state.hoverX - FLAME_PAD_X) / plotW, 0, 1) : 0.5;
+        zoomAroundFraction(frac, 0.72, true);
+      } else if (k === "s" || key === "-") {
+        e.preventDefault();
+        const plotW = Math.max(1, state.sceneW - FLAME_PAD_X * 2);
+        const frac = state.hoverX !== null ? clamp((state.hoverX - FLAME_PAD_X) / plotW, 0, 1) : 0.5;
+        zoomAroundFraction(frac, 1.38, true);
+      } else if (k === "a" || key === "ArrowLeft") {
+        e.preventDefault();
+        panByFraction(-0.18, true);
+      } else if (k === "d" || key === "ArrowRight") {
+        e.preventDefault();
+        panByFraction(0.18, true);
+      } else if (k === "f") {
+        e.preventDefault();
+        focusSelectedOrRange();
+      } else if (key === "0") {
+        e.preventDefault();
+        resetZoom(true);
+      } else if (key === "Enter" && state.searchMatches.length > 0) {
+        e.preventDefault();
+        jumpToSearchMatch(e.shiftKey ? -1 : 1);
+      }
+    }
   });
 
   window.addEventListener("resize", () => {
     if (!state.detail) return;
+    state.minimapCacheKey = "";
     state.dirtyTabs.flame = true;
     state.dirtyTabs.tree = true;
     renderActiveTab();
   });
 
+  applySidebarState();
+  applyViewModeUI();
   fetchTraces();
   connectSse();
 })();

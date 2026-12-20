@@ -12,33 +12,52 @@
 <body>
   <header class="topbar">
     <div class="brand">
+      <button id="btn-toggle-sidebar" class="btn btn-icon" title="Toggle Requests sidebar (B / Ctrl+B)">&#9776;</button>
       <span class="brand-name">inspector-php</span>
       <span id="sse-badge" class="badge badge-muted">connecting</span>
+      <button id="btn-pause-live" class="btn btn-sm" title="Pause or resume live incoming traces (P)">Pause</button>
     </div>
     <div class="topbar-actions">
-      <input id="filter-uri" type="search" placeholder="Filter by URI..." autocomplete="off">
-      <button id="btn-refresh" class="btn">Refresh</button>
+      <div id="baseline-pill" class="baseline-pill hidden">
+        <span id="baseline-pill-text">Baseline</span>
+        <button id="btn-unpin-baseline" class="pill-close" title="Clear baseline">&times;</button>
+      </div>
+      <button id="btn-refresh" class="btn" title="Refresh trace list (R)">Refresh</button>
       <button id="btn-clear" class="btn btn-danger">Clear</button>
+      <button id="btn-shortcuts" class="btn btn-icon" title="Keyboard shortcuts (?)">?</button>
     </div>
   </header>
 
-  <main class="layout">
-    <aside class="sidebar">
+  <main id="layout" class="layout">
+    <aside id="sidebar" class="sidebar">
       <div class="sidebar-header">
         <span>Requests</span>
         <span id="req-count" class="muted">0</span>
       </div>
+      <div class="sidebar-controls">
+        <input id="filter-uri" class="sidebar-search" type="search" placeholder="Filter by URI... (/)" autocomplete="off">
+        <div id="quick-filters" class="quick-filters">
+          <button class="chip active" data-qfilter="all">All</button>
+          <button class="chip" data-qfilter="n1">N+1</button>
+          <button class="chip" data-qfilter="sql">SQL</button>
+          <button class="chip" data-qfilter="slow">Slow</button>
+          <button class="chip" data-qfilter="incomplete">Incomplete</button>
+        </div>
+      </div>
       <div id="trace-list" class="trace-list"></div>
     </aside>
+
+    <div id="sidebar-resizer" class="sidebar-resizer" title="Drag to resize sidebar (double-click to reset)"></div>
 
     <section class="detail">
       <div id="empty-state" class="empty-state">
         <p>Select a request on the left or execute a PHP request with <code>inspector.enabled=1</code>.</p>
+        <p class="muted hint-line">Press <kbd>?</kbd> for shortcuts · <kbd>B</kbd> to toggle sidebar.</p>
       </div>
 
       <div id="trace-view" class="trace-view hidden">
         <div class="detail-header">
-          <div>
+          <div class="detail-title-wrap">
             <div class="detail-title">
               <span id="d-method" class="method-tag">GET</span>
               <span id="d-uri" class="uri-text">/</span>
@@ -46,6 +65,7 @@
             <div id="d-meta" class="muted meta-line"></div>
           </div>
           <div class="detail-actions">
+            <button id="btn-pin-baseline" class="btn" title="Pin this request as baseline to compare metrics">Pin Baseline</button>
             <a id="btn-perfetto" class="btn" href="#" download>Export Perfetto JSON</a>
           </div>
         </div>
@@ -53,21 +73,48 @@
         <div id="kpi-strip" class="kpi-strip"></div>
 
         <nav class="tabs">
-          <button class="tab active" data-tab="flame">Timeline / Flame Graph</button>
-          <button class="tab" data-tab="database">Database <span id="tab-db-badge" class="badge badge-muted">0</span></button>
-          <button class="tab" data-tab="hotspots">Hotspots</button>
-          <button class="tab" data-tab="tree">Call Tree</button>
+          <button class="tab active" data-tab="flame">Timeline / Flame Graph <kbd class="tab-kbd">1</kbd></button>
+          <button class="tab" data-tab="database">Database <span id="tab-db-badge" class="badge badge-muted">0</span> <kbd class="tab-kbd">2</kbd></button>
+          <button class="tab" data-tab="hotspots">Hotspots <kbd class="tab-kbd">3</kbd></button>
+          <button class="tab" data-tab="tree">Call Tree <kbd class="tab-kbd">4</kbd></button>
         </nav>
 
         <div id="tab-flame" class="tab-panel active">
           <div class="flame-toolbar">
-            <span id="zoom-info" class="muted">Full request</span>
-            <button id="btn-reset-zoom" class="btn btn-sm">Reset Zoom</button>
+            <div class="flame-search-group">
+              <div class="segmented" title="Switch between chronological Timeline and Left-Heavy Aggregated Flame (M)">
+                <button id="btn-mode-timeline" class="seg-btn active" data-view-mode="timeline">Timeline</button>
+                <button id="btn-mode-flame" class="seg-btn" data-view-mode="flame">Flame</button>
+              </div>
+              <input id="flame-search" class="flame-search-input" type="search" placeholder="Highlight span or SQL... (/)" autocomplete="off">
+              <span id="flame-search-info" class="search-info hidden"></span>
+              <button id="btn-match-prev" class="btn btn-sm hidden" title="Previous match (Shift+Enter)">Prev</button>
+              <button id="btn-match-next" class="btn btn-sm hidden" title="Next match (Enter)">Next</button>
+            </div>
+            <div class="flame-controls">
+              <label class="control-label">
+                <span>Color</span>
+                <select id="flame-color-mode" class="select-sm">
+                  <option value="namespace">Namespace</option>
+                  <option value="heat">Self-Time Heat</option>
+                  <option value="category">Category</option>
+                </select>
+              </label>
+              <span id="zoom-info" class="muted zoom-info">Full request</span>
+              <button id="btn-reset-zoom" class="btn btn-sm" title="Reset zoom (0)">Reset</button>
+            </div>
           </div>
-          <div class="flame-wrap">
+
+          <div class="minimap-wrap" title="Drag to pan or resize viewport; double-click to reset zoom">
+            <canvas id="flame-minimap"></canvas>
+          </div>
+
+          <div id="flame-wrap" class="flame-wrap">
             <canvas id="flame-canvas"></canvas>
             <div id="flame-tooltip" class="tooltip hidden"></div>
           </div>
+
+          <div id="span-inspector" class="span-inspector hidden"></div>
         </div>
 
         <div id="tab-database" class="tab-panel">
@@ -82,6 +129,7 @@
                   <th>Op</th>
                   <th>Origin</th>
                   <th>SQL</th>
+                  <th></th>
                 </tr>
               </thead>
               <tbody id="db-queries-body"></tbody>
@@ -128,6 +176,42 @@
       </div>
     </section>
   </main>
+
+  <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>Keyboard Shortcuts</span>
+        <button id="btn-close-shortcuts" class="btn btn-sm">Esc</button>
+      </div>
+      <div class="shortcut-grid">
+        <div class="shortcut-group">
+          <h4>Timeline / Flame Graph</h4>
+          <div class="shortcut-row"><span>Zoom in / out (at cursor)</span><span><kbd>Wheel</kbd> or <kbd>W</kbd> / <kbd>S</kbd></span></div>
+          <div class="shortcut-row"><span>Pan timeline (2D X/Y)</span><span><kbd>Drag</kbd> or <kbd>A</kbd> / <kbd>D</kbd></span></div>
+          <div class="shortcut-row"><span>Scroll vertically (tall stack)</span><span><kbd>Shift</kbd> + <kbd>Wheel</kbd></span></div>
+          <div class="shortcut-row"><span>Measure / select time range</span><span><kbd>Shift</kbd> + <kbd>Drag</kbd></span></div>
+          <div class="shortcut-row"><span>Toggle Timeline / Flame mode</span><span><kbd>M</kbd></span></div>
+          <div class="shortcut-row"><span>Select span / Zoom span</span><span><kbd>Click</kbd> / <kbd>DblClick</kbd></span></div>
+          <div class="shortcut-row"><span>Zoom to selected span or range</span><span><kbd>F</kbd></span></div>
+          <div class="shortcut-row"><span>Reset zoom</span><span><kbd>0</kbd></span></div>
+          <div class="shortcut-row"><span>Next / previous search match</span><span><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></span></div>
+        </div>
+        <div class="shortcut-group">
+          <h4>Navigation & Global</h4>
+          <div class="shortcut-row"><span>Toggle Requests sidebar</span><span><kbd>B</kbd> or <kbd>Ctrl</kbd>+<kbd>B</kbd></span></div>
+          <div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></span></div>
+          <div class="shortcut-row"><span>Previous / next request</span><span><kbd>K</kbd> / <kbd>J</kbd> or <kbd>Up</kbd> / <kbd>Down</kbd></span></div>
+          <div class="shortcut-row"><span>Focus search</span><span><kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></span></div>
+          <div class="shortcut-row"><span>Pause / resume live SSE</span><span><kbd>P</kbd></span></div>
+          <div class="shortcut-row"><span>Refresh request list</span><span><kbd>R</kbd></span></div>
+          <div class="shortcut-row"><span>Close / clear selection</span><span><kbd>Esc</kbd></span></div>
+          <div class="shortcut-row"><span>Toggle this help</span><span><kbd>?</kbd></span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
 
   <script src="/app.js"></script>
 </body>
