@@ -59,6 +59,7 @@ typedef struct inspector_http_exec_result_t {
     uint64_t tls_ns;
     uint64_t ttfb_ns;
     uint64_t download_ns;
+    uint64_t libcurl_total_ns;
     uint64_t upload_bytes;
     uint64_t download_bytes;
     uint16_t status_code;
@@ -67,6 +68,7 @@ typedef struct inspector_http_exec_result_t {
     bool handle_reused;
     bool connection_reused;
     bool is_error;
+    bool is_async;
 } inspector_http_exec_result_t;
 
 typedef struct inspector_http_view_t {
@@ -180,6 +182,22 @@ void inspector_bridge_curl_exec_begin(uintptr_t frame_ptr,
                                       size_t origin_func_len);
 void inspector_bridge_curl_exec_end(uintptr_t frame_ptr,
                                     const inspector_http_exec_result_t *res);
+
+uint64_t inspector_bridge_curl_multi_add(uint64_t mh_key,
+                                         const char *origin_file,
+                                         size_t origin_file_len,
+                                         uint32_t origin_line,
+                                         const char *origin_func,
+                                         size_t origin_func_len);
+void inspector_bridge_curl_multi_exec_begin(uint64_t mh_key);
+void inspector_bridge_curl_multi_exec_end(uint64_t mh_key);
+void inspector_bridge_curl_multi_mark_error(uint64_t multi_req_id);
+bool inspector_bridge_curl_multi_pending_started(uint64_t multi_req_id);
+uint64_t inspector_bridge_curl_multi_pending_mh(uint64_t multi_req_id);
+void inspector_bridge_curl_multi_cancel(uint64_t multi_req_id);
+void inspector_bridge_curl_multi_cancel_mh(uint64_t mh_key);
+void inspector_bridge_curl_multi_finish(uint64_t multi_req_id,
+                                        const inspector_http_exec_result_t *res);
 
 void inspector_bridge_get_stats(inspector_stats_t *out);
 size_t inspector_bridge_event_count(void);

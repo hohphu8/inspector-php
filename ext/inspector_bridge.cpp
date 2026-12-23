@@ -27,6 +27,31 @@ std::string_view make_sv(const char *ptr, size_t len) noexcept {
     return (ptr != nullptr && len > 0) ? std::string_view(ptr, len) : std::string_view{};
 }
 
+inspector::HttpExecResult to_cpp_http_result(const inspector_http_exec_result_t *res) noexcept {
+    inspector::HttpExecResult cpp_res{};
+    if (res != nullptr) {
+        cpp_res.method = make_sv(res->method, res->method_len);
+        cpp_res.raw_url = make_sv(res->raw_url, res->raw_url_len);
+        cpp_res.scheme = make_sv(res->scheme, res->scheme_len);
+        cpp_res.dns_ns = res->dns_ns;
+        cpp_res.connect_ns = res->connect_ns;
+        cpp_res.tls_ns = res->tls_ns;
+        cpp_res.ttfb_ns = res->ttfb_ns;
+        cpp_res.download_ns = res->download_ns;
+        cpp_res.libcurl_total_ns = res->libcurl_total_ns;
+        cpp_res.upload_bytes = res->upload_bytes;
+        cpp_res.download_bytes = res->download_bytes;
+        cpp_res.status_code = res->status_code;
+        cpp_res.curl_errno = res->curl_errno;
+        cpp_res.redirect_count = res->redirect_count;
+        cpp_res.handle_reused = res->handle_reused;
+        cpp_res.connection_reused = res->connection_reused;
+        cpp_res.is_error = res->is_error;
+        cpp_res.is_async = res->is_async;
+    }
+    return cpp_res;
+}
+
 }  // namespace
 
 extern "C" {
@@ -239,26 +264,52 @@ void inspector_bridge_curl_exec_begin(uintptr_t frame_ptr,
 
 void inspector_bridge_curl_exec_end(uintptr_t frame_ptr,
                                     const inspector_http_exec_result_t *res) {
-    inspector::HttpExecResult cpp_res{};
-    if (res != nullptr) {
-        cpp_res.method = make_sv(res->method, res->method_len);
-        cpp_res.raw_url = make_sv(res->raw_url, res->raw_url_len);
-        cpp_res.scheme = make_sv(res->scheme, res->scheme_len);
-        cpp_res.dns_ns = res->dns_ns;
-        cpp_res.connect_ns = res->connect_ns;
-        cpp_res.tls_ns = res->tls_ns;
-        cpp_res.ttfb_ns = res->ttfb_ns;
-        cpp_res.download_ns = res->download_ns;
-        cpp_res.upload_bytes = res->upload_bytes;
-        cpp_res.download_bytes = res->download_bytes;
-        cpp_res.status_code = res->status_code;
-        cpp_res.curl_errno = res->curl_errno;
-        cpp_res.redirect_count = res->redirect_count;
-        cpp_res.handle_reused = res->handle_reused;
-        cpp_res.connection_reused = res->connection_reused;
-        cpp_res.is_error = res->is_error;
-    }
-    g_runtime.on_curl_exec_end(frame_ptr, cpp_res);
+    g_runtime.on_curl_exec_end(frame_ptr, to_cpp_http_result(res));
+}
+
+uint64_t inspector_bridge_curl_multi_add(uint64_t mh_key,
+                                         const char *origin_file,
+                                         size_t origin_file_len,
+                                         uint32_t origin_line,
+                                         const char *origin_func,
+                                         size_t origin_func_len) {
+    return g_runtime.on_curl_multi_add(mh_key,
+                                       make_sv(origin_file, origin_file_len),
+                                       origin_line,
+                                       make_sv(origin_func, origin_func_len));
+}
+
+void inspector_bridge_curl_multi_exec_begin(uint64_t mh_key) {
+    g_runtime.on_curl_multi_exec_begin(mh_key);
+}
+
+void inspector_bridge_curl_multi_exec_end(uint64_t mh_key) {
+    g_runtime.on_curl_multi_exec_end(mh_key);
+}
+
+void inspector_bridge_curl_multi_mark_error(uint64_t multi_req_id) {
+    g_runtime.on_curl_multi_mark_error(multi_req_id);
+}
+
+bool inspector_bridge_curl_multi_pending_started(uint64_t multi_req_id) {
+    return g_runtime.is_curl_multi_pending_started(multi_req_id);
+}
+
+uint64_t inspector_bridge_curl_multi_pending_mh(uint64_t multi_req_id) {
+    return g_runtime.curl_multi_pending_mh(multi_req_id);
+}
+
+void inspector_bridge_curl_multi_cancel(uint64_t multi_req_id) {
+    g_runtime.on_curl_multi_cancel(multi_req_id);
+}
+
+void inspector_bridge_curl_multi_cancel_mh(uint64_t mh_key) {
+    g_runtime.on_curl_multi_cancel_mh(mh_key);
+}
+
+void inspector_bridge_curl_multi_finish(uint64_t multi_req_id,
+                                        const inspector_http_exec_result_t *res) {
+    g_runtime.on_curl_multi_finish(multi_req_id, to_cpp_http_result(res));
 }
 
 void inspector_bridge_get_stats(inspector_stats_t *out) {
