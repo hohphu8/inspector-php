@@ -40,6 +40,7 @@
           <button class="chip active" data-qfilter="all">All</button>
           <button class="chip" data-qfilter="n1">N+1</button>
           <button class="chip" data-qfilter="sql">SQL</button>
+          <button class="chip" data-qfilter="http">HTTP</button>
           <button class="chip" data-qfilter="slow">Slow</button>
           <button class="chip" data-qfilter="incomplete">Incomplete</button>
         </div>
@@ -78,6 +79,7 @@
           <button class="tab" data-tab="hotspots">Hotspots <kbd class="tab-kbd">3</kbd></button>
           <button class="tab" data-tab="tree">Call Tree <kbd class="tab-kbd">4</kbd></button>
           <button class="tab" data-tab="compare">Compare <span id="tab-compare-badge" class="badge badge-muted hidden"></span> <kbd class="tab-kbd">5</kbd></button>
+          <button class="tab" data-tab="network">Network <span id="tab-net-badge" class="badge badge-muted">0</span> <kbd class="tab-kbd">6</kbd></button>
         </nav>
 
         <div id="tab-flame" class="tab-panel active">
@@ -87,7 +89,7 @@
                 <button id="btn-mode-timeline" class="seg-btn active" data-view-mode="timeline">Timeline</button>
                 <button id="btn-mode-flame" class="seg-btn" data-view-mode="flame">Flame</button>
               </div>
-              <input id="flame-search" class="flame-search-input" type="search" placeholder="Highlight span or SQL... (/)" autocomplete="off">
+              <input id="flame-search" class="flame-search-input" type="search" placeholder="Highlight span, SQL, or HTTP... (/)" autocomplete="off">
               <span id="flame-search-info" class="search-info hidden"></span>
               <button id="btn-match-prev" class="btn btn-sm hidden" title="Previous match (Shift+Enter)">Prev</button>
               <button id="btn-match-next" class="btn btn-sm hidden" title="Next match (Enter)">Next</button>
@@ -178,6 +180,60 @@
         <div id="tab-compare" class="tab-panel">
           <div id="compare-root" class="compare-root"></div>
         </div>
+
+        <div id="tab-network" class="tab-panel">
+          <div id="net-summary" class="net-summary"></div>
+          <div id="net-alerts" class="db-alerts"></div>
+          <div id="net-groups-wrap" class="net-groups-wrap hidden">
+            <div class="compare-section-head">
+              <h3>Endpoints by Host</h3>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="num">Calls</th>
+                    <th>Method</th>
+                    <th>Host</th>
+                    <th>Endpoint</th>
+                    <th class="num">Total</th>
+                    <th class="num">Max</th>
+                    <th class="num">Transfer</th>
+                    <th>Origin</th>
+                  </tr>
+                </thead>
+                <tbody id="net-groups-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="compare-section-head">
+            <h3>HTTP Waterfall</h3>
+            <div class="net-legend">
+              <span><i class="wf-dot wf-dns"></i>DNS</span>
+              <span><i class="wf-dot wf-conn"></i>TCP</span>
+              <span><i class="wf-dot wf-tls"></i>TLS</span>
+              <span><i class="wf-dot wf-ttfb"></i>TTFB</span>
+              <span><i class="wf-dot wf-dl"></i>Download</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="num">#</th>
+                  <th>Status</th>
+                  <th>Method</th>
+                  <th>Target</th>
+                  <th>Origin</th>
+                  <th class="num">Size</th>
+                  <th class="num">Duration</th>
+                  <th class="wf-col">Waterfall</th>
+                </tr>
+              </thead>
+              <tbody id="net-waterfall-body"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </section>
   </main>
@@ -204,7 +260,7 @@
         <div class="shortcut-group">
           <h4>Navigation & Global</h4>
           <div class="shortcut-row"><span>Toggle Requests sidebar</span><span><kbd>B</kbd> or <kbd>Ctrl</kbd>+<kbd>B</kbd></span></div>
-          <div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd></span></div>
+          <div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd></span></div>
           <div class="shortcut-row"><span>Previous / next request</span><span><kbd>K</kbd> / <kbd>J</kbd> or <kbd>Up</kbd> / <kbd>Down</kbd></span></div>
           <div class="shortcut-row"><span>Focus search</span><span><kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></span></div>
           <div class="shortcut-row"><span>Pause / resume live SSE</span><span><kbd>P</kbd></span></div>

@@ -56,7 +56,7 @@
       : DEFAULT_SIDEBAR_W,
     sidebarCollapsed: Boolean(initialPrefs.sidebarCollapsed),
     activeTab: "flame",
-    dirtyTabs: { flame: false, database: false, hotspots: false, tree: false, compare: false },
+    dirtyTabs: { flame: false, database: false, hotspots: false, tree: false, compare: false, network: false },
     activeAbort: null,
     requestSeq: 0,
     listAbort: null,
@@ -98,6 +98,7 @@
     searchExactTarget: null, // { name, filename } for exact symbol navigation from Compare/Hotspots
     searchMatchNodes: new Set(),
     searchMatchQueries: new Set(),
+    searchMatchHttp: new Set(),
     searchMatchAgg: new Set(),
     searchMatches: [],
     searchSummaryText: "",
@@ -164,9 +165,15 @@
     hotspotsBody: document.getElementById("hotspots-body"),
     tabDbBadge: document.getElementById("tab-db-badge"),
     tabCompareBadge: document.getElementById("tab-compare-badge"),
+    tabNetBadge: document.getElementById("tab-net-badge"),
     compareRoot: document.getElementById("compare-root"),
     dbAlerts: document.getElementById("db-alerts"),
     dbQueriesBody: document.getElementById("db-queries-body"),
+    netSummary: document.getElementById("net-summary"),
+    netAlerts: document.getElementById("net-alerts"),
+    netGroupsWrap: document.getElementById("net-groups-wrap"),
+    netGroupsBody: document.getElementById("net-groups-body"),
+    netWaterfallBody: document.getElementById("net-waterfall-body"),
     treeInfo: document.getElementById("tree-info"),
     treeViewport: document.getElementById("tree-viewport"),
     treeSpacer: document.getElementById("tree-spacer"),
@@ -197,6 +204,42 @@
     return (bytes / (1024 * 1024)).toFixed(2) + " MiB";
   }
 
+  function fmtBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+
+  function renderHttpStatusHtml(h) {
+    const parts = [];
+    if (h.status_code > 0) {
+      const cls =
+        h.status_code >= 400
+          ? "badge-err"
+          : h.error || h.status_code >= 300
+            ? "badge-warn"
+            : "badge-ok";
+      parts.push(`<span class="badge ${cls}">${h.status_code}</span>`);
+      if (h.error && h.status_code < 400) {
+        parts.push(
+          h.curl_errno > 0
+            ? `<span class="badge badge-err">cURL #${h.curl_errno}</span>`
+            : '<span class="badge badge-err">transfer err</span>'
+        );
+      } else if (h.curl_errno > 0) {
+        parts.push(`<span class="badge badge-err">cURL #${h.curl_errno}</span>`);
+      }
+    } else {
+      parts.push(
+        h.curl_errno > 0
+          ? `<span class="badge badge-err">cURL #${h.curl_errno}</span>`
+          : '<span class="badge badge-err">error</span>'
+      );
+    }
+    return parts.join(" ");
+  }
+
   function esc(str) {
     return String(str)
       .replace(/&/g, "&amp;")
@@ -220,6 +263,11 @@
     const qs = state.detail.queries || [];
     for (let i = 0; i < qs.length; i++) {
       const end = qs[i].start_ns + Math.max(1, qs[i].duration_ns);
+      if (end > dur) dur = end;
+    }
+    const hrs = state.detail.http_requests || [];
+    for (let i = 0; i < hrs.length; i++) {
+      const end = hrs[i].start_ns + Math.max(1, hrs[i].duration_ns);
       if (end > dur) dur = end;
     }
     return dur;
@@ -414,6 +462,10 @@
       total_query_ns: detail.analysis.total_query_ns || 0,
       n_plus_one_groups: detail.analysis.n_plus_one_groups || 0,
       query_errors: queryErrors,
+      total_http_requests: detail.analysis.total_http_requests || 0,
+      total_http_ns: detail.analysis.total_http_ns || 0,
+      http_errors: detail.analysis.http_errors || 0,
+      repeated_http_groups: detail.analysis.repeated_http_groups || 0,
     };
   }
 
@@ -429,6 +481,10 @@
       total_query_ns: s.query_time_ns || 0,
       n_plus_one_groups: s.n_plus_one_count || 0,
       query_errors: s.query_errors || 0,
+      total_http_requests: s.http_count || 0,
+      total_http_ns: s.http_time_ns || 0,
+      http_errors: s.http_errors || 0,
+      repeated_http_groups: s.http_repeated_count || 0,
     };
   }
 
@@ -496,6 +552,9 @@
     if (state.quickFilter === "sql") {
       return list.filter((t) => (t.query_count || 0) > 0);
     }
+    if (state.quickFilter === "http") {
+      return list.filter((t) => (t.http_count || 0) > 0);
+    }
     if (state.quickFilter === "slow") {
       return list.filter((t) => (t.duration_ns || 0) >= slowThr);
     }
@@ -512,6 +571,7 @@
       all: list.length,
       n1: list.filter((t) => (t.n_plus_one_count || 0) > 0).length,
       sql: list.filter((t) => (t.query_count || 0) > 0).length,
+      http: list.filter((t) => (t.http_count || 0) > 0).length,
       slow: list.filter((t) => (t.duration_ns || 0) >= slowThr).length,
       incomplete: list.filter((t) => Boolean(t.incomplete)).length,
     };
@@ -519,6 +579,7 @@
       all: "All",
       n1: "N+1",
       sql: "SQL",
+      http: "HTTP",
       slow: "Slow",
       incomplete: "Incomplete",
     };
@@ -601,14 +662,16 @@
         const active = t.id === state.selectedId ? " active" : "";
         const warn = t.incomplete ? ' <span class="badge badge-warn">incomplete</span>' : "";
         const sqlTag = t.query_count > 0 ? ` · ${t.query_count} SQL` : "";
+        const httpTag = t.http_count > 0 ? ` · ${t.http_count} HTTP` : "";
         const n1Badge = t.n_plus_one_count > 0 ? ' <span class="badge badge-err">N+1</span>' : "";
+        const httpErrBadge = t.http_errors > 0 ? ' <span class="badge badge-err">HTTP err</span>' : "";
         const baseBadge =
           state.baseline && state.baseline.id === t.id
             ? ' <span class="badge badge-accent">base</span>'
             : "";
         const pctNum = clamp((t.duration_ns * 100) / maxDur, 2, 100);
         const barCls =
-          t.n_plus_one_count > 0 || pctNum >= 85
+          t.n_plus_one_count > 0 || t.http_errors > 0 || pctNum >= 85
             ? "trace-dur-bar err"
             : pctNum >= 55
               ? "trace-dur-bar warn"
@@ -622,8 +685,8 @@
               ${baseBadge}
             </div>
             <div class="trace-row-sub">
-              <span>${fmtMs(t.duration_ns)} ms · ${fmtMem(t.peak_memory_bytes)}${sqlTag}</span>
-              <span>${t.total_calls} calls${n1Badge}${warn}</span>
+              <span>${fmtMs(t.duration_ns)} ms · ${fmtMem(t.peak_memory_bytes)}${sqlTag}${httpTag}</span>
+              <span>${t.total_calls} calls${n1Badge}${httpErrBadge}${warn}</span>
             </div>
             <div class="${barCls}" style="width:${pctNum.toFixed(1)}%"></div>
           </div>`;
@@ -833,7 +896,7 @@
       state.minimapCacheKey = "";
       state.compareData = null;
       state.compareError = "";
-      state.dirtyTabs = { flame: true, database: true, hotspots: true, tree: true, compare: true };
+      state.dirtyTabs = { flame: true, database: true, hotspots: true, tree: true, compare: true, network: true };
 
       recomputeFlameSearch();
       renderDetail();
@@ -880,6 +943,11 @@
       if (state.dirtyTabs.compare || state.compareError) {
         loadAndRenderCompare();
         state.dirtyTabs.compare = false;
+      }
+    } else if (state.activeTab === "network") {
+      if (state.dirtyTabs.network) {
+        renderNetwork();
+        state.dirtyTabs.network = false;
       }
     }
   }
@@ -931,9 +999,31 @@
             ? "badge badge-ok"
             : "badge badge-muted";
 
+    const httpReqs = d.http_requests || [];
+    const httpCount = a.total_http_requests || httpReqs.length || 0;
+    const httpErrs = a.http_errors || 0;
+    const httpRep = a.repeated_http_groups || 0;
+    els.tabNetBadge.textContent = String(httpCount);
+    els.tabNetBadge.className =
+      httpErrs > 0
+        ? "badge badge-err"
+        : httpRep > 0
+          ? "badge badge-warn"
+          : httpCount > 0
+            ? "badge badge-ok"
+            : "badge badge-muted";
+
     const sqlKpi =
       a.total_queries > 0
         ? `${a.total_queries} (${fmtMs(a.total_query_ns)} ms)`
+        : "0";
+
+    const httpKpiExtra = [];
+    if (httpErrs > 0) httpKpiExtra.push(`<span class="badge badge-err">${httpErrs} err</span>`);
+    if (httpRep > 0) httpKpiExtra.push(`<span class="badge badge-warn">${httpRep} rep</span>`);
+    const httpKpi =
+      httpCount > 0
+        ? `${httpCount} (${fmtDur(a.total_http_ns || 0)})${httpKpiExtra.length ? " " + httpKpiExtra.join(" ") : ""}`
         : "0";
 
     const healthBadges = [];
@@ -974,6 +1064,13 @@
           base.total_queries
         )
       : "";
+    const httpDelta = base
+      ? formatDeltaHtml(
+          httpCount - (base.total_http_requests || 0),
+          (v) => `${v} HTTP`,
+          base.total_http_requests || 0
+        )
+      : "";
     const healthDiff = base
       ? (a.n_plus_one_groups || 0) + queryErrors - (base.n_plus_one_groups + base.query_errors)
       : 0;
@@ -989,6 +1086,7 @@
       ["Calls", String(a.total_calls), callDelta],
       ["SQL Queries", sqlKpi, sqlDelta],
       ["SQL Health", sqlHealthKpi, healthDelta],
+      ["HTTP Outbound", httpKpi, httpDelta],
       ["Status", statusBadge, ""],
     ]
       .map(
@@ -1029,6 +1127,7 @@
   function recomputeFlameSearch() {
     state.searchMatchNodes.clear();
     state.searchMatchQueries.clear();
+    state.searchMatchHttp.clear();
     state.searchMatchAgg.clear();
     state.searchMatches = [];
     state.searchSummaryText = "";
@@ -1093,6 +1192,17 @@
             intervals.push([qr.start_ns, end]);
           }
         }
+        const httpReqs = d.http_requests || [];
+        for (let i = 0; i < httpReqs.length; i++) {
+          const hr = httpReqs[i];
+          const hay = `${hr.method} ${hr.host} ${hr.path} ${hr.status_code} ${hr.origin_file || ""} ${hr.origin_func || ""}`.toLowerCase();
+          if (hay.includes(q)) {
+            state.searchMatchHttp.add(i);
+            const end = hr.start_ns + Math.max(1, hr.duration_ns);
+            state.searchMatches.push({ type: "http", httpIdx: i, startNs: hr.start_ns, endNs: end });
+            intervals.push([hr.start_ns, end]);
+          }
+        }
       }
     }
 
@@ -1130,6 +1240,8 @@
       state.selectedSpan = { type: "php", nodeId: m.nodeId };
     } else if (m.type === "sql") {
       state.selectedSpan = { type: "sql", queryIdx: m.queryIdx };
+    } else if (m.type === "http") {
+      state.selectedSpan = { type: "http", httpIdx: m.httpIdx };
     } else {
       state.selectedSpan = { type: "agg", aggId: m.aggId };
     }
@@ -1275,6 +1387,12 @@
       const dur = Math.max(1, q.duration_ns);
       const pad = Math.max(dur * 2, 20_000);
       animateZoom(Math.max(0, q.start_ns - pad), Math.min(total, q.start_ns + dur + pad));
+    } else if (state.selectedSpan.type === "http") {
+      const h = (state.detail.http_requests || [])[state.selectedSpan.httpIdx];
+      if (!h) return;
+      const dur = Math.max(1, h.duration_ns);
+      const pad = Math.max(dur * 0.5, 20_000);
+      animateZoom(Math.max(0, h.start_ns - pad), Math.min(total, h.start_ns + dur + pad));
     } else if (state.selectedSpan.type === "agg") {
       const a = state.aggById.get(state.selectedSpan.aggId);
       if (!a) return;
@@ -1339,8 +1457,10 @@
       }
     } else {
       const queries = d.queries || [];
-      const sqlStripH = queries.length > 0 ? 8 : 0;
-      const phpAreaH = height - 4 - sqlStripH;
+      const httpReqs = d.http_requests || [];
+      const sqlStripH = queries.length > 0 ? 7 : 0;
+      const httpStripH = httpReqs.length > 0 ? 7 : 0;
+      const phpAreaH = Math.max(12, height - 4 - sqlStripH - httpStripH);
       const maxRows = Math.max(1, state.baseTotalRows);
       const rowStep = clamp(phpAreaH / maxRows, 1.5, 4.5);
 
@@ -1361,12 +1481,22 @@
       }
 
       if (queries.length > 0) {
-        const ySql = height - sqlStripH + 1;
+        const ySql = height - sqlStripH - httpStripH + 1;
         for (const q of queries) {
           const x0 = padX + (q.start_ns / totalDur) * plotW;
           const x1 = padX + ((q.start_ns + Math.max(1, q.duration_ns)) / totalDur) * plotW;
           ctx.fillStyle = q.error ? "#ef4444" : "#14b8a6";
           ctx.fillRect(x0, ySql, Math.max(1.5, x1 - x0), 5);
+        }
+      }
+
+      if (httpReqs.length > 0) {
+        const yHttp = height - httpStripH + 1;
+        for (const h of httpReqs) {
+          const x0 = padX + (h.start_ns / totalDur) * plotW;
+          const x1 = padX + ((h.start_ns + Math.max(1, h.duration_ns)) / totalDur) * plotW;
+          ctx.fillStyle = h.error ? "#ef4444" : "#38bdf8";
+          ctx.fillRect(x0, yHttp, Math.max(1.5, x1 - x0), 5);
         }
       }
     }
@@ -1521,8 +1651,11 @@
 
     let totalRows = 1;
     const queries = d.queries || [];
+    const httpReqs = d.http_requests || [];
     const sqlPlaced = [];
+    const httpPlaced = [];
     const sqlRow = state.baseTotalRows;
+    let httpRow = state.baseTotalRows;
 
     if (state.viewMode === "flame") {
       totalRows = Math.max(2, state.aggMaxDepth + 2);
@@ -1560,6 +1693,42 @@
           }
           laneEnds[lane] = x0 + w;
           sqlPlaced.push({ idx, q, x0, w, lane });
+        }
+        totalRows += 1 + Math.max(1, laneEnds.length);
+      }
+      httpRow = totalRows;
+      if (httpReqs.length > 0) {
+        const laneEnds = [];
+        const maxHttpLanes = 6;
+        for (let idx = 0; idx < httpReqs.length; idx++) {
+          const hr = httpReqs[idx];
+          const hEnd = Math.max(hr.start_ns + hr.duration_ns, hr.start_ns + 1);
+          if (hEnd < viewStart || hr.start_ns > viewEnd) continue;
+
+          const x0 = padX + Math.max(0, (hr.start_ns - viewStart) / viewSpan) * plotW;
+          const x1 = padX + Math.min(1, (hEnd - viewStart) / viewSpan) * plotW;
+          const w = Math.max(3.0, x1 - x0);
+
+          let lane = -1;
+          for (let l = 0; l < laneEnds.length; l++) {
+            if (laneEnds[l] <= x0 - 1) {
+              lane = l;
+              break;
+            }
+          }
+          if (lane === -1) {
+            if (laneEnds.length < maxHttpLanes) {
+              lane = laneEnds.length;
+              laneEnds.push(0);
+            } else {
+              lane = 0;
+              for (let l = 1; l < laneEnds.length; l++) {
+                if (laneEnds[l] < laneEnds[lane]) lane = l;
+              }
+            }
+          }
+          laneEnds[lane] = x0 + w;
+          httpPlaced.push({ idx, hr, x0, w, lane });
         }
         totalRows += 1 + Math.max(1, laneEnds.length);
       }
@@ -1699,6 +1868,8 @@
       state.selectedSpan && state.selectedSpan.type === "php" ? state.selectedSpan.nodeId : null;
     const selectedSqlIdx =
       state.selectedSpan && state.selectedSpan.type === "sql" ? state.selectedSpan.queryIdx : null;
+    const selectedHttpIdx =
+      state.selectedSpan && state.selectedSpan.type === "http" ? state.selectedSpan.httpIdx : null;
 
     ctx.font = "12px ui-monospace, monospace";
     const rowLastSubPx = new Map();
@@ -1793,6 +1964,51 @@
         }
 
         state.rects.push({ x: x0, y: ySql, w, h, query: q, queryIdx: idx });
+      }
+      ctx.globalAlpha = 1.0;
+    }
+
+    if (httpReqs.length > 0) {
+      const yHttpHdr = padTop + httpRow * rowH + 10;
+      ctx.fillStyle = "#38bdf8";
+      ctx.font = "11px ui-monospace, monospace";
+      ctx.fillText(`HTTP Outbound (${httpReqs.length})`, padX, yHttpHdr);
+
+      ctx.font = "12px ui-monospace, monospace";
+      for (const item of httpPlaced) {
+        const { idx, hr, x0, w, lane } = item;
+        const yHttp = padTop + (httpRow + 1 + lane) * rowH;
+        const isSelected = selectedHttpIdx === idx;
+        const isMatch = hasSearch && state.searchMatchHttp.has(idx);
+        const dim = (hasSearch && !isMatch) || (!hasSearch && state.selectedSpan && !isSelected);
+
+        ctx.globalAlpha = dim ? 0.34 : 1.0;
+        ctx.fillStyle = hr.error ? "#991b1b" : isMatch ? "#d97706" : "#0369a1";
+        ctx.fillRect(x0, yHttp, w, h);
+        ctx.strokeStyle = isSelected
+          ? "#f8fafc"
+          : isMatch
+            ? "#fde047"
+            : "rgba(15, 17, 23, 0.72)";
+        ctx.lineWidth = isSelected ? 2 : 1;
+        ctx.strokeRect(x0 + 0.5, yHttp + 0.5, Math.max(0, w - 1), h - 1);
+
+        if (w >= 48) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x0 + 4, yHttp, w - 8, h);
+          ctx.clip();
+          ctx.fillStyle = "#f0f9ff";
+          const codeTxt = hr.status_code > 0 ? String(hr.status_code) : `ERR#${hr.curl_errno}`;
+          ctx.fillText(
+            `${hr.method} ${hr.host}${hr.path} (${codeTxt} · ${fmtDur(hr.duration_ns)})`,
+            x0 + 5,
+            yHttp + 16
+          );
+          ctx.restore();
+        }
+
+        state.rects.push({ x: x0, y: yHttp, w, h, http: hr, httpIdx: idx });
       }
       ctx.globalAlpha = 1.0;
     }
@@ -1908,6 +2124,29 @@
             ? `${sqlIn} (${fmtDur(sqlOverlapNs)})`
             : `${sqlIn} (${fmtDur(sqlOverlapNs)} in range · ${fmtDur(sqlFullNs)} full query duration)`;
 
+      let httpIn = 0;
+      let httpFullNs = 0;
+      const httpOverlapIntervals = [];
+      for (const hr of d.http_requests || []) {
+        const he = hr.start_ns + Math.max(1, hr.duration_ns);
+        if (he >= startNs && hr.start_ns <= endNs) {
+          httpIn++;
+          httpFullNs += hr.duration_ns;
+          const ovStart = Math.max(hr.start_ns, startNs);
+          const ovEnd = Math.min(he, endNs);
+          if (ovEnd > ovStart) {
+            httpOverlapIntervals.push([ovStart, ovEnd]);
+          }
+        }
+      }
+      const httpOverlapNs = mergeIntervalsTotalNs(httpOverlapIntervals);
+      const httpTimeDesc =
+        httpIn === 0
+          ? "0"
+          : httpOverlapNs === httpFullNs
+            ? `${httpIn} (${fmtDur(httpOverlapNs)})`
+            : `${httpIn} (${fmtDur(httpOverlapNs)} in range · ${fmtDur(httpFullNs)} full HTTP duration)`;
+
       el.className = "span-inspector is-range";
       el.innerHTML = `
         <div class="inspector-top">
@@ -1923,6 +2162,7 @@
         <div class="inspector-meta">
           <span>Overlapping PHP spans: <strong>${callsIn}</strong></span>
           <span>SQL queries in range: <strong>${sqlTimeDesc}</strong></span>
+          <span>HTTP requests in range: <strong>${httpTimeDesc}</strong></span>
         </div>`;
       return;
     }
@@ -2059,7 +2299,250 @@
           <span>Duration: <strong>${fmtDur(q.duration_ns)}</strong></span>
         </div>
         <div class="inspector-sql-box">${esc(q.sql)}</div>`;
+      return;
     }
+
+    if (state.selectedSpan.type === "http") {
+      const h = (d.http_requests || [])[state.selectedSpan.httpIdx];
+      if (!h) {
+        el.classList.add("hidden");
+        return;
+      }
+      const loc = h.origin_file
+        ? `${h.origin_file}:${h.origin_line}` + (h.origin_func ? ` (${h.origin_func})` : "")
+        : "(unknown origin)";
+      const statusBadge = renderHttpStatusHtml(h);
+      const extraBadges = [];
+      if (h.redirect_count > 0) {
+        extraBadges.push(`<span class="badge badge-warn">${h.redirect_count} redir</span>`);
+      }
+      if (h.connection_reused) {
+        extraBadges.push('<span class="badge badge-ok">conn reused</span>');
+      }
+      if (h.handle_reused) {
+        extraBadges.push('<span class="badge badge-muted">handle reused</span>');
+      }
+
+      const caller = findEnclosingPhpNodeForSql(h);
+      let httpCrumbHtml = "";
+      if (caller) {
+        const chain = [];
+        let cur = caller.id;
+        while (cur !== undefined && cur !== null) {
+          const n = state.nodesById.get(cur);
+          if (!n) break;
+          chain.push(n);
+          cur = state.parentById.get(cur);
+        }
+        chain.reverse();
+        const parts = chain.map((n) => {
+          const sym = d.symbols[String(n.symbol_id)];
+          return `<button class="crumb-btn" data-crumb-node="${n.id}" title="${esc(sym ? sym.name : "")}">${esc(shortSymbolName(sym ? sym.name : "<unknown>"))}</button>`;
+        });
+        parts.push(`<span class="crumb-current">HTTP #${state.selectedSpan.httpIdx + 1}</span>`);
+        httpCrumbHtml = `<div class="inspector-breadcrumbs">${parts.join('<span class="crumb-sep">&rsaquo;</span>')}</div>`;
+      }
+
+      const phaseTotal = Math.max(
+        1,
+        h.duration_ns,
+        h.dns_ns + h.connect_ns + h.tls_ns + h.ttfb_ns + h.download_ns
+      );
+      const phaseSum = h.dns_ns + h.connect_ns + h.tls_ns + h.ttfb_ns + h.download_ns;
+      const otherNs = Math.max(0, h.duration_ns - phaseSum);
+      const pctOf = (ns) => ((ns * 100) / phaseTotal).toFixed(2);
+
+      el.className = `span-inspector ${h.error ? "is-error" : "is-http"}`;
+      el.innerHTML = `
+        <div class="inspector-top">
+          <div class="inspector-title">
+            <span class="method-tag">${esc(h.method)}</span>
+            <strong>${esc(h.host)}${esc(h.path)}</strong>
+            ${statusBadge}
+            ${extraBadges.join(" ")}
+          </div>
+          <div class="inspector-actions">
+            <button class="btn btn-sm btn-primary" data-insp-act="zoom">Zoom (F)</button>
+            <button class="btn btn-sm" data-insp-act="jump-net">Network</button>
+            <button class="btn btn-sm" data-insp-act="close">Close</button>
+          </div>
+        </div>
+        ${httpCrumbHtml}
+        <div class="http-phase-bar" title="DNS / TCP Connect / TLS / TTFB / Download">
+          ${h.dns_ns > 0 ? `<div class="wf-seg wf-dns" style="width:${pctOf(h.dns_ns)}%"></div>` : ""}
+          ${h.connect_ns > 0 ? `<div class="wf-seg wf-conn" style="width:${pctOf(h.connect_ns)}%"></div>` : ""}
+          ${h.tls_ns > 0 ? `<div class="wf-seg wf-tls" style="width:${pctOf(h.tls_ns)}%"></div>` : ""}
+          ${h.ttfb_ns > 0 ? `<div class="wf-seg wf-ttfb" style="width:${pctOf(h.ttfb_ns)}%"></div>` : ""}
+          ${h.download_ns > 0 ? `<div class="wf-seg wf-dl" style="width:${pctOf(h.download_ns)}%"></div>` : ""}
+          ${otherNs > 0 ? `<div class="wf-seg wf-other" style="width:${pctOf(otherNs)}%"></div>` : ""}
+        </div>
+        <div class="http-breakdown-grid">
+          <div class="http-phase-row"><span class="phase-lbl"><i class="wf-dot wf-dns"></i>DNS Lookup</span><strong>${fmtDur(h.dns_ns)}</strong></div>
+          <div class="http-phase-row"><span class="phase-lbl"><i class="wf-dot wf-conn"></i>TCP Connect</span><strong>${fmtDur(h.connect_ns)}</strong></div>
+          <div class="http-phase-row"><span class="phase-lbl"><i class="wf-dot wf-tls"></i>TLS Handshake</span><strong>${fmtDur(h.tls_ns)}</strong></div>
+          <div class="http-phase-row"><span class="phase-lbl"><i class="wf-dot wf-ttfb"></i>Waiting (TTFB)</span><strong>${fmtDur(h.ttfb_ns)}</strong></div>
+          <div class="http-phase-row"><span class="phase-lbl"><i class="wf-dot wf-dl"></i>Download</span><strong>${fmtDur(h.download_ns)}</strong></div>
+          <div class="http-phase-row"><span class="phase-lbl">Total</span><strong>${fmtDur(h.duration_ns)}</strong></div>
+        </div>
+        <div class="inspector-meta">
+          <span>Start: <strong>${fmtMs(h.start_ns)} ms</strong></span>
+          <span>Transfer: <strong>&uarr; ${fmtBytes(h.upload_bytes)} / &darr; ${fmtBytes(h.download_bytes)}</strong></span>
+          <span>Origin: <strong>${esc(loc)}</strong></span>
+        </div>`;
+    }
+  }
+
+  // ---- Network Tab ----
+
+  function buildWaterfallBarHtml(h, totalDurNs) {
+    const reqStartPct = clamp((h.start_ns * 100) / totalDurNs, 0, 100);
+    const reqWidthPct = clamp((Math.max(1, h.duration_ns) * 100) / totalDurNs, 0.8, 100 - reqStartPct);
+    const phaseSum = h.dns_ns + h.connect_ns + h.tls_ns + h.ttfb_ns + h.download_ns;
+    const denom = Math.max(1, h.duration_ns, phaseSum);
+    const seg = (ns, cls) =>
+      ns > 0 ? `<span class="wf-seg ${cls}" style="width:${((ns * 100) / denom).toFixed(2)}%"></span>` : "";
+    const otherNs = Math.max(0, h.duration_ns - phaseSum);
+    const inner =
+      phaseSum > 0
+        ? seg(h.dns_ns, "wf-dns") +
+          seg(h.connect_ns, "wf-conn") +
+          seg(h.tls_ns, "wf-tls") +
+          seg(h.ttfb_ns, "wf-ttfb") +
+          seg(h.download_ns, "wf-dl") +
+          seg(otherNs, "wf-other")
+        : `<span class="wf-seg ${h.error ? "wf-conn" : "wf-dl"}" style="width:100%"></span>`;
+    const tip = `Start ${fmtMs(h.start_ns)}ms · DNS ${fmtDur(h.dns_ns)} · TCP ${fmtDur(h.connect_ns)} · TLS ${fmtDur(h.tls_ns)} · TTFB ${fmtDur(h.ttfb_ns)} · DL ${fmtDur(h.download_ns)} · Total ${fmtDur(h.duration_ns)}`;
+    return `<div class="wf-track" title="${esc(tip)}"><div class="wf-bar" style="left:${reqStartPct.toFixed(2)}%;width:${reqWidthPct.toFixed(2)}%">${inner}</div></div>`;
+  }
+
+  function renderNetwork() {
+    const d = state.detail;
+    if (!d) return;
+    const reqs = d.http_requests || [];
+    const groups = d.http_groups || [];
+    const a = d.analysis || {};
+
+    const totalHttp = a.total_http_requests || reqs.length;
+    const totalHttpNs = a.total_http_ns || 0;
+    const upBytes = a.total_http_upload_bytes || 0;
+    const dlBytes = a.total_http_download_bytes || 0;
+    const errCount = a.http_errors || 0;
+    const repGroups = a.repeated_http_groups || 0;
+
+    els.netSummary.innerHTML = [
+      ["HTTP Requests", String(totalHttp)],
+      ["Total HTTP Time", fmtDur(totalHttpNs)],
+      ["Transferred", `&uarr; ${fmtBytes(upBytes)} / &darr; ${fmtBytes(dlBytes)}`],
+      [
+        "HTTP Errors",
+        errCount > 0
+          ? `<span class="badge badge-err">${errCount}</span>`
+          : '<span class="badge badge-ok">0</span>',
+      ],
+      [
+        "Repeated Calls",
+        repGroups > 0
+          ? `<span class="badge badge-warn">${repGroups} group${repGroups === 1 ? "" : "s"}</span>`
+          : '<span class="badge badge-ok">clean</span>',
+      ],
+    ]
+      .map(
+        ([k, v]) => `
+        <div class="kpi">
+          <div class="kpi-label">${k}</div>
+          <div class="kpi-value">${v}</div>
+        </div>`
+      )
+      .join("");
+
+    const alerts = groups.filter((g) => g.is_repeated || g.error_count > 0);
+    if (alerts.length === 0) {
+      els.netAlerts.innerHTML = "";
+    } else {
+      els.netAlerts.innerHTML = alerts
+        .map((g) => {
+          const isSevere = g.error_count > 0;
+          const cls = isSevere ? "db-alert-card n-plus-one" : "db-alert-card";
+          const tags = [];
+          if (g.is_repeated) {
+            tags.push('<span class="badge badge-warn">Repeated HTTP</span>');
+          }
+          if (g.error_count > 0) {
+            tags.push(
+              `<span class="badge badge-err">${g.error_count} ${g.error_count === 1 ? "Error" : "Errors"}</span>`
+            );
+          }
+          const origin = g.origin_file
+            ? `${g.origin_file}:${g.origin_line}` + (g.origin_func ? ` (${g.origin_func})` : "")
+            : "(unknown origin)";
+          return `
+            <div class="${cls}">
+              <div class="db-alert-head">
+                <div>${tags.join(" ")} <strong>Called ${g.count} ${g.count === 1 ? "time" : "times"}</strong></div>
+                <div>Total: ${fmtDur(g.total_ns)} · Max: ${fmtDur(g.max_ns)}</div>
+              </div>
+              <div class="db-alert-sql">${esc(g.method)} ${esc(g.host)}${esc(g.endpoint)}</div>
+              <div class="db-alert-origin"><span>Origin: ${esc(origin)}</span></div>
+            </div>`;
+        })
+        .join("");
+    }
+
+    if (groups.length > 0) {
+      els.netGroupsWrap.classList.remove("hidden");
+      els.netGroupsBody.innerHTML = groups
+        .map((g, gIdx) => {
+          const origin = g.origin_file ? `${g.origin_file}:${g.origin_line}` : "-";
+          const badges = [];
+          if (g.is_repeated) badges.push('<span class="badge badge-warn">rep</span>');
+          if (g.error_count > 0) badges.push(`<span class="badge badge-err">${g.error_count} err</span>`);
+          return `
+            <tr class="net-row" data-http-group-idx="${gIdx}" title="Click to zoom to this endpoint group on Timeline">
+              <td class="num"><strong>${g.count}</strong> ${badges.join(" ")}</td>
+              <td><span class="method-tag">${esc(g.method)}</span></td>
+              <td>${esc(g.host)}</td>
+              <td class="net-target-cell" title="${esc(g.endpoint)}">${esc(g.endpoint)}</td>
+              <td class="num"><strong>${fmtDur(g.total_ns)}</strong></td>
+              <td class="num">${fmtDur(g.max_ns)}</td>
+              <td class="num">&uarr;${fmtBytes(g.total_upload_bytes)} / &darr;${fmtBytes(g.total_download_bytes)}</td>
+              <td title="${esc(g.origin_func || "")}">${esc(origin)}</td>
+            </tr>`;
+        })
+        .join("");
+    } else {
+      els.netGroupsWrap.classList.add("hidden");
+      els.netGroupsBody.innerHTML = "";
+    }
+
+    if (reqs.length === 0) {
+      els.netWaterfallBody.innerHTML =
+        '<tr><td colspan="8" class="muted">No outbound cURL HTTP requests recorded for this request.</td></tr>';
+      return;
+    }
+
+    const totalDurNs = Math.max(1, d.summary.duration_ns || 1);
+    els.netWaterfallBody.innerHTML = reqs
+      .map((h, idx) => {
+        const origin = h.origin_file ? `${h.origin_file}:${h.origin_line}` : "-";
+        const statusHtml = renderHttpStatusHtml(h);
+        const flags = [];
+        if (h.redirect_count > 0) flags.push(`<span class="badge badge-warn">${h.redirect_count}r</span>`);
+        if (h.connection_reused) flags.push('<span class="badge badge-ok" title="Connection reused">ka</span>');
+        else if (h.handle_reused) flags.push('<span class="badge badge-muted" title="cURL handle reused">hr</span>');
+        const target = `${h.host}${h.path}`;
+        return `
+          <tr class="net-row" data-http-idx="${idx}" title="Click to jump &amp; zoom to this HTTP request on Timeline">
+            <td class="num">${idx + 1}</td>
+            <td>${statusHtml} ${flags.join(" ")}</td>
+            <td><span class="method-tag">${esc(h.method)}</span></td>
+            <td class="net-target-cell" title="${esc(target)}">${esc(target)}</td>
+            <td title="${esc(h.origin_func || "")}">${esc(origin)}</td>
+            <td class="num">&uarr;${fmtBytes(h.upload_bytes)} / &darr;${fmtBytes(h.download_bytes)}</td>
+            <td class="num"><strong>${fmtDur(h.duration_ns)}</strong></td>
+            <td class="wf-col">${buildWaterfallBarHtml(h, totalDurNs)}</td>
+          </tr>`;
+      })
+      .join("");
   }
 
   // ---- Database Tab ----
@@ -2439,6 +2922,11 @@
         `Incomplete trace detected (${sides.join(", ")}). Rows affected by missing data are marked incomplete instead of added/removed/improved.`
       );
     }
+    if (meta.base_http_truncated || meta.target_http_truncated) {
+      warnings.push(
+        "One or both traces hit the outbound HTTP limit (4096 requests); HTTP diffs are marked incomplete."
+      );
+    }
     if (meta.mode_mismatch) {
       warnings.push(
         `Mode mismatch (${meta.base_mode || cmp.base.mode} -> ${meta.target_mode || cmp.target.mode}): internal and /vendor/ call visibility differs between traces.`
@@ -2510,6 +2998,78 @@
                         <td class="num ${deltaClass(q.delta_total_ns)}">${fmtSignedDur(q.delta_total_ns)}</td>
                         <td title="${esc(q.origin_func || "")}">${esc(origin)}</td>
                         <td class="sql-cell" title="${esc(q.fingerprint)}">${esc(q.fingerprint)}</td>
+                      </tr>`;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>`
+        : "";
+
+    const cmpHttp = cmp.http_requests || [];
+    const httpSection =
+      cmpHttp.length > 0
+        ? `
+          <div class="compare-section-head">
+            <h3>HTTP Outbound Diff (${cmpHttp.length})</h3>
+            <div class="muted">
+              ${(cnt.fixed_repeated_http || 0) > 0 ? `<span class="badge badge-ok">${cnt.fixed_repeated_http} repeated fixed</span> ` : ""}
+              ${(cnt.new_repeated_http || 0) > 0 ? `<span class="badge badge-err">${cnt.new_repeated_http} new repeated</span> ` : ""}
+              ${(del.http_errors || 0) > 0 ? `<span class="badge badge-err">+${del.http_errors} HTTP err</span>` : (del.http_errors || 0) < 0 ? `<span class="badge badge-ok">${del.http_errors} HTTP err</span>` : ""}
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th class="num">Base ×</th>
+                  <th class="num">Target ×</th>
+                  <th class="num">Δ Count</th>
+                  <th class="num">Base Time</th>
+                  <th class="num">Target Time</th>
+                  <th class="num">Δ Time</th>
+                  <th>Origin</th>
+                  <th>Endpoint</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${cmpHttp
+                  .map((h) => {
+                    const isInc = h.status === "incomplete";
+                    const repTag = h.repeated_fixed
+                      ? ' <span class="badge badge-ok">REPEATED FIXED</span>'
+                      : h.repeated_new
+                        ? ' <span class="badge badge-err">NEW REPEATED</span>'
+                        : h.target_repeated && !isInc
+                          ? ' <span class="badge badge-warn">REPEATED</span>'
+                          : "";
+                    const errTag =
+                      h.delta_errors !== 0 && isInc
+                        ? ` <span class="badge badge-warn">err ${h.base_errors}&rarr;${h.target_errors}</span>`
+                        : h.delta_errors > 0
+                          ? ` <span class="badge badge-err">+${h.delta_errors} err (${h.base_errors}&rarr;${h.target_errors})</span>`
+                          : h.delta_errors < 0
+                            ? ` <span class="badge badge-ok">${h.delta_errors} err (${h.base_errors}&rarr;${h.target_errors})</span>`
+                            : h.target_errors > 0
+                              ? ` <span class="badge badge-err">${h.target_errors} err</span>`
+                              : "";
+                    const origin = h.origin_file
+                      ? `${h.origin_file}:${h.origin_line}` +
+                        (h.origin_func ? ` (${h.origin_func})` : "")
+                      : "-";
+                    const ep = `${h.method} ${h.host}${h.endpoint}`;
+                    return `
+                      <tr>
+                        <td>${diffStatusBadge(h.status)}${errTag}${repTag}</td>
+                        <td class="num">${h.base_count}</td>
+                        <td class="num">${h.target_count}</td>
+                        <td class="num ${deltaClass(h.delta_count)}">${fmtSignedInt(h.delta_count)}</td>
+                        <td class="num">${fmtDur(h.base_total_ns)}</td>
+                        <td class="num">${fmtDur(h.target_total_ns)}</td>
+                        <td class="num ${deltaClass(h.delta_total_ns)}">${fmtSignedDur(h.delta_total_ns)}</td>
+                        <td title="${esc(h.origin_func || "")}">${esc(origin)}</td>
+                        <td class="net-target-cell" title="${esc(ep)}">${esc(ep)}</td>
                       </tr>`;
                   })
                   .join("")}
@@ -2609,9 +3169,15 @@
           <div class="kpi-value ${deltaClass(del.n_plus_one_groups)}">${fmtSignedInt(del.n_plus_one_groups)}</div>
           <div class="kpi-delta neutral">fixed=${cnt.fixed_n_plus_one} · new=${cnt.new_n_plus_one}</div>
         </div>
+        <div class="kpi">
+          <div class="kpi-label">HTTP Outbound Delta</div>
+          <div class="kpi-value ${deltaClass(del.total_http_requests || 0)}">${fmtSignedInt(del.total_http_requests || 0)} (${fmtSignedDur(del.total_http_ns || 0)})</div>
+          <div class="kpi-delta neutral">${cmp.base.http_count || 0} &rarr; ${cmp.target.http_count || 0} req · err ${fmtSignedInt(del.http_errors || 0)}</div>
+        </div>
       </div>
 
       ${sqlSection}
+      ${httpSection}
 
       <div class="compare-section-head">
         <h3>Function Diff (${fnRows.length})</h3>
@@ -3011,6 +3577,8 @@
       revealNodeInCallTree(state.selectedSpan.nodeId);
     } else if (act === "jump-db") {
       activateTab("database");
+    } else if (act === "jump-net") {
+      activateTab("network");
     } else if (act === "find-in-timeline" && state.selectedSpan && state.selectedSpan.type === "agg") {
       const a = state.aggById.get(state.selectedSpan.aggId);
       const sym = a && state.detail.symbols[String(a.symbol_id)];
@@ -3074,6 +3642,82 @@
     state.dirtyTabs.flame = true;
     activateTab("flame");
     animateZoom(Math.max(0, q.start_ns - pad), Math.min(totalDur, qEnd + pad));
+    renderSpanInspector();
+  });
+
+  // Network tab interactions (click group or waterfall row to jump & zoom on Timeline)
+  function normalizeHttpPathClient(p) {
+    if (!p) return "/";
+    return p
+      .split("/")
+      .map((seg) => {
+        if (/^\d+$/.test(seg)) return "{id}";
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return "{uuid}";
+        return seg;
+      })
+      .join("/");
+  }
+
+  els.netGroupsBody.addEventListener("click", (e) => {
+    const row = e.target.closest("tr[data-http-group-idx]");
+    if (!row || !state.detail || !state.detail.http_groups) return;
+    const g = state.detail.http_groups[Number(row.dataset.httpGroupIdx)];
+    if (!g) return;
+    const reqs = state.detail.http_requests || [];
+    let firstIdx = -1;
+    let minStart = Infinity;
+    let maxEnd = 0;
+    for (let i = 0; i < reqs.length; i++) {
+      const h = reqs[i];
+      if (
+        h.method === g.method &&
+        h.host === g.host &&
+        normalizeHttpPathClient(h.path) === g.endpoint &&
+        (h.origin_file || "") === (g.origin_file || "") &&
+        (h.origin_line || 0) === (g.origin_line || 0) &&
+        (h.origin_func || "") === (g.origin_func || "")
+      ) {
+        if (firstIdx === -1) firstIdx = i;
+        if (h.start_ns < minStart) minStart = h.start_ns;
+        const end = h.start_ns + Math.max(1, h.duration_ns);
+        if (end > maxEnd) maxEnd = end;
+      }
+    }
+    if (firstIdx === -1) return;
+    if (state.viewMode !== "timeline") {
+      setViewMode("timeline");
+    }
+    const span = Math.max(1, maxEnd - minStart);
+    const pad = Math.max(span * 0.15, 20_000);
+    const totalDur = activeTotalDurNs();
+    state.selectedSpan = { type: "http", httpIdx: firstIdx };
+    state.rangeSelect = null;
+    state.dirtyTabs.flame = true;
+    activateTab("flame");
+    animateZoom(Math.max(0, minStart - pad), Math.min(totalDur, maxEnd + pad));
+    renderSpanInspector();
+  });
+
+  els.netWaterfallBody.addEventListener("click", (e) => {
+    const row = e.target.closest("tr[data-http-idx]");
+    if (!row || !state.detail || !state.detail.http_requests) return;
+    const idx = Number(row.dataset.httpIdx);
+    const h = state.detail.http_requests[idx];
+    if (!h) return;
+
+    if (state.viewMode !== "timeline") {
+      setViewMode("timeline");
+    }
+    const hDur = Math.max(1, h.duration_ns);
+    const hEnd = h.start_ns + hDur;
+    const totalDur = activeTotalDurNs();
+    const pad = Math.max(hDur * 0.5, 20_000);
+
+    state.selectedSpan = { type: "http", httpIdx: idx };
+    state.rangeSelect = null;
+    state.dirtyTabs.flame = true;
+    activateTab("flame");
+    animateZoom(Math.max(0, h.start_ns - pad), Math.min(totalDur, hEnd + pad));
     renderSpanInspector();
   });
 
@@ -3255,6 +3899,15 @@
         `<span class="muted">${esc(loc)}</span><br>` +
         `duration: ${fmtDur(q.duration_ns)} · start: ${fmtMs(q.start_ns)} ms<br>` +
         `${esc(q.sql.slice(0, 220))}`;
+    } else if (hit.http) {
+      const h = hit.http;
+      const loc = h.origin_file ? `${h.origin_file}:${h.origin_line}` : "(unknown origin)";
+      const statusBadge = renderHttpStatusHtml(h);
+      els.tooltip.innerHTML =
+        `<strong>${esc(h.method)} ${esc(h.host)}${esc(h.path)}</strong> ${statusBadge}<br>` +
+        `<span class="muted">${esc(loc)}</span><br>` +
+        `DNS ${fmtDur(h.dns_ns)} · TCP ${fmtDur(h.connect_ns)} · TLS ${fmtDur(h.tls_ns)} · TTFB ${fmtDur(h.ttfb_ns)} · DL ${fmtDur(h.download_ns)}<br>` +
+        `total: <strong>${fmtDur(h.duration_ns)}</strong> · &uarr;${fmtBytes(h.upload_bytes)} / &darr;${fmtBytes(h.download_bytes)}`;
     } else {
       const n = hit.node;
       const s = hit.sym;
@@ -3291,6 +3944,8 @@
       state.selectedSpan = { type: "agg", aggId: hit.agg.id };
     } else if (hit.query) {
       state.selectedSpan = { type: "sql", queryIdx: hit.queryIdx };
+    } else if (hit.http) {
+      state.selectedSpan = { type: "http", httpIdx: hit.httpIdx };
     } else {
       state.selectedSpan = { type: "php", nodeId: hit.node.id };
     }
@@ -3457,6 +4112,8 @@
           state.selectedSpan = { type: "agg", aggId: hit.agg.id };
         } else if (hit.query) {
           state.selectedSpan = { type: "sql", queryIdx: hit.queryIdx };
+        } else if (hit.http) {
+          state.selectedSpan = { type: "http", httpIdx: hit.httpIdx };
         } else {
           state.selectedSpan = { type: "php", nodeId: hit.node.id };
         }
@@ -3601,6 +4258,10 @@
     }
     if (key === "5") {
       activateTab("compare");
+      return;
+    }
+    if (key === "6") {
+      activateTab("network");
       return;
     }
 
