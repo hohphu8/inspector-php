@@ -1699,7 +1699,7 @@
       httpRow = totalRows;
       if (httpReqs.length > 0) {
         const laneEnds = [];
-        const maxHttpLanes = 6;
+        const maxHttpLanes = 12;
         for (let idx = 0; idx < httpReqs.length; idx++) {
           const hr = httpReqs[idx];
           const hEnd = Math.max(hr.start_ns + hr.duration_ns, hr.start_ns + 1);
@@ -1970,9 +1970,15 @@
 
     if (httpReqs.length > 0) {
       const yHttpHdr = padTop + httpRow * rowH + 10;
+      const asyncCount = d.analysis ? d.analysis.async_http_requests || 0 : 0;
+      const maxConc = d.analysis ? d.analysis.http_max_concurrency || 0 : 0;
+      const httpHdrMeta =
+        asyncCount > 0 || maxConc > 1
+          ? ` (${httpReqs.length} · ${asyncCount} async · peak ×${Math.max(1, maxConc)} in-flight)`
+          : ` (${httpReqs.length})`;
       ctx.fillStyle = "#38bdf8";
       ctx.font = "11px ui-monospace, monospace";
-      ctx.fillText(`HTTP Outbound (${httpReqs.length})`, padX, yHttpHdr);
+      ctx.fillText(`HTTP Outbound${httpHdrMeta}`, padX, yHttpHdr);
 
       ctx.font = "12px ui-monospace, monospace";
       for (const item of httpPlaced) {
@@ -1983,7 +1989,13 @@
         const dim = (hasSearch && !isMatch) || (!hasSearch && state.selectedSpan && !isSelected);
 
         ctx.globalAlpha = dim ? 0.34 : 1.0;
-        ctx.fillStyle = hr.error ? "#991b1b" : isMatch ? "#d97706" : "#0369a1";
+        ctx.fillStyle = hr.error
+          ? "#991b1b"
+          : isMatch
+            ? "#d97706"
+            : hr.async
+              ? "#4f46e5"
+              : "#0369a1";
         ctx.fillRect(x0, yHttp, w, h);
         ctx.strokeStyle = isSelected
           ? "#f8fafc"
@@ -2000,8 +2012,9 @@
           ctx.clip();
           ctx.fillStyle = "#f0f9ff";
           const codeTxt = hr.status_code > 0 ? String(hr.status_code) : `ERR#${hr.curl_errno}`;
+          const asyncPrefix = hr.async ? "[async] " : "";
           ctx.fillText(
-            `${hr.method} ${hr.host}${hr.path} (${codeTxt} · ${fmtDur(hr.duration_ns)})`,
+            `${asyncPrefix}${hr.method} ${hr.host}${hr.path} (${codeTxt} · ${fmtDur(hr.duration_ns)})`,
             x0 + 5,
             yHttp + 16
           );
@@ -2313,6 +2326,9 @@
         : "(unknown origin)";
       const statusBadge = renderHttpStatusHtml(h);
       const extraBadges = [];
+      if (h.async) {
+        extraBadges.push('<span class="badge badge-accent">async</span>');
+      }
       if (h.redirect_count > 0) {
         extraBadges.push(`<span class="badge badge-warn">${h.redirect_count} redir</span>`);
       }
@@ -2423,34 +2439,58 @@
     const a = d.analysis || {};
 
     const totalHttp = a.total_http_requests || reqs.length;
+    const asyncHttp = a.async_http_requests || 0;
     const totalHttpNs = a.total_http_ns || 0;
+    const httpWallNs = a.http_wall_ns !== undefined ? a.http_wall_ns : totalHttpNs;
+    const maxConc = a.http_max_concurrency || (totalHttp > 0 ? 1 : 0);
     const upBytes = a.total_http_upload_bytes || 0;
     const dlBytes = a.total_http_download_bytes || 0;
     const errCount = a.http_errors || 0;
     const repGroups = a.repeated_http_groups || 0;
 
+    const overlapRatio =
+      httpWallNs > 0 && totalHttpNs > httpWallNs
+        ? ` (${(totalHttpNs / httpWallNs).toFixed(1)}× overlap)`
+        : "";
+    const wallSub =
+      totalHttpNs > httpWallNs
+        ? `<div class="kpi-delta neutral" title="Sum of individual transfer spans divided by merged wall time (includes libcurl connection-pool queueing)">Sum: ${fmtDur(totalHttpNs)}${overlapRatio}</div>`
+        : "";
+    const reqVal =
+      asyncHttp > 0
+        ? `${totalHttp} <span class="badge badge-accent">${asyncHttp} async</span>`
+        : String(totalHttp);
+    const concVal =
+      maxConc > 1
+        ? `<span class="badge badge-accent" title="Peak overlapping in-flight transfers (includes libcurl connection-pool queueing)">&times;${maxConc} in-flight</span>`
+        : String(maxConc);
+
     els.netSummary.innerHTML = [
-      ["HTTP Requests", String(totalHttp)],
-      ["Total HTTP Time", fmtDur(totalHttpNs)],
-      ["Transferred", `&uarr; ${fmtBytes(upBytes)} / &darr; ${fmtBytes(dlBytes)}`],
+      ["HTTP Requests", reqVal, ""],
+      ["HTTP Wall Time", fmtDur(httpWallNs), wallSub],
+      ["Peak In-Flight", concVal, ""],
+      ["Transferred", `&uarr; ${fmtBytes(upBytes)} / &darr; ${fmtBytes(dlBytes)}`, ""],
       [
         "HTTP Errors",
         errCount > 0
           ? `<span class="badge badge-err">${errCount}</span>`
           : '<span class="badge badge-ok">0</span>',
+        "",
       ],
       [
         "Repeated Calls",
         repGroups > 0
           ? `<span class="badge badge-warn">${repGroups} group${repGroups === 1 ? "" : "s"}</span>`
           : '<span class="badge badge-ok">clean</span>',
+        "",
       ],
     ]
       .map(
-        ([k, v]) => `
+        ([k, v, sub]) => `
         <div class="kpi">
           <div class="kpi-label">${k}</div>
           <div class="kpi-value">${v}</div>
+          ${sub}
         </div>`
       )
       .join("");
@@ -2526,6 +2566,7 @@
         const origin = h.origin_file ? `${h.origin_file}:${h.origin_line}` : "-";
         const statusHtml = renderHttpStatusHtml(h);
         const flags = [];
+        if (h.async) flags.push('<span class="badge badge-accent" title="Async curl_multi">async</span>');
         if (h.redirect_count > 0) flags.push(`<span class="badge badge-warn">${h.redirect_count}r</span>`);
         if (h.connection_reused) flags.push('<span class="badge badge-ok" title="Connection reused">ka</span>');
         else if (h.handle_reused) flags.push('<span class="badge badge-muted" title="cURL handle reused">hr</span>');
@@ -3171,8 +3212,8 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">HTTP Outbound Delta</div>
-          <div class="kpi-value ${deltaClass(del.total_http_requests || 0)}">${fmtSignedInt(del.total_http_requests || 0)} (${fmtSignedDur(del.total_http_ns || 0)})</div>
-          <div class="kpi-delta neutral">${cmp.base.http_count || 0} &rarr; ${cmp.target.http_count || 0} req · err ${fmtSignedInt(del.http_errors || 0)}</div>
+          <div class="kpi-value ${deltaClass(del.http_wall_ns !== undefined ? del.http_wall_ns : del.total_http_ns || 0)}">${fmtSignedInt(del.total_http_requests || 0)} (${fmtSignedDur(del.http_wall_ns !== undefined ? del.http_wall_ns : del.total_http_ns || 0)} wall)</div>
+          <div class="kpi-delta neutral">${cmp.base.http_count || 0} &rarr; ${cmp.target.http_count || 0} req · sum ${fmtSignedDur(del.total_http_ns || 0)} · err ${fmtSignedInt(del.http_errors || 0)}</div>
         </div>
       </div>
 
@@ -3903,8 +3944,9 @@
       const h = hit.http;
       const loc = h.origin_file ? `${h.origin_file}:${h.origin_line}` : "(unknown origin)";
       const statusBadge = renderHttpStatusHtml(h);
+      const asyncBadge = h.async ? ' <span class="badge badge-accent">async</span>' : "";
       els.tooltip.innerHTML =
-        `<strong>${esc(h.method)} ${esc(h.host)}${esc(h.path)}</strong> ${statusBadge}<br>` +
+        `<strong>${esc(h.method)} ${esc(h.host)}${esc(h.path)}</strong> ${statusBadge}${asyncBadge}<br>` +
         `<span class="muted">${esc(loc)}</span><br>` +
         `DNS ${fmtDur(h.dns_ns)} · TCP ${fmtDur(h.connect_ns)} · TLS ${fmtDur(h.tls_ns)} · TTFB ${fmtDur(h.ttfb_ns)} · DL ${fmtDur(h.download_ns)}<br>` +
         `total: <strong>${fmtDur(h.duration_ns)}</strong> · &uarr;${fmtBytes(h.upload_bytes)} / &darr;${fmtBytes(h.download_bytes)}`;
