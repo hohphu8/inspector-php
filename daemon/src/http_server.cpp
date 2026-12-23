@@ -279,7 +279,7 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
 
     out.append(",\"analysis\":{");
     {
-        char buf[640];
+        char buf[768];
         std::snprintf(buf,
                       sizeof(buf),
                       "\"balanced\":%s,\"incomplete\":%s,\"queries_truncated\":%s"
@@ -289,7 +289,9 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       ",\"last_observed_ns\":%" PRIu64 ",\"unobserved_tail_ns\":%" PRIu64
                       ",\"total_queries\":%" PRIu64 ",\"total_query_ns\":%" PRIu64
                       ",\"duplicate_queries\":%" PRIu64 ",\"n_plus_one_groups\":%" PRIu32
-                      ",\"total_http_requests\":%" PRIu64 ",\"total_http_ns\":%" PRIu64
+                      ",\"total_http_requests\":%" PRIu64 ",\"async_http_requests\":%" PRIu64
+                      ",\"total_http_ns\":%" PRIu64 ",\"http_wall_ns\":%" PRIu64
+                      ",\"http_max_concurrency\":%" PRIu32
                       ",\"total_http_upload_bytes\":%" PRIu64
                       ",\"total_http_download_bytes\":%" PRIu64
                       ",\"http_errors\":%" PRIu64 ",\"repeated_http_groups\":%" PRIu32,
@@ -308,7 +310,10 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       analysis.query_analysis.duplicate_queries,
                       analysis.query_analysis.n_plus_one_groups,
                       analysis.http_analysis.total_requests,
+                      analysis.http_analysis.async_requests,
                       analysis.http_analysis.total_http_ns,
+                      analysis.http_analysis.http_wall_ns,
+                      analysis.http_analysis.max_concurrency,
                       analysis.http_analysis.total_upload_bytes,
                       analysis.http_analysis.total_download_bytes,
                       analysis.http_analysis.error_count,
@@ -545,6 +550,8 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::HandleReused)) != 0 ? "true" : "false");
         out.append(",\"connection_reused\":");
         out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::ConnectionReused)) != 0 ? "true" : "false");
+        out.append(",\"async\":");
+        out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::Async)) != 0 ? "true" : "false");
         out.push_back('}');
     }
 
@@ -730,6 +737,10 @@ std::string build_chrome_trace_json(const inspector::TraceData& trace,
             out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::Error)) != 0
                            ? "true"
                            : "false");
+            out.append(",\"async\":");
+            out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::Async)) != 0
+                           ? "true"
+                           : "false");
             out.append("}}");
         }
     }
@@ -791,6 +802,8 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(std::to_string(cmp.delta_total_http_requests));
     out.append(",\"total_http_ns\":");
     out.append(std::to_string(cmp.delta_total_http_ns));
+    out.append(",\"http_wall_ns\":");
+    out.append(std::to_string(cmp.delta_http_wall_ns));
     out.append(",\"http_errors\":");
     out.append(std::to_string(cmp.delta_http_errors));
     out.append(",\"repeated_http_groups\":");

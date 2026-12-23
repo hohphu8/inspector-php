@@ -86,10 +86,16 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
     if (analysis.http_analysis.total_requests > 0) {
         const double http_ms =
             static_cast<double>(analysis.http_analysis.total_http_ns) / 1'000'000.0;
-        std::printf("HTTP:     %" PRIu64 " requests (%.3f ms, errors=%" PRIu64
-                    ", repeated=%" PRIu32 ", up=%" PRIu64 "B, down=%" PRIu64 "B)\n",
+        const double http_wall_ms =
+            static_cast<double>(analysis.http_analysis.http_wall_ns) / 1'000'000.0;
+        std::printf("HTTP:     %" PRIu64 " requests (wall=%.3f ms, sum=%.3f ms, async=%" PRIu64
+                    ", max_conc=%" PRIu32 ", errors=%" PRIu64 ", repeated=%" PRIu32
+                    ", up=%" PRIu64 "B, down=%" PRIu64 "B)\n",
                     analysis.http_analysis.total_requests,
+                    http_wall_ms,
                     http_ms,
+                    analysis.http_analysis.async_requests,
+                    analysis.http_analysis.max_concurrency,
                     analysis.http_analysis.error_count,
                     analysis.http_analysis.repeated_groups,
                     analysis.http_analysis.total_upload_bytes,
@@ -99,8 +105,13 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
 
 void print_http(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
     const auto& ha = analysis.http_analysis;
-    std::printf("\nHTTP Groups (total=%" PRIu64 ", errors=%" PRIu64 ", repeated=%" PRIu32 "):\n",
+    std::printf("\nHTTP Groups (total=%" PRIu64 ", async=%" PRIu64 ", wall=%.3fms, sum=%.3fms"
+                ", max_conc=%" PRIu32 ", errors=%" PRIu64 ", repeated=%" PRIu32 "):\n",
                 ha.total_requests,
+                ha.async_requests,
+                static_cast<double>(ha.http_wall_ns) / 1'000'000.0,
+                static_cast<double>(ha.total_http_ns) / 1'000'000.0,
+                ha.max_concurrency,
                 ha.error_count,
                 ha.repeated_groups);
     for (const auto& g : ha.groups) {
@@ -122,17 +133,21 @@ void print_http(const inspector::TraceData& data, const inspector::AnalysisResul
     }
     if (!data.http_requests.empty()) {
         std::printf("\nHTTP Timeline:\n");
-        std::printf("%-10s %-10s %-6s %-6s %-8s %s\n",
+        std::printf("%-10s %-10s %-6s %-6s %-6s %-8s %s\n",
                     "START(ms)",
                     "DUR(ms)",
+                    "MODE",
                     "CODE",
                     "METHOD",
                     "TTFB(ms)",
                     "TARGET");
         for (const auto& h : data.http_requests) {
-            std::printf("%-10.3f %-10.3f %-6u %-6s %-8.3f %s%s\n",
+            const bool is_async =
+                (h.flags & static_cast<uint8_t>(inspector::HttpFlags::Async)) != 0;
+            std::printf("%-10.3f %-10.3f %-6s %-6u %-6s %-8.3f %s%s\n",
                         static_cast<double>(h.start_ns) / 1'000'000.0,
                         static_cast<double>(h.duration_ns) / 1'000'000.0,
+                        is_async ? "async" : "sync",
                         static_cast<unsigned>(h.status_code),
                         h.method.c_str(),
                         static_cast<double>(h.ttfb_ns) / 1'000'000.0,
@@ -450,7 +465,7 @@ bool write_chrome_trace(const char* out_path,
                          "\"dns_us\":%.3f,\"connect_us\":%.3f,\"tls_us\":%.3f,"
                          "\"ttfb_us\":%.3f,\"download_us\":%.3f,"
                          "\"origin_file\":\"%s\",\"origin_line\":%" PRIu32
-                         ",\"origin_func\":\"%s\",\"error\":%s}}",
+                         ",\"origin_func\":\"%s\",\"error\":%s,\"async\":%s}}",
                          hname.c_str(),
                          static_cast<double>(h.start_ns) / 1'000.0,
                          static_cast<double>(h.duration_ns) / 1'000.0,
@@ -470,6 +485,9 @@ bool write_chrome_trace(const char* out_path,
                          h.origin_line,
                          hfunc.c_str(),
                          (h.flags & static_cast<uint8_t>(inspector::HttpFlags::Error)) != 0
+                             ? "true"
+                             : "false",
+                         (h.flags & static_cast<uint8_t>(inspector::HttpFlags::Async)) != 0
                              ? "true"
                              : "false");
         }
@@ -529,10 +547,11 @@ void print_compare(const inspector::TraceData& base_data,
                 cmp.fixed_n_plus_one,
                 cmp.new_n_plus_one);
     if (!cmp.http_requests.empty() || cmp.delta_total_http_requests != 0 ||
-        cmp.delta_http_errors != 0) {
-        std::printf("HTTP:     %+" PRId64 " req (%+.3f ms) | Errors: %+" PRId64
+        cmp.delta_http_errors != 0 || cmp.delta_http_wall_ns != 0) {
+        std::printf("HTTP:     %+" PRId64 " req (wall %+.3f ms, sum %+.3f ms) | Errors: %+" PRId64
                     " | Repeated: %+" PRId64 " (fixed=%" PRIu32 ", new=%" PRIu32 ")\n",
                     cmp.delta_total_http_requests,
+                    static_cast<double>(cmp.delta_http_wall_ns) / 1'000'000.0,
                     static_cast<double>(cmp.delta_total_http_ns) / 1'000'000.0,
                     cmp.delta_http_errors,
                     cmp.delta_repeated_http_groups,

@@ -963,9 +963,83 @@ void test_http_outbound_storage_api_and_compare() {
         http_request_local(port, "GET /api/compare?base=1&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(cmp.find("200 OK") != std::string::npos);
     CHECK(cmp.find("\"total_http_requests\":-3") != std::string::npos);
+    CHECK(cmp.find("\"http_wall_ns\":") != std::string::npos);
     CHECK(cmp.find("\"http_errors\":-1") != std::string::npos);
     CHECK(cmp.find("\"fixed_repeated_http\":1") != std::string::npos);
     CHECK(cmp.find("\"http_requests\":[") != std::string::npos);
+
+    // 4. Verify concurrent async HTTP requests expose async_http_requests, http_wall_ns,
+    //    http_max_concurrency, and negative http_wall_ns delta vs sequential baseline.
+    {
+        auto make_raw_custom_http = [](const std::string& uri,
+                                       const std::vector<inspector::HttpRecord>& reqs) {
+            inspector::SymbolTable syms;
+            const uint32_t s1 = syms.intern(0x950, "App\\Pool", "run", "/app/Pool.php", 10, 0);
+            std::vector<inspector::Event> evs;
+            evs.push_back(inspector::Event{0, 0, 0, inspector::EventType::RequestBegin, 0});
+            evs.push_back(inspector::Event{1'000'000ULL, s1, 0, inspector::EventType::FuncBegin, 0});
+            evs.push_back(inspector::Event{95'000'000ULL, s1, 0, inspector::EventType::FuncEnd, 0});
+            evs.push_back(inspector::Event{96'000'000ULL, 0, 0, inspector::EventType::RequestEnd, 0});
+
+            inspector::TraceHeader hdr{};
+            hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+            hdr.pid = 6102;
+            hdr.duration_ns = 96'000'000ULL;
+            hdr.peak_memory_bytes = 4 * 1024 * 1024;
+            std::vector<uint8_t> raw;
+            CHECK(inspector::serialize_trace(hdr, "GET", uri, syms, evs, raw, {}, reqs));
+            return raw;
+        };
+
+        std::vector<inspector::HttpRecord> serial_reqs;
+        std::vector<inspector::HttpRecord> async_reqs;
+        for (int i = 0; i < 3; ++i) {
+            inspector::HttpRecord s;
+            s.start_ns = 1'000'000ULL + static_cast<uint64_t>(i) * 30'000'000ULL;
+            s.duration_ns = 30'000'000ULL;
+            s.status_code = 200;
+            s.method = "GET";
+            s.host = "api.pool.test";
+            s.path = "/v1/item/" + std::to_string(i + 1);
+            s.origin_file = "/app/Pool.php";
+            s.origin_line = 20;
+            s.origin_func = "App\\Pool::run";
+            serial_reqs.push_back(s);
+
+            inspector::HttpRecord a = s;
+            a.start_ns = 1'000'000ULL + static_cast<uint64_t>(i) * 2'000'000ULL;
+            a.flags = static_cast<uint8_t>(inspector::HttpFlags::Async);
+            async_reqs.push_back(a);
+        }
+
+        const auto raw_serial = make_raw_custom_http("/pool-serial", serial_reqs);
+        const auto raw_async = make_raw_custom_http("/pool-async", async_reqs);
+        inspector::TraceData ts;
+        inspector::TraceData ta;
+        CHECK(inspector::deserialize_trace(raw_serial, ts));
+        CHECK(inspector::deserialize_trace(raw_async, ta));
+        const int64_t id_serial = writer.insert_trace(ts, inspector::analyze_trace(ts), raw_serial);
+        const int64_t id_async = writer.insert_trace(ta, inspector::analyze_trace(ta), raw_async);
+        CHECK(id_serial == 3);
+        CHECK(id_async == 4);
+
+        const std::string detail_async =
+            http_request_local(port, "GET /api/traces/4 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(detail_async.find("\"async_http_requests\":3") != std::string::npos);
+        CHECK(detail_async.find("\"http_wall_ns\":34000000") != std::string::npos);
+        CHECK(detail_async.find("\"http_max_concurrency\":3") != std::string::npos);
+        CHECK(detail_async.find("\"async\":true") != std::string::npos);
+
+        const std::string chrome_async = http_request_local(
+            port, "GET /api/traces/4/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(chrome_async.find("\"async\":true") != std::string::npos);
+
+        const std::string cmp_pool = http_request_local(
+            port, "GET /api/compare?base=3&target=4 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(cmp_pool.find("200 OK") != std::string::npos);
+        CHECK(cmp_pool.find("\"total_http_ns\":0") != std::string::npos);
+        CHECK(cmp_pool.find("\"http_wall_ns\":-56000000") != std::string::npos);
+    }
 
     stop_flag.store(true, std::memory_order_relaxed);
     http.wakeup();
