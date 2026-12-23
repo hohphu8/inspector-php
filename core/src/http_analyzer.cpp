@@ -347,10 +347,27 @@ HttpAnalysis analyze_http(const std::vector<HttpRecord>& requests,
     std::unordered_map<std::string, size_t> group_index;
     group_index.reserve(requests.size());
 
+    struct SweepEvent {
+        uint64_t ts;
+        int8_t delta;  // -1 = end, +1 = start
+    };
+    std::vector<SweepEvent> sweep;
+    sweep.reserve(requests.size() * 2);
+
     for (const auto& r : requests) {
         out.total_http_ns += r.duration_ns;
         out.total_upload_bytes += r.upload_bytes;
         out.total_download_bytes += r.download_bytes;
+        if ((r.flags & static_cast<uint8_t>(HttpFlags::Async)) != 0) {
+            ++out.async_requests;
+        }
+        if (r.duration_ns > 0) {
+            const uint64_t end_ns = (UINT64_MAX - r.start_ns < r.duration_ns)
+                                        ? UINT64_MAX
+                                        : (r.start_ns + r.duration_ns);
+            sweep.push_back(SweepEvent{r.start_ns, 1});
+            sweep.push_back(SweepEvent{end_ns, -1});
+        }
         const bool is_err =
             (r.flags & static_cast<uint8_t>(HttpFlags::Error)) != 0 || r.curl_errno != 0 ||
             r.status_code >= 400 || r.status_code == 0;
@@ -412,6 +429,32 @@ HttpAnalysis analyze_http(const std::vector<HttpRecord>& requests,
             g.is_repeated = true;
             ++out.repeated_groups;
         }
+    }
+
+    // Sweep-line union duration (wall time spent in outbound HTTP) and peak concurrency.
+    if (!sweep.empty()) {
+        std::sort(sweep.begin(), sweep.end(), [](const SweepEvent& a, const SweepEvent& b) {
+            if (a.ts != b.ts) {
+                return a.ts < b.ts;
+            }
+            return a.delta < b.delta;  // Process ends (-1) before starts (+1) at equal timestamps.
+        });
+        int64_t active = 0;
+        int64_t max_conc = 0;
+        uint64_t prev_ts = sweep[0].ts;
+        for (const auto& ev : sweep) {
+            if (active > 0 && ev.ts > prev_ts) {
+                out.http_wall_ns += (ev.ts - prev_ts);
+            }
+            active += ev.delta;
+            if (active > max_conc) {
+                max_conc = active;
+            }
+            prev_ts = ev.ts;
+        }
+        out.max_concurrency = static_cast<uint32_t>(max_conc);
+    } else {
+        out.max_concurrency = 1;
     }
 
     std::sort(out.groups.begin(),

@@ -54,6 +54,7 @@ struct HttpExecResult {
     std::string_view method;
     std::string_view raw_url;
     std::string_view scheme;
+    uint64_t libcurl_total_ns = 0;
     uint64_t dns_ns = 0;
     uint64_t connect_ns = 0;
     uint64_t tls_ns = 0;
@@ -66,6 +67,7 @@ struct HttpExecResult {
     uint16_t redirect_count = 0;
     bool handle_reused = false;
     bool connection_reused = false;
+    bool is_async = false;
     bool is_error = false;
 };
 
@@ -76,6 +78,7 @@ public:
     static constexpr size_t kMaxQueriesPerRequest = 4096;
     static constexpr size_t kMaxHttpRequestsPerRequest = 4096;
     static constexpr size_t kMaxSqlBytes = 8192;
+    static constexpr size_t kMaxPendingMultiHttp = 4096;
 
     Runtime() noexcept = default;
 
@@ -126,6 +129,22 @@ public:
                             uint32_t origin_line,
                             std::string_view origin_func) noexcept;
     void on_curl_exec_end(uintptr_t frame_ptr, const HttpExecResult& res) noexcept;
+
+    uint64_t on_curl_multi_add(uint64_t mh_key,
+                               std::string_view origin_file,
+                               uint32_t origin_line,
+                               std::string_view origin_func) noexcept;
+    void on_curl_multi_exec_begin(uint64_t mh_key) noexcept;
+    void on_curl_multi_exec_end(uint64_t mh_key) noexcept;
+    void on_curl_multi_mark_error(uint64_t multi_req_id) noexcept;
+    [[nodiscard]] bool is_curl_multi_pending_started(uint64_t multi_req_id) const noexcept;
+    [[nodiscard]] uint64_t curl_multi_pending_mh(uint64_t multi_req_id) const noexcept;
+    void on_curl_multi_cancel(uint64_t multi_req_id) noexcept;
+    void on_curl_multi_cancel_mh(uint64_t mh_key) noexcept;
+    void on_curl_multi_finish(uint64_t multi_req_id, const HttpExecResult& res) noexcept;
+    [[nodiscard]] size_t pending_multi_http_count() const noexcept {
+        return pending_multi_http_.size();
+    }
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool is_request_active() const noexcept { return request_active_; }
@@ -181,7 +200,26 @@ private:
         std::string origin_func;
     };
 
+    struct PendingMultiHttp {
+        uint64_t mh_key = 0;
+        uint64_t start_ns = 0;
+        uint32_t origin_line = 0;
+        bool started = false;
+        bool callback_error = false;
+        std::string origin_file;
+        std::string origin_func;
+    };
+
     FiberStack* find_or_create_fiber(uintptr_t ctx) noexcept;
+    void record_http_completion(uint64_t start_ns,
+                                uint64_t end_ns,
+                                uint32_t handle_id,
+                                uint32_t origin_line,
+                                std::string origin_file,
+                                std::string origin_func,
+                                const HttpExecResult& res,
+                                bool force_async,
+                                bool extra_error) noexcept;
 
     EventBuffer buffer_;
     SymbolTable symbols_;
@@ -192,6 +230,8 @@ private:
     std::vector<PendingQuery> pending_queries_;
     std::vector<HttpRecord> http_requests_;
     std::vector<PendingHttp> pending_http_;
+    std::unordered_map<uint64_t, PendingMultiHttp> pending_multi_http_;
+    uint64_t next_multi_req_id_ = 1;
     std::unordered_set<uint32_t> seen_curl_handles_;
     size_t active_fiber_index_ = 0;
     uint32_t next_fiber_id_ = 1;

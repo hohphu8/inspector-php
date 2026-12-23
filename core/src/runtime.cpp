@@ -75,6 +75,8 @@ void Runtime::shutdown() noexcept {
     http_requests_.clear();
     http_requests_.shrink_to_fit();
     pending_http_.clear();
+    pending_multi_http_.clear();
+    next_multi_req_id_ = 1;
     seen_curl_handles_.clear();
     dropped_queries_ = 0;
     dropped_http_ = 0;
@@ -109,6 +111,8 @@ void Runtime::on_request_begin(bool enabled, Mode mode) noexcept {
     pending_queries_.clear();
     http_requests_.clear();
     pending_http_.clear();
+    pending_multi_http_.clear();
+    next_multi_req_id_ = 1;
     seen_curl_handles_.clear();
     dropped_queries_ = 0;
     dropped_http_ = 0;
@@ -469,6 +473,102 @@ bool is_http_transfer(std::string_view scheme, std::string_view raw_url) noexcep
 
 }  // namespace
 
+void Runtime::record_http_completion(uint64_t start_ns,
+                                     uint64_t end_ns,
+                                     uint32_t handle_id,
+                                     uint32_t origin_line,
+                                     std::string origin_file,
+                                     std::string origin_func,
+                                     const HttpExecResult& res,
+                                     bool force_async,
+                                     bool extra_error) noexcept {
+    // Skip non-HTTP transfers (e.g. file://, ftp://) before consuming HTTP quota
+    // or recording handle reuse.
+    if (!is_http_transfer(res.scheme, res.raw_url)) {
+        return;
+    }
+
+    bool handle_reused = res.handle_reused;
+    if (!handle_reused && handle_id != 0) {
+        if (seen_curl_handles_.find(handle_id) != seen_curl_handles_.end()) {
+            handle_reused = true;
+        } else if (seen_curl_handles_.size() < kMaxHttpRequestsPerRequest) {
+            try {
+                seen_curl_handles_.insert(handle_id);
+            } catch (...) {
+            }
+        }
+    }
+
+    if (http_requests_.size() >= kMaxHttpRequestsPerRequest) {
+        ++dropped_http_;
+        return;
+    }
+
+    try {
+        const SanitizedUrl clean = sanitize_http_url(res.raw_url);
+        std::string method_str;
+        if (res.method.empty()) {
+            method_str = "GET";
+        } else {
+            method_str.reserve(std::min<size_t>(res.method.size(), 16));
+            for (size_t i = 0; i < res.method.size() && i < 16; ++i) {
+                method_str.push_back(static_cast<char>(
+                    std::toupper(static_cast<unsigned char>(res.method[i]))));
+            }
+        }
+
+        const bool is_async = force_async || res.is_async;
+        uint8_t flags = static_cast<uint8_t>(HttpFlags::None);
+        if (res.is_error || extra_error || res.curl_errno != 0 || res.status_code == 0 ||
+            res.status_code >= 400) {
+            flags |= static_cast<uint8_t>(HttpFlags::Error);
+        }
+        if (handle_reused) {
+            flags |= static_cast<uint8_t>(HttpFlags::HandleReused);
+        }
+        if (res.connection_reused) {
+            flags |= static_cast<uint8_t>(HttpFlags::ConnectionReused);
+        }
+        if (is_async) {
+            flags |= static_cast<uint8_t>(HttpFlags::Async);
+        }
+
+        const uint64_t elapsed_ns = (end_ns >= start_ns) ? (end_ns - start_ns) : 0;
+        uint64_t duration_ns = elapsed_ns;
+        if (is_async && res.libcurl_total_ns > 0 &&
+            (elapsed_ns == 0 || res.libcurl_total_ns < elapsed_ns)) {
+            // In curl_multi_*, info_read/remove_handle may run after slower sibling transfers;
+            // libcurl's total_time_us preserves the true concurrent span duration.
+            duration_ns = res.libcurl_total_ns;
+        }
+
+        HttpRecord rec;
+        rec.start_ns = start_ns;
+        rec.duration_ns = duration_ns;
+        rec.dns_ns = res.dns_ns;
+        rec.connect_ns = res.connect_ns;
+        rec.tls_ns = res.tls_ns;
+        rec.ttfb_ns = res.ttfb_ns;
+        rec.download_ns = res.download_ns;
+        rec.upload_bytes = res.upload_bytes;
+        rec.download_bytes = res.download_bytes;
+        rec.origin_line = origin_line;
+        rec.status_code = res.status_code;
+        rec.curl_errno = res.curl_errno;
+        rec.redirect_count = res.redirect_count;
+        rec.flags = flags;
+        rec.method = std::move(method_str);
+        rec.host = clean.host;
+        rec.path = clean.path;
+        rec.origin_file = std::move(origin_file);
+        rec.origin_func = std::move(origin_func);
+        http_requests_.push_back(std::move(rec));
+    } catch (...) {
+        ++dropped_http_;
+    }
+}
+
 void Runtime::on_curl_exec_end(uintptr_t frame_ptr, const HttpExecResult& res) noexcept {
     if (!request_active_ || pending_http_.empty()) {
         return;
@@ -481,83 +581,124 @@ void Runtime::on_curl_exec_end(uintptr_t frame_ptr, const HttpExecResult& res) n
         if (it->frame_ptr == frame_ptr) {
             PendingHttp pending = std::move(*it);
             pending_http_.erase(std::next(it).base());
-
-            // Skip non-HTTP transfers (e.g. file://, ftp://) before consuming HTTP quota
-            // or recording handle reuse.
-            if (!is_http_transfer(res.scheme, res.raw_url)) {
-                return;
-            }
-
-            bool handle_reused = res.handle_reused;
-            if (!handle_reused && pending.handle_id != 0) {
-                if (seen_curl_handles_.find(pending.handle_id) != seen_curl_handles_.end()) {
-                    handle_reused = true;
-                } else if (seen_curl_handles_.size() < kMaxHttpRequestsPerRequest) {
-                    try {
-                        seen_curl_handles_.insert(pending.handle_id);
-                    } catch (...) {
-                    }
-                }
-            }
-
-            if (http_requests_.size() >= kMaxHttpRequestsPerRequest) {
-                ++dropped_http_;
-                return;
-            }
-
-            try {
-                const SanitizedUrl clean = sanitize_http_url(res.raw_url);
-                std::string method_str;
-                if (res.method.empty()) {
-                    method_str = "GET";
-                } else {
-                    method_str.reserve(std::min<size_t>(res.method.size(), 16));
-                    for (size_t i = 0; i < res.method.size() && i < 16; ++i) {
-                        method_str.push_back(static_cast<char>(
-                            std::toupper(static_cast<unsigned char>(res.method[i]))));
-                    }
-                }
-
-                uint8_t flags = static_cast<uint8_t>(HttpFlags::None);
-                if (res.is_error || res.curl_errno != 0 || res.status_code == 0 ||
-                    res.status_code >= 400) {
-                    flags |= static_cast<uint8_t>(HttpFlags::Error);
-                }
-                if (handle_reused) {
-                    flags |= static_cast<uint8_t>(HttpFlags::HandleReused);
-                }
-                if (res.connection_reused) {
-                    flags |= static_cast<uint8_t>(HttpFlags::ConnectionReused);
-                }
-
-                HttpRecord rec;
-                rec.start_ns = pending.start_ns;
-                rec.duration_ns =
-                    (end_ns >= pending.start_ns) ? (end_ns - pending.start_ns) : 0;
-                rec.dns_ns = res.dns_ns;
-                rec.connect_ns = res.connect_ns;
-                rec.tls_ns = res.tls_ns;
-                rec.ttfb_ns = res.ttfb_ns;
-                rec.download_ns = res.download_ns;
-                rec.upload_bytes = res.upload_bytes;
-                rec.download_bytes = res.download_bytes;
-                rec.origin_line = pending.origin_line;
-                rec.status_code = res.status_code;
-                rec.curl_errno = res.curl_errno;
-                rec.redirect_count = res.redirect_count;
-                rec.flags = flags;
-                rec.method = std::move(method_str);
-                rec.host = clean.host;
-                rec.path = clean.path;
-                rec.origin_file = std::move(pending.origin_file);
-                rec.origin_func = std::move(pending.origin_func);
-                http_requests_.push_back(std::move(rec));
-            } catch (...) {
-                ++dropped_http_;
-            }
+            record_http_completion(pending.start_ns,
+                                   end_ns,
+                                   pending.handle_id,
+                                   pending.origin_line,
+                                   std::move(pending.origin_file),
+                                   std::move(pending.origin_func),
+                                   res,
+                                   false,
+                                   false);
             return;
         }
     }
+}
+
+uint64_t Runtime::on_curl_multi_add(uint64_t mh_key,
+                                    std::string_view origin_file,
+                                    uint32_t origin_line,
+                                    std::string_view origin_func) noexcept {
+    if (!request_active_) {
+        return 0;
+    }
+    if (pending_multi_http_.size() >= kMaxPendingMultiHttp) {
+        ++dropped_http_;
+        return 0;
+    }
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t elapsed = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+    try {
+        const uint64_t id = next_multi_req_id_++;
+        pending_multi_http_.emplace(id,
+                                    PendingMultiHttp{
+                                        .mh_key = mh_key,
+                                        .start_ns = elapsed,
+                                        .origin_line = origin_line,
+                                        .started = false,
+                                        .callback_error = false,
+                                        .origin_file = std::string(origin_file),
+                                        .origin_func = std::string(origin_func),
+                                    });
+        return id;
+    } catch (...) {
+        ++dropped_http_;
+        return 0;
+    }
+}
+
+void Runtime::on_curl_multi_exec_begin(uint64_t mh_key) noexcept {
+    if (!request_active_ || pending_multi_http_.empty()) {
+        return;
+    }
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t elapsed = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+    for (auto& [id, entry] : pending_multi_http_) {
+        (void)id;
+        if (entry.mh_key == mh_key && !entry.started) {
+            entry.started = true;
+            entry.start_ns = elapsed;
+        }
+    }
+}
+
+void Runtime::on_curl_multi_exec_end(uint64_t mh_key) noexcept {
+    (void)mh_key;
+}
+
+void Runtime::on_curl_multi_mark_error(uint64_t multi_req_id) noexcept {
+    auto it = pending_multi_http_.find(multi_req_id);
+    if (it != pending_multi_http_.end()) {
+        it->second.callback_error = true;
+    }
+}
+
+bool Runtime::is_curl_multi_pending_started(uint64_t multi_req_id) const noexcept {
+    auto it = pending_multi_http_.find(multi_req_id);
+    return it != pending_multi_http_.end() && it->second.started;
+}
+
+uint64_t Runtime::curl_multi_pending_mh(uint64_t multi_req_id) const noexcept {
+    auto it = pending_multi_http_.find(multi_req_id);
+    return (it != pending_multi_http_.end()) ? it->second.mh_key : 0;
+}
+
+void Runtime::on_curl_multi_cancel(uint64_t multi_req_id) noexcept {
+    pending_multi_http_.erase(multi_req_id);
+}
+
+void Runtime::on_curl_multi_cancel_mh(uint64_t mh_key) noexcept {
+    for (auto it = pending_multi_http_.begin(); it != pending_multi_http_.end();) {
+        if (it->second.mh_key == mh_key) {
+            it = pending_multi_http_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Runtime::on_curl_multi_finish(uint64_t multi_req_id, const HttpExecResult& res) noexcept {
+    if (!request_active_) {
+        return;
+    }
+    auto it = pending_multi_http_.find(multi_req_id);
+    if (it == pending_multi_http_.end()) {
+        return;
+    }
+    PendingMultiHttp pending = std::move(it->second);
+    pending_multi_http_.erase(it);
+
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t end_ns = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+    record_http_completion(pending.start_ns,
+                           end_ns,
+                           0,
+                           pending.origin_line,
+                           std::move(pending.origin_file),
+                           std::move(pending.origin_func),
+                           res,
+                           true,
+                           pending.callback_error);
 }
 
 Runtime::FiberStack* Runtime::find_or_create_fiber(uintptr_t ctx) noexcept {

@@ -1692,6 +1692,124 @@ void test_http_sanitize_analyze_v3_and_compare() {
         rt.on_request_end(inspector::RequestMeta{});
         rt.shutdown();
     }
+
+    // 4. Async curl_multi lifecycle, concurrent overlap metrics (http_wall_ns, max_concurrency),
+    //    unstarted cancel, and Compare delta_http_wall_ns.
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(32));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+
+        const uint64_t id_cancel = rt.on_curl_multi_add(0xAA01, "/app/Pool.php", 10, "Pool::run");
+        CHECK(id_cancel != 0);
+        CHECK(!rt.is_curl_multi_pending_started(id_cancel));
+        rt.on_curl_multi_cancel(id_cancel);
+
+        const uint64_t id1 = rt.on_curl_multi_add(1, "/app/Pool.php", 20, "Pool::run");
+        const uint64_t id2 = rt.on_curl_multi_add(1, "/app/Pool.php", 21, "Pool::run");
+        const uint64_t id3 = rt.on_curl_multi_add(1, "/app/Pool.php", 22, "Pool::run");
+        rt.on_curl_multi_exec_begin(1);
+        CHECK(rt.is_curl_multi_pending_started(id1));
+        CHECK(rt.is_curl_multi_pending_started(id2));
+        // Per-handle callback error on id2 must NOT affect sibling id1, and must persist across execs.
+        rt.on_curl_multi_mark_error(id2);
+        rt.on_curl_multi_exec_end(1);
+        rt.on_curl_multi_exec_begin(1);
+        rt.on_curl_multi_exec_end(1);
+
+        inspector::HttpExecResult r1;
+        r1.method = "GET";
+        r1.raw_url = "https://api.async.test/v1/a";
+        r1.status_code = 200;
+        r1.libcurl_total_ns = 15'000'000ULL;
+        rt.on_curl_multi_finish(id1, r1);
+
+        inspector::HttpExecResult r2;
+        r2.method = "GET";
+        r2.raw_url = "https://api.async.test/v1/b";
+        r2.status_code = 200;
+        r2.libcurl_total_ns = 25'000'000ULL;
+        rt.on_curl_multi_finish(id2, r2);
+
+        // Removing id3 with is_error=true (e.g. incomplete body) must flag Error.
+        inspector::HttpExecResult r3;
+        r3.method = "GET";
+        r3.raw_url = "https://api.async.test/v1/partial";
+        r3.status_code = 200;
+        r3.is_error = true;
+        rt.on_curl_multi_finish(id3, r3);
+
+        CHECK(rt.http_requests().size() == 3);
+        CHECK((rt.http_requests()[0].flags & static_cast<uint8_t>(inspector::HttpFlags::Async)) != 0);
+        CHECK((rt.http_requests()[0].flags & static_cast<uint8_t>(inspector::HttpFlags::Error)) == 0);
+        CHECK((rt.http_requests()[1].flags & static_cast<uint8_t>(inspector::HttpFlags::Async)) != 0);
+        CHECK((rt.http_requests()[1].flags & static_cast<uint8_t>(inspector::HttpFlags::Error)) != 0);
+        CHECK((rt.http_requests()[2].flags & static_cast<uint8_t>(inspector::HttpFlags::Async)) != 0);
+        CHECK((rt.http_requests()[2].flags & static_cast<uint8_t>(inspector::HttpFlags::Error)) != 0);
+
+        // Verify cancel_mh frees all pending entries belonging to a destroyed CurlMultiHandle.
+        CHECK(rt.on_curl_multi_add(2, "/app/Pool.php", 30, "Pool::run") != 0);
+        CHECK(rt.on_curl_multi_add(2, "/app/Pool.php", 31, "Pool::run") != 0);
+        CHECK(rt.pending_multi_http_count() == 2);
+        rt.on_curl_multi_cancel_mh(2);
+        CHECK(rt.pending_multi_http_count() == 0);
+
+        rt.on_request_end(inspector::RequestMeta{});
+        rt.shutdown();
+
+        // Direct sweep-line check: 3 overlapping async spans vs 3 serial spans.
+        inspector::TraceData serial;
+        serial.header.version = 3;
+        serial.header.duration_ns = 100'000'000ULL;
+        for (int i = 0; i < 3; ++i) {
+            serial.http_requests.push_back(inspector::HttpRecord{
+                .start_ns = static_cast<uint64_t>(i) * 30'000'000ULL,
+                .duration_ns = 30'000'000ULL,
+                .origin_line = 10,
+                .status_code = 200,
+                .flags = 0,
+                .method = "GET",
+                .host = "api.async.test",
+                .path = "/v1/items/" + std::to_string(i + 1),
+                .origin_file = "/app/S.php",
+                .origin_func = "run",
+            });
+        }
+
+        inspector::TraceData parallel;
+        parallel.header.version = 3;
+        parallel.header.duration_ns = 40'000'000ULL;
+        for (int i = 0; i < 3; ++i) {
+            parallel.http_requests.push_back(inspector::HttpRecord{
+                .start_ns = 5'000'000ULL + static_cast<uint64_t>(i) * 2'000'000ULL,
+                .duration_ns = 30'000'000ULL,
+                .origin_line = 10,
+                .status_code = 200,
+                .flags = static_cast<uint8_t>(inspector::HttpFlags::Async),
+                .method = "GET",
+                .host = "api.async.test",
+                .path = "/v1/items/" + std::to_string(i + 1),
+                .origin_file = "/app/S.php",
+                .origin_func = "run",
+            });
+        }
+
+        const auto sa = inspector::analyze_trace(serial);
+        const auto pa = inspector::analyze_trace(parallel);
+        CHECK(sa.http_analysis.async_requests == 0);
+        CHECK(sa.http_analysis.total_http_ns == 90'000'000ULL);
+        CHECK(sa.http_analysis.http_wall_ns == 90'000'000ULL);
+        CHECK(sa.http_analysis.max_concurrency == 1);
+
+        CHECK(pa.http_analysis.async_requests == 3);
+        CHECK(pa.http_analysis.total_http_ns == 90'000'000ULL);
+        CHECK(pa.http_analysis.http_wall_ns == 34'000'000ULL);
+        CHECK(pa.http_analysis.max_concurrency == 3);
+
+        const auto cmp_wall = inspector::compare_traces(serial, sa, parallel, pa);
+        CHECK(cmp_wall.delta_total_http_ns == 0);
+        CHECK(cmp_wall.delta_http_wall_ns == -56'000'000LL);
+    }
 }
 
 }  // namespace

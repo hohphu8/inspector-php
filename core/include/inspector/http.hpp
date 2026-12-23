@@ -12,6 +12,7 @@ enum class HttpFlags : uint8_t {
     Error = 1U << 0,
     HandleReused = 1U << 1,
     ConnectionReused = 1U << 2,
+    Async = 1U << 3,
 };
 
 struct SanitizedUrl {
@@ -60,11 +61,14 @@ struct HttpGroupSummary {
 
 struct HttpAnalysis {
     uint64_t total_requests = 0;
+    uint64_t async_requests = 0;
     uint64_t total_http_ns = 0;
+    uint64_t http_wall_ns = 0;
     uint64_t total_upload_bytes = 0;
     uint64_t total_download_bytes = 0;
     uint64_t error_count = 0;
     uint32_t repeated_groups = 0;
+    uint32_t max_concurrency = 0;
     std::vector<HttpGroupSummary> groups;
 };
 

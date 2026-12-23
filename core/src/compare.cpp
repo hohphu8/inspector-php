@@ -150,6 +150,8 @@ CompareResult compare_traces(const TraceData& base_trace,
                                                 base_analysis.http_analysis.total_requests);
     res.delta_total_http_ns = signed_diff(target_analysis.http_analysis.total_http_ns,
                                           base_analysis.http_analysis.total_http_ns);
+    res.delta_http_wall_ns = signed_diff(target_analysis.http_analysis.http_wall_ns,
+                                         base_analysis.http_analysis.http_wall_ns);
     res.delta_http_errors = signed_diff(target_analysis.http_analysis.error_count,
                                         base_analysis.http_analysis.error_count);
     res.delta_repeated_http_groups = signed_diff(target_analysis.http_analysis.repeated_groups,

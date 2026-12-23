@@ -112,6 +112,7 @@ struct CompareResult {
     int64_t delta_query_errors = 0;
     int64_t delta_total_http_requests = 0;
     int64_t delta_total_http_ns = 0;
+    int64_t delta_http_wall_ns = 0;
     int64_t delta_http_errors = 0;
     int64_t delta_repeated_http_groups = 0;
 
