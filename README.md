@@ -28,10 +28,11 @@ DevTools Web UI (ui/, zero dependencies) + inspector-dump CLI
 
 - **Selective `always_on` tracing**: skips internal functions and `/vendor/` files at Zend Observer registration time to keep hot-path overhead low; switch to `deep` mode for full call-stack visibility.
 - **Fiber, generator, recursion, and exception aware**: tracks separate Fiber stacks, reports `wall`, `active`, `suspended`, `observed_self`, and `unobserved` time without double-counting recursion or inflating truncated frames.
-- **Zero-config PDO SQL instrumentation**: hooks `PDO::prepare`, `PDO::query`, `PDO::exec`, and `PDOStatement::execute`, maps prepared statements by object handle, and resolves application call sites skipping `/vendor/`.
+- **Zero-config PDO SQL instrumentation**: hooks `PDO::prepare`, `PDO::query`, `PDO::exec`, and `PDOStatement::execute`, maps prepared statements cleanly, and resolves application call sites skipping `/vendor/`.
+- **Zero-config outbound HTTP (`curl_exec`) instrumentation**: captures sanitized host/path (stripping credentials, query strings, and path secrets), status code, cURL errno, redirects, handle/connection reuse, upload/download bytes, and `DNS / TCP / TLS / TTFB / Download` phase timings in `.itrace` v3.
 - **SQL fingerprinting and N+1 detection**: normalizes literals, comments, named params, and `IN (...)` lists to flag duplicate and N+1 query patterns.
 - **Fail-open multi-worker PHP-FPM support**: refreshes PID across `fork()`, uses bounded non-blocking Unix domain socket writes so a dead or stalled daemon never hangs PHP workers, and batches SQLite writes inside `inspectord`.
-- **Interactive DevTools Web UI**: realtime SSE request list, Perfetto-style Timeline/Flame Graph (minimap, wheel zoom, `Shift+Wheel` pan, `Shift+Drag` range measurement, Left-Heavy Aggregated Flame, search highlight, Perfetto JSON export), Database tab, Hotspots, virtualized Call Tree, and Compare tab (`GET /api/compare`).
+- **Interactive DevTools Web UI**: realtime SSE request list, Perfetto-style Timeline/Flame Graph with SQL and HTTP Outbound tracks (minimap, wheel zoom, `Shift+Wheel` pan, `Shift+Drag` range measurement, Left-Heavy Aggregated Flame, search highlight, Perfetto JSON export), Database tab, Network Waterfall tab, Hotspots, virtualized Call Tree, and Compare tab (`GET /api/compare`).
 
 ## Quick start
 
@@ -106,8 +107,9 @@ make test-core       # Run C++ unit tests (RelWithDebInfo)
 make test-core-asan  # Run C++ unit tests with ASan, UBSan, and LSan
 make test-ext        # Run PHPT extension test suite
 make test-fpm        # Run multi-worker PHP-FPM integrity and backpressure tests
-make test-laravel    # Verify inspector on a real Laravel app with PHP-FPM + OPcache
-make bench           # Run C++ microbenchmarks and PHP overhead suite
+make test-laravel      # Verify inspector on a real Laravel app with PHP-FPM + OPcache
+make test-laravel-http # Verify outbound curl_exec HTTP tracing on Laravel with PHP-FPM + OPcache
+make bench             # Run C++ microbenchmarks and PHP overhead suite
 make bench-fpm       # Run PHP-FPM + OPcache multi-worker verification and benchmarks
 make bench-laravel   # Run multi-round Laravel + PHP-FPM + OPcache overhead benchmarks
 make clean           # Remove build artifacts
@@ -137,6 +139,7 @@ make clean           # Remove build artifacts
 - [CK10-CK11](docs/ck10.md): PDO SQL instrumentation, `/vendor/` origin resolution, `.itrace` v2, SQL fingerprinting, N+1 detection, and Database UI tab
 - [CK12](docs/ck12.md): Request comparison engine, `GET /api/compare`, `inspector-dump --compare`, and Web UI Compare tab
 - [CK13](docs/ck13.md): Real-world Laravel 13 + PHP-FPM + OPcache integration, edge-case hardening, and multi-round overhead benchmarks
+- [CK14](docs/ck14.md): Synchronous outbound HTTP instrumentation (`curl_exec`), `.itrace` v3, Network Waterfall tab, Timeline HTTP track, and Compare HTTP diff
 
 ## Contributing and security
 

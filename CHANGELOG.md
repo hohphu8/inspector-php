@@ -8,6 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **CK14 (Synchronous Outbound HTTP Instrumentation - `curl_exec`)**:
+  - `.itrace` v3 binary format (`HttpRecordHeader`, `TraceFlags::HttpTruncated`) with full v1/v2 backward-compatible decoding while keeping the 16-byte `Event` struct unchanged.
+  - Privacy-first URL sanitizer (`core/src/http_analyzer.cpp`) stripping credentials, query strings, fragments, and redacting sensitive path tokens/keys/emails/JWTs, plus endpoint normalization and repeated-call detection.
+  - Zend Observer `curl_exec` hook in `ext/inspector.c` (active in `always_on` and `deep` modes) capturing `DNS / TCP / TLS / TTFB / Download` phase timings, status code, cURL errno, redirects, upload/download bytes, handle/connection reuse, and `/vendor/`-skipping app origin; exposes `inspector_http_requests()`.
+  - `inspectord` SQLite schema v4 transactional migration (`http_count`, `http_time_ns`, `http_errors`, `http_repeated_count`), `/api/traces/{id}` HTTP payload, Chrome Trace `HTTP Outbound` track, `/api/compare` HTTP diff, and `inspector-dump --http`.
+  - Web UI Timeline `HTTP Outbound` track + phase breakdown Span Inspector, `Network` tab (shortcut `6`) with Chrome DevTools-style waterfall and host/endpoint grouping, `HTTP` quick filter, and Compare HTTP diff table.
+  - Controllable Python HTTP/1.1 mock server (`benchmarks/mock_http_server.py`) and 8-route Laravel 13 `curl_exec` verification suite (`make test-laravel-http`, `docs/ck14.md`).
 - **CK13 (Real-World Laravel 13 + PHP-FPM + OPcache Integration and Hardening)**:
   - Capture failed `PDO::prepare()` errors (exception, warning, and silent modes) as `QueryOp::Prepare` error records, avoiding stack walks on successful prepares (`ext/inspector.c`, `core/`, `cli/`, `daemon/`).
   - Read `PDOStatement::$queryString` directly in `PDOStatement::execute()` hooks so `PDO::query()` handle reuse and >4096 prepared statements never misattribute or silently drop SQL.
