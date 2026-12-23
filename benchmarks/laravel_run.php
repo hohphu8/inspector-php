@@ -1,11 +1,12 @@
 <?php
 
-// CK13: Real-world Laravel + PHP-FPM + OPcache verification & overhead benchmark.
+// CK13/CK14: Real-world Laravel + PHP-FPM + OPcache verification & overhead benchmark.
 //
 // Usage:
-//   php8.4 benchmarks/laravel_run.php verify [--app /tmp/inspector-laravel-lab]
-//   php8.4 benchmarks/laravel_run.php bench  [--app /tmp/inspector-laravel-lab] [--rounds 5] [--workers 4]
-//   php8.4 benchmarks/laravel_run.php all    [--app /tmp/inspector-laravel-lab]
+//   php8.4 benchmarks/laravel_run.php verify      [--app /tmp/inspector-laravel-lab]
+//   php8.4 benchmarks/laravel_run.php verify-http [--app /tmp/inspector-laravel-lab]
+//   php8.4 benchmarks/laravel_run.php bench       [--app /tmp/inspector-laravel-lab] [--rounds 5] [--workers 4]
+//   php8.4 benchmarks/laravel_run.php all         [--app /tmp/inspector-laravel-lab]
 
 declare(strict_types=1);
 
@@ -24,7 +25,7 @@ $warmupRequests = 40;
 
 for ($i = 1; $i < $argc; $i++) {
     $arg = $argv[$i];
-    if ($i === 1 && in_array($arg, ['verify', 'bench', 'all'], true)) {
+    if ($i === 1 && in_array($arg, ['verify', 'verify-http', 'bench', 'all'], true)) {
         $mode = $arg;
     } elseif ($arg === '--app' && $i + 1 < $argc) {
         $appDir = $argv[++$i];
@@ -778,11 +779,226 @@ function runBenchmarks(
     }
 }
 
+function startMockHttpServer(string $scriptPath): array {
+    $proc = proc_open(
+        ['python3', $scriptPath, '0'],
+        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $pipes
+    );
+    if (!is_resource($proc)) {
+        throw new RuntimeException('Failed to start mock_http_server.py');
+    }
+    $status = proc_get_status($proc);
+    $handle = registerProcess(['proc' => $proc, 'pipes' => $pipes, 'pid' => (int) $status['pid']]);
+    stream_set_blocking($pipes[1], false);
+    $deadline = hrtime(true) + 3_000_000_000;
+    $buf = '';
+    while (hrtime(true) < $deadline) {
+        $chunk = fread($pipes[1], 1024);
+        if ($chunk !== false && $chunk !== '') {
+            $buf .= $chunk;
+            if (preg_match('/READY\s+(127\.0\.0\.1:\d+)/', $buf, $m)) {
+                $handle['url'] = 'http://' . $m[1];
+                return $handle;
+            }
+        }
+        usleep(10000);
+    }
+    stream_set_blocking($pipes[2], false);
+    $err = (string) stream_get_contents($pipes[2]);
+    stopProcess($handle, 9);
+    throw new RuntimeException("mock_http_server.py did not become ready:\n{$buf}\n{$err}");
+}
+
+function verifyLaravelHttpMode(
+    string $modeName,
+    string $tagName,
+    array $extraIni,
+    int $workers,
+    string $workDir,
+    string $fpmBin,
+    string $extPath,
+    string $daemonBin,
+    string $loadBin,
+    string $scriptPath,
+    string $mockUrl
+): void {
+    echo "\n=== Laravel 13 HTTP Outbound Verification ({$tagName}, {$workers} workers) ===\n";
+    $sock = "{$workDir}/daemon_http_{$tagName}.sock";
+    $db = "{$workDir}/traces_http_{$tagName}.sqlite";
+    $httpPort = pickFreePort();
+    @unlink($sock);
+    @unlink($db);
+
+    $daemon = startDaemon($daemonBin, $sock, $db, $httpPort);
+    putenv("MOCK_HTTP_URL={$mockUrl}");
+    $ini = array_merge([
+        '-d', "extension={$extPath}",
+        '-d', 'inspector.enabled=1',
+        '-d', "inspector.mode={$modeName}",
+        '-d', "inspector.socket={$sock}",
+    ], $extraIni);
+    $fpm = startLaravelFpm($fpmBin, $workDir, "verify_http_{$tagName}", $workers, $ini);
+
+    $routes = [
+        ['/http-single', '"route":"http-single"'],
+        ['/http-sequential', '"route":"http-sequential"'],
+        ['/http-repeated', '"route":"http-repeated"'],
+        ['/http-timeout', '"timed_out":true'],
+        ['/http-redirect', '"upstream_status":200'],
+        ['/http-404', '"upstream_status":404'],
+        ['/http-500', '"upstream_status":500'],
+        ['/http-mixed-sql', '"route":"http-mixed-sql"'],
+    ];
+
+    runExactRoute($loadBin, $fpm['sock'], $scriptPath, '/ping', '"route":"ping"', 1, 1, 0);
+    waitForTraceCount($db, 1, 5000);
+
+    foreach ($routes as [$uri, $expect]) {
+        runExactRoute($loadBin, $fpm['sock'], $scriptPath, $uri, $expect, 1, 1, 0);
+    }
+
+    $expectedCount = 1 + count($routes);
+    $got = waitForTraceCount($db, $expectedCount, 5000);
+    echo "Traces stored: {$got}/{$expectedCount}\n";
+    if ($got !== $expectedCount) {
+        throw new RuntimeException("Expected {$expectedCount} HTTP traces, got {$got}");
+    }
+
+    $list = httpGetJson($httpPort, '/api/traces?limit=30');
+    $byUri = [];
+    foreach ($list['traces'] as $row) {
+        if (!isset($byUri[$row['uri']])) {
+            $byUri[$row['uri']] = $row;
+        }
+    }
+
+    $details = [];
+    foreach ($routes as [$uri, $_]) {
+        if (!isset($byUri[$uri])) {
+            throw new RuntimeException("Missing trace for {$uri} in {$tagName}");
+        }
+        $summary = $byUri[$uri];
+        $detail = httpGetJson($httpPort, '/api/traces/' . $summary['id']);
+        $details[$uri] = $detail;
+        $an = $detail['analysis'] ?? [];
+        $reqs = $detail['http_requests'] ?? [];
+        printf(
+            "  %-18s id=%d dur=%6.2fms http=%d http_ms=%6.2f err=%d rep=%d sql=%d balanced=%s\n",
+            $uri,
+            $summary['id'],
+            ($summary['duration_ns'] ?? 0) / 1e6,
+            $summary['http_count'] ?? 0,
+            ($summary['http_time_ns'] ?? 0) / 1e6,
+            $summary['http_errors'] ?? 0,
+            $summary['http_repeated_count'] ?? 0,
+            $summary['query_count'] ?? 0,
+            ($an['balanced'] ?? false) ? 'yes' : 'NO'
+        );
+        foreach ($reqs as $h) {
+            printf(
+                "      HTTP %-4s %s%s code=%d errno=%d redir=%d dur=%.2fms ttfb=%.2fms ul=%d dl=%d origin=%s:%d (%s)\n",
+                $h['method'] ?? '?',
+                $h['host'] ?? '',
+                $h['path'] ?? '',
+                $h['status_code'] ?? 0,
+                $h['curl_errno'] ?? 0,
+                $h['redirect_count'] ?? 0,
+                ($h['duration_ns'] ?? 0) / 1e6,
+                ($h['ttfb_ns'] ?? 0) / 1e6,
+                $h['upload_bytes'] ?? 0,
+                $h['download_bytes'] ?? 0,
+                basename((string) ($h['origin_file'] ?? '')),
+                $h['origin_line'] ?? 0,
+                $h['origin_func'] ?? ''
+            );
+        }
+        if (!($an['balanced'] ?? false) || !empty($summary['incomplete'])) {
+            throw new RuntimeException("Expected balanced & complete trace on {$uri} in {$tagName}");
+        }
+    }
+
+    // Strict assertions across all 8 HTTP routes
+    $single = $details['/http-single']['http_requests'] ?? [];
+    if (count($single) !== 1 || ($single[0]['status_code'] ?? 0) !== 200 ||
+        ($single[0]['path'] ?? '') !== '/v1/tokens/<redacted>/items/1' ||
+        !str_ends_with((string) ($single[0]['origin_func'] ?? ''), '::httpSingle')) {
+        throw new RuntimeException("Failed /http-single assertions in {$tagName}");
+    }
+
+    $seq = $details['/http-sequential']['http_requests'] ?? [];
+    if (count($seq) !== 3 || ($seq[1]['method'] ?? '') !== 'POST' || ($seq[1]['upload_bytes'] ?? 0) <= 0 ||
+        ($seq[2]['download_bytes'] ?? 0) !== 2048) {
+        throw new RuntimeException("Failed /http-sequential assertions in {$tagName}");
+    }
+
+    $repGroups = $details['/http-repeated']['http_groups'] ?? [];
+    if (count($details['/http-repeated']['http_requests'] ?? []) !== 5 ||
+        count($repGroups) !== 1 || empty($repGroups[0]['is_repeated']) ||
+        ($repGroups[0]['count'] ?? 0) !== 5 || ($repGroups[0]['endpoint'] ?? '') !== '/v1/items/{id}') {
+        throw new RuntimeException("Failed /http-repeated assertions in {$tagName}");
+    }
+
+    $to = $details['/http-timeout']['http_requests'] ?? [];
+    if (count($to) !== 1 || ($to[0]['curl_errno'] ?? 0) !== 28 || ($to[0]['status_code'] ?? 0) !== 0 ||
+        empty($to[0]['error'])) {
+        throw new RuntimeException("Failed /http-timeout assertions in {$tagName}");
+    }
+
+    $rd = $details['/http-redirect']['http_requests'] ?? [];
+    if (count($rd) !== 1 || ($rd[0]['redirect_count'] ?? 0) !== 2 || ($rd[0]['status_code'] ?? 0) !== 200 ||
+        ($rd[0]['path'] ?? '') !== '/v1/final') {
+        throw new RuntimeException("Failed /http-redirect assertions in {$tagName}");
+    }
+
+    $e404 = $details['/http-404']['http_requests'] ?? [];
+    if (count($e404) !== 1 || ($e404[0]['status_code'] ?? 0) !== 404 || empty($e404[0]['error'])) {
+        throw new RuntimeException("Failed /http-404 assertions in {$tagName}");
+    }
+
+    $e500 = $details['/http-500']['http_requests'] ?? [];
+    if (count($e500) !== 1 || ($e500[0]['status_code'] ?? 0) !== 500 || empty($e500[0]['error'])) {
+        throw new RuntimeException("Failed /http-500 assertions in {$tagName}");
+    }
+
+    $mixed = $details['/http-mixed-sql'];
+    if (count($mixed['queries'] ?? []) < 2 || count($mixed['http_requests'] ?? []) !== 2) {
+        throw new RuntimeException("Failed /http-mixed-sql assertions in {$tagName}");
+    }
+
+    // Verify Chrome Trace export includes both SQL Queries and HTTP Outbound tracks.
+    $mixedId = $byUri['/http-mixed-sql']['id'];
+    $chrome = @file_get_contents("http://127.0.0.1:{$httpPort}/api/traces/{$mixedId}/chrome-trace");
+    if ($chrome === false || strpos($chrome, 'SQL Queries') === false || strpos($chrome, 'HTTP Outbound') === false) {
+        throw new RuntimeException("Chrome trace export missing SQL/HTTP tracks on /http-mixed-sql ({$tagName})");
+    }
+
+    // Verify live /api/compare detects HTTP delta & repeated fix.
+    $repId = $byUri['/http-repeated']['id'];
+    $singleId = $byUri['/http-single']['id'];
+    $cmp = httpGetJson($httpPort, "/api/compare?base={$repId}&target={$singleId}");
+    if (($cmp['deltas']['total_http_requests'] ?? 0) !== -4 ||
+        ($cmp['counts']['fixed_repeated_http'] ?? 0) !== 1 ||
+        ($cmp['counts']['new_repeated_http'] ?? 0) !== 0) {
+        throw new RuntimeException("Failed HTTP /api/compare assertions in {$tagName}");
+    }
+    echo "  PASS: All 8 Laravel 13 HTTP outbound routes + Compare + Chrome Trace verified ({$tagName})!\n";
+
+    stopProcess($fpm);
+    stopProcess($daemon);
+}
+
 try {
     if ($mode === 'verify' || $mode === 'all') {
         verifyLaravelMode('always_on', 'always_on', [], true, $workers, $workDir, $fpmBin, $extPath, $daemonBin, $loadBin, $scriptPath);
         verifyLaravelMode('deep', 'deep_64k', [], false, $workers, $workDir, $fpmBin, $extPath, $daemonBin, $loadBin, $scriptPath);
         verifyLaravelMode('deep', 'deep_256k', ['-d', 'inspector.buffer_capacity=262144'], true, $workers, $workDir, $fpmBin, $extPath, $daemonBin, $loadBin, $scriptPath);
+    }
+    if ($mode === 'verify-http' || $mode === 'all') {
+        $mock = startMockHttpServer(__DIR__ . '/mock_http_server.py');
+        verifyLaravelHttpMode('always_on', 'always_on', [], $workers, $workDir, $fpmBin, $extPath, $daemonBin, $loadBin, $scriptPath, $mock['url']);
+        verifyLaravelHttpMode('deep', 'deep_256k', ['-d', 'inspector.buffer_capacity=262144'], $workers, $workDir, $fpmBin, $extPath, $daemonBin, $loadBin, $scriptPath, $mock['url']);
+        stopProcess($mock);
     }
     if ($mode === 'bench' || $mode === 'all') {
         runBenchmarks(
