@@ -37,6 +37,8 @@ typedef struct inspector_stats_t {
     uint64_t symbol_count;
     uint64_t query_count;
     uint64_t dropped_queries;
+    uint64_t http_count;
+    uint64_t dropped_http;
     uint32_t buffer_capacity;
     uint32_t event_size;
     uint32_t pid;
@@ -44,6 +46,50 @@ typedef struct inspector_stats_t {
     bool incomplete;
     uint8_t mode;
 } inspector_stats_t;
+
+typedef struct inspector_http_exec_result_t {
+    const char *method;
+    size_t method_len;
+    const char *raw_url;
+    size_t raw_url_len;
+    const char *scheme;
+    size_t scheme_len;
+    uint64_t dns_ns;
+    uint64_t connect_ns;
+    uint64_t tls_ns;
+    uint64_t ttfb_ns;
+    uint64_t download_ns;
+    uint64_t upload_bytes;
+    uint64_t download_bytes;
+    uint16_t status_code;
+    uint16_t curl_errno;
+    uint16_t redirect_count;
+    bool handle_reused;
+    bool connection_reused;
+    bool is_error;
+} inspector_http_exec_result_t;
+
+typedef struct inspector_http_view_t {
+    uint64_t start_ns;
+    uint64_t duration_ns;
+    uint64_t dns_ns;
+    uint64_t connect_ns;
+    uint64_t tls_ns;
+    uint64_t ttfb_ns;
+    uint64_t download_ns;
+    uint64_t upload_bytes;
+    uint64_t download_bytes;
+    uint32_t origin_line;
+    uint16_t status_code;
+    uint16_t curl_errno;
+    uint16_t redirect_count;
+    uint8_t flags;
+    const char *method;
+    const char *host;
+    const char *path;
+    const char *origin_file;
+    const char *origin_func;
+} inspector_http_view_t;
 
 typedef struct inspector_query_view_t {
     uint64_t start_ns;
@@ -125,11 +171,23 @@ void inspector_bridge_pdo_query_begin(uintptr_t frame_ptr,
                                       size_t origin_func_len);
 void inspector_bridge_pdo_query_end(uintptr_t frame_ptr, bool is_error);
 
+void inspector_bridge_curl_exec_begin(uintptr_t frame_ptr,
+                                      uint32_t handle_id,
+                                      const char *origin_file,
+                                      size_t origin_file_len,
+                                      uint32_t origin_line,
+                                      const char *origin_func,
+                                      size_t origin_func_len);
+void inspector_bridge_curl_exec_end(uintptr_t frame_ptr,
+                                    const inspector_http_exec_result_t *res);
+
 void inspector_bridge_get_stats(inspector_stats_t *out);
 size_t inspector_bridge_event_count(void);
 bool inspector_bridge_get_event(size_t index, inspector_event_view_t *out);
 size_t inspector_bridge_query_count(void);
 bool inspector_bridge_get_query(size_t index, inspector_query_view_t *out);
+size_t inspector_bridge_http_count(void);
+bool inspector_bridge_get_http(size_t index, inspector_http_view_t *out);
 
 #ifdef __cplusplus
 }

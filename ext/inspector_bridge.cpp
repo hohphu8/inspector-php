@@ -223,6 +223,44 @@ void inspector_bridge_pdo_query_end(uintptr_t frame_ptr, bool is_error) {
     g_runtime.on_pdo_query_end(frame_ptr, is_error);
 }
 
+void inspector_bridge_curl_exec_begin(uintptr_t frame_ptr,
+                                      uint32_t handle_id,
+                                      const char *origin_file,
+                                      size_t origin_file_len,
+                                      uint32_t origin_line,
+                                      const char *origin_func,
+                                      size_t origin_func_len) {
+    g_runtime.on_curl_exec_begin(frame_ptr,
+                                 handle_id,
+                                 make_sv(origin_file, origin_file_len),
+                                 origin_line,
+                                 make_sv(origin_func, origin_func_len));
+}
+
+void inspector_bridge_curl_exec_end(uintptr_t frame_ptr,
+                                    const inspector_http_exec_result_t *res) {
+    inspector::HttpExecResult cpp_res{};
+    if (res != nullptr) {
+        cpp_res.method = make_sv(res->method, res->method_len);
+        cpp_res.raw_url = make_sv(res->raw_url, res->raw_url_len);
+        cpp_res.scheme = make_sv(res->scheme, res->scheme_len);
+        cpp_res.dns_ns = res->dns_ns;
+        cpp_res.connect_ns = res->connect_ns;
+        cpp_res.tls_ns = res->tls_ns;
+        cpp_res.ttfb_ns = res->ttfb_ns;
+        cpp_res.download_ns = res->download_ns;
+        cpp_res.upload_bytes = res->upload_bytes;
+        cpp_res.download_bytes = res->download_bytes;
+        cpp_res.status_code = res->status_code;
+        cpp_res.curl_errno = res->curl_errno;
+        cpp_res.redirect_count = res->redirect_count;
+        cpp_res.handle_reused = res->handle_reused;
+        cpp_res.connection_reused = res->connection_reused;
+        cpp_res.is_error = res->is_error;
+    }
+    g_runtime.on_curl_exec_end(frame_ptr, cpp_res);
+}
+
 void inspector_bridge_get_stats(inspector_stats_t *out) {
     if (out == nullptr) {
         return;
@@ -236,6 +274,8 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     out->symbol_count = stats.symbol_count;
     out->query_count = stats.query_count;
     out->dropped_queries = stats.dropped_queries;
+    out->http_count = stats.http_count;
+    out->dropped_http = stats.dropped_http;
     out->buffer_capacity = stats.buffer_capacity;
     out->event_size = stats.event_size;
     out->pid = stats.pid;
@@ -310,6 +350,43 @@ bool inspector_bridge_get_query(size_t index, inspector_query_view_t *out) {
     out->sql = q.sql.c_str();
     out->origin_file = q.origin_file.c_str();
     out->origin_func = q.origin_func.c_str();
+    return true;
+}
+
+size_t inspector_bridge_http_count(void) {
+    return g_runtime.http_requests().size();
+}
+
+bool inspector_bridge_get_http(size_t index, inspector_http_view_t *out) {
+    if (out == nullptr) {
+        return false;
+    }
+
+    const auto &reqs = g_runtime.http_requests();
+    if (index >= reqs.size()) {
+        return false;
+    }
+
+    const inspector::HttpRecord &h = reqs[index];
+    out->start_ns = h.start_ns;
+    out->duration_ns = h.duration_ns;
+    out->dns_ns = h.dns_ns;
+    out->connect_ns = h.connect_ns;
+    out->tls_ns = h.tls_ns;
+    out->ttfb_ns = h.ttfb_ns;
+    out->download_ns = h.download_ns;
+    out->upload_bytes = h.upload_bytes;
+    out->download_bytes = h.download_bytes;
+    out->origin_line = h.origin_line;
+    out->status_code = h.status_code;
+    out->curl_errno = h.curl_errno;
+    out->redirect_count = h.redirect_count;
+    out->flags = h.flags;
+    out->method = h.method.c_str();
+    out->host = h.host.c_str();
+    out->path = h.path.c_str();
+    out->origin_file = h.origin_file.c_str();
+    out->origin_func = h.origin_func.c_str();
     return true;
 }
 
