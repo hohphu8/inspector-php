@@ -849,6 +849,9 @@ function verifyLaravelHttpMode(
         ['/http-404', '"upstream_status":404'],
         ['/http-500', '"upstream_status":500'],
         ['/http-mixed-sql', '"route":"http-mixed-sql"'],
+        ['/http-default-get', '"route":"http-default-get"'],
+        ['/http-pool', '"route":"http-pool"'],
+        ['/http-pool-mixed', '"route":"http-pool-mixed"'],
     ];
 
     runExactRoute($loadBin, $fpm['sock'], $scriptPath, '/ping', '"route":"ping"', 1, 1, 0);
@@ -884,12 +887,15 @@ function verifyLaravelHttpMode(
         $an = $detail['analysis'] ?? [];
         $reqs = $detail['http_requests'] ?? [];
         printf(
-            "  %-18s id=%d dur=%6.2fms http=%d http_ms=%6.2f err=%d rep=%d sql=%d balanced=%s\n",
+            "  %-18s id=%d dur=%6.2fms http=%d async=%d wall=%6.2fms sum=%6.2fms conc=%d err=%d rep=%d sql=%d balanced=%s\n",
             $uri,
             $summary['id'],
             ($summary['duration_ns'] ?? 0) / 1e6,
             $summary['http_count'] ?? 0,
+            $an['async_http_requests'] ?? 0,
+            ($an['http_wall_ns'] ?? 0) / 1e6,
             ($summary['http_time_ns'] ?? 0) / 1e6,
+            $an['http_max_concurrency'] ?? 0,
             $summary['http_errors'] ?? 0,
             $summary['http_repeated_count'] ?? 0,
             $summary['query_count'] ?? 0,
@@ -897,8 +903,9 @@ function verifyLaravelHttpMode(
         );
         foreach ($reqs as $h) {
             printf(
-                "      HTTP %-4s %s%s code=%d errno=%d redir=%d dur=%.2fms ttfb=%.2fms ul=%d dl=%d origin=%s:%d (%s)\n",
+                "      HTTP %-4s %s %s%s code=%d errno=%d redir=%d dur=%.2fms ttfb=%.2fms ul=%d dl=%d origin=%s:%d (%s)\n",
                 $h['method'] ?? '?',
+                !empty($h['async']) ? 'ASYNC' : 'SYNC ',
                 $h['host'] ?? '',
                 $h['path'] ?? '',
                 $h['status_code'] ?? 0,
@@ -966,6 +973,50 @@ function verifyLaravelHttpMode(
         throw new RuntimeException("Failed /http-mixed-sql assertions in {$tagName}");
     }
 
+    // CK15 async assertions: default Laravel Http::get() (CurlMultiHandler), Http::pool(), and mixed pool.
+    $defGet = $details['/http-default-get']['http_requests'] ?? [];
+    $defAn = $details['/http-default-get']['analysis'] ?? [];
+    if (count($defGet) !== 1 || ($defGet[0]['status_code'] ?? 0) !== 200 ||
+        empty($defGet[0]['async']) || ($defAn['async_http_requests'] ?? 0) !== 1 ||
+        ($defGet[0]['path'] ?? '') !== '/v1/default-get' ||
+        !str_ends_with((string) ($defGet[0]['origin_func'] ?? ''), '::httpDefaultGet')) {
+        throw new RuntimeException("Failed /http-default-get assertions in {$tagName}");
+    }
+
+    $poolReqs = $details['/http-pool']['http_requests'] ?? [];
+    $poolAn = $details['/http-pool']['analysis'] ?? [];
+    if (count($poolReqs) !== 5 || ($poolAn['async_http_requests'] ?? 0) !== 5 ||
+        ($poolAn['http_max_concurrency'] ?? 0) < 3 ||
+        ($poolAn['http_wall_ns'] ?? 0) <= 0 ||
+        ($poolAn['http_wall_ns'] ?? 0) >= ($poolAn['total_http_ns'] ?? 0)) {
+        throw new RuntimeException("Failed /http-pool concurrency assertions in {$tagName}");
+    }
+    foreach ($poolReqs as $ph) {
+        if (empty($ph['async']) || ($ph['status_code'] ?? 0) !== 200 || !empty($ph['error']) ||
+            !str_ends_with((string) ($ph['origin_file'] ?? ''), 'InspectorLabController.php')) {
+            throw new RuntimeException("Failed /http-pool per-request assertions in {$tagName}");
+        }
+    }
+
+    $poolMixReqs = $details['/http-pool-mixed']['http_requests'] ?? [];
+    $poolMixAn = $details['/http-pool-mixed']['analysis'] ?? [];
+    if (count($poolMixReqs) !== 4 || ($poolMixAn['async_http_requests'] ?? 0) !== 4 ||
+        ($poolMixAn['http_errors'] ?? 0) !== 2) {
+        throw new RuntimeException("Failed /http-pool-mixed summary assertions in {$tagName}");
+    }
+    $mixByPath = [];
+    foreach ($poolMixReqs as $mr) {
+        $mixByPath[(string) ($mr['path'] ?? '')] = $mr;
+    }
+    if (!isset($mixByPath['/v1/pool-ok/1'], $mixByPath['/v1/pool-ok/2'], $mixByPath['/v1/500'], $mixByPath['/v1/slow']) ||
+        ($mixByPath['/v1/pool-ok/1']['status_code'] ?? 0) !== 200 || !empty($mixByPath['/v1/pool-ok/1']['error']) ||
+        ($mixByPath['/v1/pool-ok/2']['status_code'] ?? 0) !== 200 || !empty($mixByPath['/v1/pool-ok/2']['error']) ||
+        ($mixByPath['/v1/500']['status_code'] ?? 0) !== 500 || empty($mixByPath['/v1/500']['error']) ||
+        ($mixByPath['/v1/slow']['status_code'] ?? -1) !== 0 || ($mixByPath['/v1/slow']['curl_errno'] ?? 0) !== 28 ||
+        empty($mixByPath['/v1/slow']['error'])) {
+        throw new RuntimeException("Failed /http-pool-mixed per-path assertions in {$tagName}");
+    }
+
     // Verify Chrome Trace export includes both SQL Queries and HTTP Outbound tracks.
     $mixedId = $byUri['/http-mixed-sql']['id'];
     $chrome = @file_get_contents("http://127.0.0.1:{$httpPort}/api/traces/{$mixedId}/chrome-trace");
@@ -976,13 +1027,19 @@ function verifyLaravelHttpMode(
     // Verify live /api/compare detects HTTP delta & repeated fix.
     $repId = $byUri['/http-repeated']['id'];
     $singleId = $byUri['/http-single']['id'];
+    $poolId = $byUri['/http-pool']['id'];
     $cmp = httpGetJson($httpPort, "/api/compare?base={$repId}&target={$singleId}");
     if (($cmp['deltas']['total_http_requests'] ?? 0) !== -4 ||
         ($cmp['counts']['fixed_repeated_http'] ?? 0) !== 1 ||
         ($cmp['counts']['new_repeated_http'] ?? 0) !== 0) {
         throw new RuntimeException("Failed HTTP /api/compare assertions in {$tagName}");
     }
-    echo "  PASS: All 8 Laravel 13 HTTP outbound routes + Compare + Chrome Trace verified ({$tagName})!\n";
+    $cmpPool = httpGetJson($httpPort, "/api/compare?base={$repId}&target={$poolId}");
+    if (($cmpPool['deltas']['total_http_requests'] ?? 0) !== 0 ||
+        ($cmpPool['deltas']['http_wall_ns'] ?? 0) >= 0) {
+        throw new RuntimeException("Failed serial-vs-pool /api/compare http_wall_ns assertion in {$tagName}");
+    }
+    echo "  PASS: All 11 Laravel 13 sync+async HTTP routes + Compare + Chrome Trace verified ({$tagName})!\n";
 
     stopProcess($fpm);
     stopProcess($daemon);

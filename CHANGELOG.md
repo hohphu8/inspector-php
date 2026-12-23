@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **CK15 (Async Outbound HTTP Instrumentation - `curl_multi_*`, Guzzle `CurlMultiHandler`, Laravel `Http::pool()`)**:
+  - `HttpFlags::Async` (`1 << 3`) in `.itrace` v3 (zero format bump), sweep-line `http_wall_ns` / `max_concurrency` / `async_requests` in `analyze_http()`, and `delta_http_wall_ns` in `compare_traces()`.
+  - Zend Observer hooks for `curl_multi_add_handle`, `curl_multi_exec`, `curl_multi_info_read`, `curl_multi_remove_handle`, and `curl_multi_close` with Zend weakref handle tracking (zero UAF, zero message stealing from `curl_multi_info_read`), callback exception detection, and `"async"` field in `inspector_http_requests()`.
+  - Daemon `/api/traces/{id}`, `/api/traces/{id}/chrome-trace`, `/api/compare`, and `inspector-dump` CLI support for async HTTP flags, merged HTTP wall time, and peak concurrency.
+  - Web UI parallel HTTP swimlanes (up to 12 lanes), async badges across Timeline/Tooltip/Span Inspector/Waterfall, `HTTP Wall Time` + `Peak Concurrency` KPIs in `Network`, and `wall` delta in `Compare`.
+  - Extended Laravel 13 HTTP verification (`make test-laravel-http`) with `Http::async()->get()`, `Http::pool()` concurrent fan-out, mixed pool errors, and serial-vs-pool Compare verification (`docs/ck15.md`).
 - **CK14 (Synchronous Outbound HTTP Instrumentation - `curl_exec`)**:
   - `.itrace` v3 binary format (`HttpRecordHeader`, `TraceFlags::HttpTruncated`) with full v1/v2 backward-compatible decoding while keeping the 16-byte `Event` struct unchanged.
   - Privacy-first URL sanitizer (`core/src/http_analyzer.cpp`) stripping credentials, query strings, fragments, and redacting sensitive path tokens/keys/emails/JWTs, plus endpoint normalization and repeated-call detection.
