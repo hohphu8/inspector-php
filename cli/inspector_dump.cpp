@@ -83,6 +83,63 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
                     analysis.query_analysis.duplicate_queries,
                     analysis.query_analysis.n_plus_one_groups);
     }
+    if (analysis.http_analysis.total_requests > 0) {
+        const double http_ms =
+            static_cast<double>(analysis.http_analysis.total_http_ns) / 1'000'000.0;
+        std::printf("HTTP:     %" PRIu64 " requests (%.3f ms, errors=%" PRIu64
+                    ", repeated=%" PRIu32 ", up=%" PRIu64 "B, down=%" PRIu64 "B)\n",
+                    analysis.http_analysis.total_requests,
+                    http_ms,
+                    analysis.http_analysis.error_count,
+                    analysis.http_analysis.repeated_groups,
+                    analysis.http_analysis.total_upload_bytes,
+                    analysis.http_analysis.total_download_bytes);
+    }
+}
+
+void print_http(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
+    const auto& ha = analysis.http_analysis;
+    std::printf("\nHTTP Groups (total=%" PRIu64 ", errors=%" PRIu64 ", repeated=%" PRIu32 "):\n",
+                ha.total_requests,
+                ha.error_count,
+                ha.repeated_groups);
+    for (const auto& g : ha.groups) {
+        const double total_ms = static_cast<double>(g.total_ns) / 1'000'000.0;
+        std::printf("  [x%" PRIu64 "  %.3fms%s%s] %s %s%s\n",
+                    g.count,
+                    total_ms,
+                    g.is_repeated ? "  REPEATED" : "",
+                    g.error_count > 0 ? "  ERR" : "",
+                    g.method.c_str(),
+                    g.host.c_str(),
+                    g.endpoint.c_str());
+        if (!g.origin_file.empty()) {
+            std::printf("    origin: %s:%" PRIu32 " (%s)\n",
+                        g.origin_file.c_str(),
+                        g.origin_line,
+                        g.origin_func.c_str());
+        }
+    }
+    if (!data.http_requests.empty()) {
+        std::printf("\nHTTP Timeline:\n");
+        std::printf("%-10s %-10s %-6s %-6s %-8s %s\n",
+                    "START(ms)",
+                    "DUR(ms)",
+                    "CODE",
+                    "METHOD",
+                    "TTFB(ms)",
+                    "TARGET");
+        for (const auto& h : data.http_requests) {
+            std::printf("%-10.3f %-10.3f %-6u %-6s %-8.3f %s%s\n",
+                        static_cast<double>(h.start_ns) / 1'000'000.0,
+                        static_cast<double>(h.duration_ns) / 1'000'000.0,
+                        static_cast<unsigned>(h.status_code),
+                        h.method.c_str(),
+                        static_cast<double>(h.ttfb_ns) / 1'000'000.0,
+                        h.host.c_str(),
+                        h.path.c_str());
+        }
+    }
 }
 
 void print_queries(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
@@ -293,6 +350,14 @@ bool write_chrome_trace(const char* out_path,
     }
 
     std::fprintf(fp, "{\"traceEvents\":[\n");
+    bool need_comma = false;
+    auto emit_sep = [&]() {
+        if (need_comma) {
+            std::fprintf(fp, ",\n");
+        }
+        need_comma = true;
+    };
+
     for (size_t i = 0; i < analysis.nodes.size(); ++i) {
         const inspector::CallNode& node = analysis.nodes[i];
         const inspector::Symbol* sym = find_symbol(data, node.symbol_id);
@@ -303,11 +368,12 @@ bool write_chrome_trace(const char* out_path,
         const double ts_us = static_cast<double>(node.start_ns) / 1'000.0;
         const double dur_us = static_cast<double>(node.wall_ns) / 1'000.0;
 
+        emit_sep();
         std::fprintf(fp,
                      "  {\"name\":\"%s\",\"cat\":\"php\",\"ph\":\"X\",\"ts\":%.3f,\"dur\":%.3f,"
                      "\"pid\":%" PRIu32 ",\"tid\":%" PRIu32
                      ",\"args\":{\"file\":\"%s\",\"line\":%" PRIu32
-                     ",\"active_us\":%.3f,\"suspended_us\":%.3f,\"self_us\":%.3f}}%s\n",
+                     ",\"active_us\":%.3f,\"suspended_us\":%.3f,\"self_us\":%.3f}}",
                      name.c_str(),
                      ts_us,
                      dur_us,
@@ -317,8 +383,100 @@ bool write_chrome_trace(const char* out_path,
                      line,
                      static_cast<double>(node.active_ns) / 1'000.0,
                      static_cast<double>(node.suspended_ns) / 1'000.0,
-                     static_cast<double>(node.observed_self_ns) / 1'000.0,
-                     (i + 1 < analysis.nodes.size()) ? "," : "");
+                     static_cast<double>(node.observed_self_ns) / 1'000.0);
+    }
+
+    if (!data.queries.empty()) {
+        constexpr uint32_t kSqlTid = 999999U;
+        emit_sep();
+        std::fprintf(fp,
+                     "  {\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":%" PRIu32
+                     ",\"tid\":%" PRIu32 ",\"args\":{\"name\":\"SQL Queries\"}}",
+                     data.header.pid,
+                     kSqlTid);
+        for (const auto& q : data.queries) {
+            emit_sep();
+            const std::string qname =
+                json_escape(q.sql.size() > 80 ? std::string_view(q.sql).substr(0, 80)
+                                              : std::string_view(q.sql));
+            const std::string qsql = json_escape(q.sql);
+            const std::string qfile = json_escape(q.origin_file);
+            const std::string qfunc = json_escape(q.origin_func);
+            std::fprintf(fp,
+                         "  {\"name\":\"%s\",\"cat\":\"sql\",\"ph\":\"X\",\"ts\":%.3f,\"dur\":%.3f,"
+                         "\"pid\":%" PRIu32 ",\"tid\":%" PRIu32
+                         ",\"args\":{\"sql\":\"%s\",\"origin_file\":\"%s\",\"origin_line\":%" PRIu32
+                         ",\"origin_func\":\"%s\",\"error\":%s}}",
+                         qname.c_str(),
+                         static_cast<double>(q.start_ns) / 1'000.0,
+                         static_cast<double>(q.duration_ns) / 1'000.0,
+                         data.header.pid,
+                         kSqlTid,
+                         qsql.c_str(),
+                         qfile.c_str(),
+                         q.origin_line,
+                         qfunc.c_str(),
+                         (q.flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0
+                             ? "true"
+                             : "false");
+        }
+    }
+
+    if (!data.http_requests.empty()) {
+        constexpr uint32_t kHttpTid = 999998U;
+        emit_sep();
+        std::fprintf(fp,
+                     "  {\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":%" PRIu32
+                     ",\"tid\":%" PRIu32 ",\"args\":{\"name\":\"HTTP Outbound\"}}",
+                     data.header.pid,
+                     kHttpTid);
+        for (const auto& h : data.http_requests) {
+            emit_sep();
+            std::string raw_label = h.method + " " + h.host + h.path;
+            if (raw_label.size() > 96) {
+                raw_label.resize(96);
+            }
+            const std::string hname = json_escape(raw_label);
+            const std::string hmeth = json_escape(h.method);
+            const std::string hhost = json_escape(h.host);
+            const std::string hpath = json_escape(h.path);
+            const std::string hfile = json_escape(h.origin_file);
+            const std::string hfunc = json_escape(h.origin_func);
+            std::fprintf(fp,
+                         "  {\"name\":\"%s\",\"cat\":\"http\",\"ph\":\"X\",\"ts\":%.3f,\"dur\":%.3f,"
+                         "\"pid\":%" PRIu32 ",\"tid\":%" PRIu32
+                         ",\"args\":{\"method\":\"%s\",\"host\":\"%s\",\"path\":\"%s\","
+                         "\"status_code\":%u,\"curl_errno\":%u,"
+                         "\"dns_us\":%.3f,\"connect_us\":%.3f,\"tls_us\":%.3f,"
+                         "\"ttfb_us\":%.3f,\"download_us\":%.3f,"
+                         "\"origin_file\":\"%s\",\"origin_line\":%" PRIu32
+                         ",\"origin_func\":\"%s\",\"error\":%s}}",
+                         hname.c_str(),
+                         static_cast<double>(h.start_ns) / 1'000.0,
+                         static_cast<double>(h.duration_ns) / 1'000.0,
+                         data.header.pid,
+                         kHttpTid,
+                         hmeth.c_str(),
+                         hhost.c_str(),
+                         hpath.c_str(),
+                         static_cast<unsigned>(h.status_code),
+                         static_cast<unsigned>(h.curl_errno),
+                         static_cast<double>(h.dns_ns) / 1'000.0,
+                         static_cast<double>(h.connect_ns) / 1'000.0,
+                         static_cast<double>(h.tls_ns) / 1'000.0,
+                         static_cast<double>(h.ttfb_ns) / 1'000.0,
+                         static_cast<double>(h.download_ns) / 1'000.0,
+                         hfile.c_str(),
+                         h.origin_line,
+                         hfunc.c_str(),
+                         (h.flags & static_cast<uint8_t>(inspector::HttpFlags::Error)) != 0
+                             ? "true"
+                             : "false");
+        }
+    }
+
+    if (need_comma) {
+        std::fprintf(fp, "\n");
     }
     std::fprintf(fp, "]}\n");
 
@@ -370,6 +528,17 @@ void print_compare(const inspector::TraceData& base_data,
                 cmp.delta_n_plus_one_groups,
                 cmp.fixed_n_plus_one,
                 cmp.new_n_plus_one);
+    if (!cmp.http_requests.empty() || cmp.delta_total_http_requests != 0 ||
+        cmp.delta_http_errors != 0) {
+        std::printf("HTTP:     %+" PRId64 " req (%+.3f ms) | Errors: %+" PRId64
+                    " | Repeated: %+" PRId64 " (fixed=%" PRIu32 ", new=%" PRIu32 ")\n",
+                    cmp.delta_total_http_requests,
+                    static_cast<double>(cmp.delta_total_http_ns) / 1'000'000.0,
+                    cmp.delta_http_errors,
+                    cmp.delta_repeated_http_groups,
+                    cmp.fixed_repeated_http,
+                    cmp.new_repeated_http);
+    }
 
     if (!cmp.functions.empty()) {
         std::printf("\nFunction Diff (top 20 by |delta self|):\n");
@@ -435,6 +604,39 @@ void print_compare(const inspector::TraceData& base_data,
             std::printf("\n");
         }
     }
+
+    if (!cmp.http_requests.empty()) {
+        std::printf("\nHTTP Outbound Diff:\n");
+        for (const auto& h : cmp.http_requests) {
+            const char* rep_tag = "";
+            if (h.repeated_fixed) {
+                rep_tag = " [REPEATED FIXED]";
+            } else if (h.repeated_new) {
+                rep_tag = " [NEW REPEATED]";
+            } else if (h.target_repeated && h.status != inspector::DiffStatus::Incomplete) {
+                rep_tag = " [REPEATED]";
+            }
+            std::printf("  [%-10s x%" PRIu64 "->x%" PRIu64 " err=%" PRIu64 "->%" PRIu64
+                        "  %+.3fms%s] %s %s%s",
+                        inspector::diff_status_str(h.status),
+                        h.base_count,
+                        h.target_count,
+                        h.base_errors,
+                        h.target_errors,
+                        static_cast<double>(h.delta_total_ns) / 1'000'000.0,
+                        rep_tag,
+                        h.method.c_str(),
+                        h.host.c_str(),
+                        h.endpoint.c_str());
+            if (!h.origin_file.empty()) {
+                std::printf(" @ %s:%" PRIu32, h.origin_file.c_str(), h.origin_line);
+                if (!h.origin_func.empty()) {
+                    std::printf(" (%s)", h.origin_func.c_str());
+                }
+            }
+            std::printf("\n");
+        }
+    }
 }
 
 }  // namespace
@@ -443,7 +645,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(
             stderr,
-            "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--queries] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
+            "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--queries] [--http] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
             argv[0]);
         return 1;
     }
@@ -453,6 +655,7 @@ int main(int argc, char** argv) {
     bool show_tree = false;
     bool show_hotspots = false;
     bool show_queries = false;
+    bool show_http = false;
     bool show_events = false;
     const char* chrome_trace_path = nullptr;
     const char* compare_path = nullptr;
@@ -467,6 +670,8 @@ int main(int argc, char** argv) {
             show_hotspots = true;
         } else if (arg == "--queries") {
             show_queries = true;
+        } else if (arg == "--http") {
+            show_http = true;
         } else if (arg == "--events") {
             show_events = true;
         } else if (arg == "--chrome-trace" && i + 1 < argc) {
@@ -479,8 +684,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!show_summary && !show_tree && !show_hotspots && !show_queries && !show_events &&
-        chrome_trace_path == nullptr && compare_path == nullptr) {
+    if (!show_summary && !show_tree && !show_hotspots && !show_queries && !show_http &&
+        !show_events && chrome_trace_path == nullptr && compare_path == nullptr) {
         show_summary = true;
     }
 
@@ -515,6 +720,9 @@ int main(int argc, char** argv) {
     }
     if (show_queries) {
         print_queries(data, analysis);
+    }
+    if (show_http) {
+        print_http(data, analysis);
     }
     if (show_tree) {
         std::printf("\nCall Tree:\n");

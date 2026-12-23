@@ -135,6 +135,14 @@ std::string summary_to_json(const StoredTraceSummary& t) {
     out.append(std::to_string(t.n_plus_one_count));
     out.append(",\"query_errors\":");
     out.append(std::to_string(t.query_errors));
+    out.append(",\"http_count\":");
+    out.append(std::to_string(t.http_count));
+    out.append(",\"http_time_ns\":");
+    out.append(std::to_string(t.http_time_ns));
+    out.append(",\"http_errors\":");
+    out.append(std::to_string(t.http_errors));
+    out.append(",\"http_repeated_count\":");
+    out.append(std::to_string(t.http_repeated_count));
     out.append(",\"top_symbol\":");
     append_json_string(out, t.top_symbol);
     out.append(",\"top_self_ns\":");
@@ -271,18 +279,24 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
 
     out.append(",\"analysis\":{");
     {
-        char buf[320];
+        char buf[640];
         std::snprintf(buf,
                       sizeof(buf),
                       "\"balanced\":%s,\"incomplete\":%s,\"queries_truncated\":%s"
+                      ",\"http_truncated\":%s"
                       ",\"unclosed_frames\":%" PRIu32 ",\"mismatched_ends\":%" PRIu32
                       ",\"fiber_switches\":%" PRIu32 ",\"total_calls\":%" PRIu64
                       ",\"last_observed_ns\":%" PRIu64 ",\"unobserved_tail_ns\":%" PRIu64
                       ",\"total_queries\":%" PRIu64 ",\"total_query_ns\":%" PRIu64
-                      ",\"duplicate_queries\":%" PRIu64 ",\"n_plus_one_groups\":%" PRIu32,
+                      ",\"duplicate_queries\":%" PRIu64 ",\"n_plus_one_groups\":%" PRIu32
+                      ",\"total_http_requests\":%" PRIu64 ",\"total_http_ns\":%" PRIu64
+                      ",\"total_http_upload_bytes\":%" PRIu64
+                      ",\"total_http_download_bytes\":%" PRIu64
+                      ",\"http_errors\":%" PRIu64 ",\"repeated_http_groups\":%" PRIu32,
                       analysis.balanced ? "true" : "false",
                       analysis.incomplete ? "true" : "false",
                       analysis.queries_truncated ? "true" : "false",
+                      analysis.http_truncated ? "true" : "false",
                       analysis.unclosed_frames,
                       analysis.mismatched_ends,
                       analysis.fiber_switches,
@@ -292,7 +306,13 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       analysis.query_analysis.total_queries,
                       analysis.query_analysis.total_query_ns,
                       analysis.query_analysis.duplicate_queries,
-                      analysis.query_analysis.n_plus_one_groups);
+                      analysis.query_analysis.n_plus_one_groups,
+                      analysis.http_analysis.total_requests,
+                      analysis.http_analysis.total_http_ns,
+                      analysis.http_analysis.total_upload_bytes,
+                      analysis.http_analysis.total_download_bytes,
+                      analysis.http_analysis.error_count,
+                      analysis.http_analysis.repeated_groups);
         out.append(buf);
     }
     out.append("},\"symbols\":{");
@@ -477,6 +497,94 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         out.push_back('}');
     }
 
+    out.append("],\"http_requests\":[");
+    for (size_t i = 0; i < trace.http_requests.size(); ++i) {
+        const auto& h = trace.http_requests[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"method\":");
+        append_json_string(out, h.method);
+        out.append(",\"host\":");
+        append_json_string(out, h.host);
+        out.append(",\"path\":");
+        append_json_string(out, h.path);
+        out.append(",\"status_code\":");
+        out.append(std::to_string(h.status_code));
+        out.append(",\"curl_errno\":");
+        out.append(std::to_string(h.curl_errno));
+        out.append(",\"redirect_count\":");
+        out.append(std::to_string(h.redirect_count));
+        out.append(",\"start_ns\":");
+        out.append(std::to_string(h.start_ns));
+        out.append(",\"duration_ns\":");
+        out.append(std::to_string(h.duration_ns));
+        out.append(",\"dns_ns\":");
+        out.append(std::to_string(h.dns_ns));
+        out.append(",\"connect_ns\":");
+        out.append(std::to_string(h.connect_ns));
+        out.append(",\"tls_ns\":");
+        out.append(std::to_string(h.tls_ns));
+        out.append(",\"ttfb_ns\":");
+        out.append(std::to_string(h.ttfb_ns));
+        out.append(",\"download_ns\":");
+        out.append(std::to_string(h.download_ns));
+        out.append(",\"upload_bytes\":");
+        out.append(std::to_string(h.upload_bytes));
+        out.append(",\"download_bytes\":");
+        out.append(std::to_string(h.download_bytes));
+        out.append(",\"origin_file\":");
+        append_json_string(out, h.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(h.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, h.origin_func);
+        out.append(",\"error\":");
+        out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::Error)) != 0 ? "true" : "false");
+        out.append(",\"handle_reused\":");
+        out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::HandleReused)) != 0 ? "true" : "false");
+        out.append(",\"connection_reused\":");
+        out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::ConnectionReused)) != 0 ? "true" : "false");
+        out.push_back('}');
+    }
+
+    out.append("],\"http_groups\":[");
+    for (size_t i = 0; i < analysis.http_analysis.groups.size(); ++i) {
+        const auto& g = analysis.http_analysis.groups[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"method\":");
+        append_json_string(out, g.method);
+        out.append(",\"host\":");
+        append_json_string(out, g.host);
+        out.append(",\"endpoint\":");
+        append_json_string(out, g.endpoint);
+        out.append(",\"sample_path\":");
+        append_json_string(out, g.sample_path);
+        out.append(",\"origin_file\":");
+        append_json_string(out, g.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(g.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, g.origin_func);
+        out.append(",\"count\":");
+        out.append(std::to_string(g.count));
+        out.append(",\"total_ns\":");
+        out.append(std::to_string(g.total_ns));
+        out.append(",\"max_ns\":");
+        out.append(std::to_string(g.max_ns));
+        out.append(",\"total_upload_bytes\":");
+        out.append(std::to_string(g.total_upload_bytes));
+        out.append(",\"total_download_bytes\":");
+        out.append(std::to_string(g.total_download_bytes));
+        out.append(",\"error_count\":");
+        out.append(std::to_string(g.error_count));
+        out.append(",\"is_repeated\":");
+        out.append(g.is_repeated ? "true" : "false");
+        out.push_back('}');
+    }
+
     out.append("]}");
     return out;
 }
@@ -567,6 +675,65 @@ std::string build_chrome_trace_json(const inspector::TraceData& trace,
         }
     }
 
+    if (!trace.http_requests.empty()) {
+        constexpr uint32_t kHttpTid = 999998U;
+        emit_sep();
+        out.append("  {\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":");
+        out.append(std::to_string(trace.header.pid));
+        out.append(",\"tid\":");
+        out.append(std::to_string(kHttpTid));
+        out.append(",\"args\":{\"name\":\"HTTP Outbound\"}}");
+
+        for (const auto& h : trace.http_requests) {
+            emit_sep();
+            std::string label = h.method + " " + h.host + h.path;
+            if (label.size() > 96) {
+                label.resize(96);
+            }
+            out.append("  {\"name\":");
+            append_json_string(out, label);
+            out.append(",\"cat\":\"http\",\"ph\":\"X\",\"ts\":");
+            append_json_double(out, static_cast<double>(h.start_ns) / 1'000.0);
+            out.append(",\"dur\":");
+            append_json_double(out, static_cast<double>(h.duration_ns) / 1'000.0);
+            out.append(",\"pid\":");
+            out.append(std::to_string(trace.header.pid));
+            out.append(",\"tid\":");
+            out.append(std::to_string(kHttpTid));
+            out.append(",\"args\":{\"method\":");
+            append_json_string(out, h.method);
+            out.append(",\"host\":");
+            append_json_string(out, h.host);
+            out.append(",\"path\":");
+            append_json_string(out, h.path);
+            out.append(",\"status_code\":");
+            out.append(std::to_string(h.status_code));
+            out.append(",\"curl_errno\":");
+            out.append(std::to_string(h.curl_errno));
+            out.append(",\"dns_us\":");
+            append_json_double(out, static_cast<double>(h.dns_ns) / 1'000.0);
+            out.append(",\"connect_us\":");
+            append_json_double(out, static_cast<double>(h.connect_ns) / 1'000.0);
+            out.append(",\"tls_us\":");
+            append_json_double(out, static_cast<double>(h.tls_ns) / 1'000.0);
+            out.append(",\"ttfb_us\":");
+            append_json_double(out, static_cast<double>(h.ttfb_ns) / 1'000.0);
+            out.append(",\"download_us\":");
+            append_json_double(out, static_cast<double>(h.download_ns) / 1'000.0);
+            out.append(",\"origin_file\":");
+            append_json_string(out, h.origin_file);
+            out.append(",\"origin_line\":");
+            out.append(std::to_string(h.origin_line));
+            out.append(",\"origin_func\":");
+            append_json_string(out, h.origin_func);
+            out.append(",\"error\":");
+            out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::Error)) != 0
+                           ? "true"
+                           : "false");
+            out.append("}}");
+        }
+    }
+
     if (need_comma) {
         out.push_back('\n');
     }
@@ -593,6 +760,10 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(cmp.base_queries_truncated ? "true" : "false");
     out.append(",\"target_queries_truncated\":");
     out.append(cmp.target_queries_truncated ? "true" : "false");
+    out.append(",\"base_http_truncated\":");
+    out.append(cmp.base_http_truncated ? "true" : "false");
+    out.append(",\"target_http_truncated\":");
+    out.append(cmp.target_http_truncated ? "true" : "false");
     out.append(",\"mode_mismatch\":");
     out.append(cmp.mode_mismatch ? "true" : "false");
     out.append(",\"base_mode\":");
@@ -616,6 +787,14 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(std::to_string(cmp.delta_n_plus_one_groups));
     out.append(",\"query_errors\":");
     out.append(std::to_string(cmp.delta_query_errors));
+    out.append(",\"total_http_requests\":");
+    out.append(std::to_string(cmp.delta_total_http_requests));
+    out.append(",\"total_http_ns\":");
+    out.append(std::to_string(cmp.delta_total_http_ns));
+    out.append(",\"http_errors\":");
+    out.append(std::to_string(cmp.delta_http_errors));
+    out.append(",\"repeated_http_groups\":");
+    out.append(std::to_string(cmp.delta_repeated_http_groups));
 
     out.append("},\"counts\":{\"regressed_functions\":");
     out.append(std::to_string(cmp.regressed_functions));
@@ -633,6 +812,12 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(std::to_string(cmp.new_n_plus_one));
     out.append(",\"incomplete_queries\":");
     out.append(std::to_string(cmp.incomplete_queries));
+    out.append(",\"fixed_repeated_http\":");
+    out.append(std::to_string(cmp.fixed_repeated_http));
+    out.append(",\"new_repeated_http\":");
+    out.append(std::to_string(cmp.new_repeated_http));
+    out.append(",\"incomplete_http\":");
+    out.append(std::to_string(cmp.incomplete_http));
 
     out.append("},\"functions\":[");
     for (size_t i = 0; i < cmp.functions.size(); ++i) {
@@ -715,6 +900,55 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
         out.append(q.n_plus_one_new ? "true" : "false");
         out.append(",\"status\":");
         append_json_string(out, inspector::diff_status_str(q.status));
+        out.push_back('}');
+    }
+
+    out.append("],\"http_requests\":[");
+    for (size_t i = 0; i < cmp.http_requests.size(); ++i) {
+        const auto& h = cmp.http_requests[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"method\":");
+        append_json_string(out, h.method);
+        out.append(",\"host\":");
+        append_json_string(out, h.host);
+        out.append(",\"endpoint\":");
+        append_json_string(out, h.endpoint);
+        out.append(",\"origin_file\":");
+        append_json_string(out, h.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(h.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, h.origin_func);
+        out.append(",\"base_count\":");
+        out.append(std::to_string(h.base_count));
+        out.append(",\"target_count\":");
+        out.append(std::to_string(h.target_count));
+        out.append(",\"delta_count\":");
+        out.append(std::to_string(h.delta_count));
+        out.append(",\"base_total_ns\":");
+        out.append(std::to_string(h.base_total_ns));
+        out.append(",\"target_total_ns\":");
+        out.append(std::to_string(h.target_total_ns));
+        out.append(",\"delta_total_ns\":");
+        out.append(std::to_string(h.delta_total_ns));
+        out.append(",\"base_errors\":");
+        out.append(std::to_string(h.base_errors));
+        out.append(",\"target_errors\":");
+        out.append(std::to_string(h.target_errors));
+        out.append(",\"delta_errors\":");
+        out.append(std::to_string(h.delta_errors));
+        out.append(",\"base_repeated\":");
+        out.append(h.base_repeated ? "true" : "false");
+        out.append(",\"target_repeated\":");
+        out.append(h.target_repeated ? "true" : "false");
+        out.append(",\"repeated_fixed\":");
+        out.append(h.repeated_fixed ? "true" : "false");
+        out.append(",\"repeated_new\":");
+        out.append(h.repeated_new ? "true" : "false");
+        out.append(",\"status\":");
+        append_json_string(out, inspector::diff_status_str(h.status));
         out.push_back('}');
     }
 

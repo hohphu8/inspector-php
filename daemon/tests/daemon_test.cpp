@@ -436,6 +436,7 @@ void test_http_api_and_sse() {
     http_thread.join();
     http.stop();
     writer.close();
+
     remove_db_files(db_path);
 }
 
@@ -643,6 +644,7 @@ void test_http_queries_and_sqlite_migration() {
     http_thread.join();
     http.stop();
     writer.close();
+
     remove_db_files(db_path);
 }
 
@@ -867,6 +869,136 @@ void test_failed_clear_preserves_queue_and_header_only_eof_counts_invalid() {
     remove_db_files(db_path);
 }
 
+void test_http_outbound_storage_api_and_compare() {
+    const std::string db_path =
+        "/tmp/inspectord_http_outbound_test_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    auto make_http_trace = [](const std::string& uri, int repeat_calls, bool with_error) {
+        inspector::Runtime rt;
+        CHECK(rt.init(64));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t s1 = rt.intern_symbol(0x900, "App\\Svc", "callApi", "/app/Svc.php", 10, 0);
+        rt.on_func_begin(0xE1, s1, 0);
+        for (int i = 0; i < repeat_calls; ++i) {
+            rt.on_curl_exec_begin(0xF00 + static_cast<uintptr_t>(i),
+                                  10,
+                                  "/app/Svc.php",
+                                  18,
+                                  "App\\Svc::callApi");
+            inspector::HttpExecResult r;
+            r.method = "GET";
+            const std::string u = "https://api.payment.test/v1/items/" + std::to_string(i + 1);
+            r.raw_url = u;
+            r.dns_ns = 1'000'000ULL;
+            r.connect_ns = 2'000'000ULL;
+            r.tls_ns = 3'000'000ULL;
+            r.ttfb_ns = 20'000'000ULL;
+            r.download_ns = 500'000ULL;
+            r.download_bytes = 256;
+            r.status_code = 200;
+            rt.on_curl_exec_end(0xF00 + static_cast<uintptr_t>(i), r);
+        }
+        if (with_error) {
+            rt.on_curl_exec_begin(0xF99, 20, "/app/Svc.php", 25, "App\\Svc::callApi");
+            inspector::HttpExecResult r;
+            r.method = "POST";
+            r.raw_url = "https://api.payment.test/v1/charges";
+            r.status_code = 500;
+            r.upload_bytes = 128;
+            rt.on_curl_exec_end(0xF99, r);
+        }
+        rt.on_func_end(0xE1, 0);
+        rt.on_request_end();
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.pid = 6101;
+        hdr.duration_ns = 40'000'000ULL;
+        hdr.peak_memory_bytes = 4 * 1024 * 1024;
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(
+            hdr, "GET", uri, rt.symbols(), rt.buffer().view(), raw, rt.queries(), rt.http_requests()));
+        rt.shutdown();
+        return raw;
+    };
+
+    const auto raw_base = make_http_trace("/http-base", 3, true);
+    const auto raw_target = make_http_trace("/http-target", 1, false);
+
+    inspectord::Storage writer;
+    CHECK(writer.open(db_path));
+    inspector::TraceData tb;
+    inspector::TraceData tt;
+    CHECK(inspector::deserialize_trace(raw_base, tb));
+    CHECK(inspector::deserialize_trace(raw_target, tt));
+    CHECK(writer.insert_trace(tb, inspector::analyze_trace(tb), raw_base) == 1);
+    CHECK(writer.insert_trace(tt, inspector::analyze_trace(tt), raw_target) == 2);
+
+    inspectord::StoredTraceSummary sum;
+    CHECK(writer.get_trace_summary(1, sum));
+    CHECK(sum.http_count == 4);
+    CHECK(sum.http_errors == 1);
+    CHECK(sum.http_repeated_count == 1);
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    const std::string detail =
+        http_request_local(port, "GET /api/traces/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(detail.find("200 OK") != std::string::npos);
+    CHECK(detail.find("\"http_requests\":[") != std::string::npos);
+    CHECK(detail.find("\"http_groups\":[") != std::string::npos);
+    CHECK(detail.find("api.payment.test") != std::string::npos);
+    CHECK(detail.find("\"is_repeated\":true") != std::string::npos);
+
+    const std::string chrome =
+        http_request_local(port, "GET /api/traces/1/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(chrome.find("HTTP Outbound") != std::string::npos);
+
+    const std::string cmp =
+        http_request_local(port, "GET /api/compare?base=1&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp.find("200 OK") != std::string::npos);
+    CHECK(cmp.find("\"total_http_requests\":-3") != std::string::npos);
+    CHECK(cmp.find("\"http_errors\":-1") != std::string::npos);
+    CHECK(cmp.find("\"fixed_repeated_http\":1") != std::string::npos);
+    CHECK(cmp.find("\"http_requests\":[") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    writer.close();
+
+    // Verify v3 -> v4 schema migration backfills http_* columns from raw_trace blobs.
+    {
+        sqlite3* raw_db = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK);
+        CHECK(sqlite3_exec(raw_db,
+                           "UPDATE traces SET http_count = 0, http_time_ns = 0, "
+                           "http_errors = 0, http_repeated_count = 0; "
+                           "PRAGMA user_version = 3;",
+                           nullptr,
+                           nullptr,
+                           nullptr) == SQLITE_OK);
+        sqlite3_close(raw_db);
+
+        inspectord::Storage migrated;
+        CHECK(migrated.open(db_path));
+        inspectord::StoredTraceSummary backfilled;
+        CHECK(migrated.get_trace_summary(1, backfilled));
+        CHECK(backfilled.http_count == 4);
+        CHECK(backfilled.http_errors == 1);
+        CHECK(backfilled.http_repeated_count == 1);
+        migrated.close();
+    }
+
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -880,6 +1012,7 @@ int main() {
     test_large_deep_frame_burst_ingest();
     test_clear_synchronizes_with_background_ingest();
     test_failed_clear_preserves_queue_and_header_only_eof_counts_invalid();
+    test_http_outbound_storage_api_and_compare();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

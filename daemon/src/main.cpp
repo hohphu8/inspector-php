@@ -199,6 +199,10 @@ int main(int argc, char** argv) {
                 }
             }
             summary.query_errors = q_errs;
+            summary.http_count = static_cast<uint32_t>(analysis.http_analysis.total_requests);
+            summary.http_time_ns = analysis.http_analysis.total_http_ns;
+            summary.http_errors = static_cast<uint32_t>(analysis.http_analysis.error_count);
+            summary.http_repeated_count = analysis.http_analysis.repeated_groups;
             http_server.notify_trace(summary);
         }
 

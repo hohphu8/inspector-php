@@ -34,6 +34,10 @@ struct StoredTraceSummary {
     uint64_t query_time_ns = 0;
     uint32_t n_plus_one_count = 0;
     uint32_t query_errors = 0;
+    uint32_t http_count = 0;
+    uint64_t http_time_ns = 0;
+    uint32_t http_errors = 0;
+    uint32_t http_repeated_count = 0;
     std::string top_symbol;
     uint64_t top_self_ns = 0;
 };
