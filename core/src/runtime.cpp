@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <limits>
 
 #include "inspector/clock.hpp"
@@ -50,6 +51,7 @@ bool Runtime::init(uint32_t buffer_capacity) noexcept {
     wall_start_ns_ = 0;
     last_request_duration_ns_ = 0;
     dropped_queries_ = 0;
+    dropped_http_ = 0;
     socket_sent_count_ = 0;
     socket_failed_count_ = 0;
     pid_ = static_cast<uint32_t>(::getpid());
@@ -70,6 +72,12 @@ void Runtime::shutdown() noexcept {
     prepared_sqls_.clear();
     pending_prepares_.clear();
     pending_queries_.clear();
+    http_requests_.clear();
+    http_requests_.shrink_to_fit();
+    pending_http_.clear();
+    seen_curl_handles_.clear();
+    dropped_queries_ = 0;
+    dropped_http_ = 0;
     active_fiber_index_ = 0;
     next_fiber_id_ = 1;
     last_trace_path_.clear();
@@ -99,7 +107,11 @@ void Runtime::on_request_begin(bool enabled, Mode mode) noexcept {
     prepared_sqls_.clear();
     pending_prepares_.clear();
     pending_queries_.clear();
+    http_requests_.clear();
+    pending_http_.clear();
+    seen_curl_handles_.clear();
     dropped_queries_ = 0;
+    dropped_http_ = 0;
     if (!fiber_stacks_.empty()) {
         fiber_stacks_.resize(1);
         fiber_stacks_[0].ctx = 0;
@@ -169,6 +181,9 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         if (dropped_queries_ > 0) {
             hdr_flags |= static_cast<uint8_t>(TraceFlags::QueriesTruncated);
         }
+        if (dropped_http_ > 0) {
+            hdr_flags |= static_cast<uint8_t>(TraceFlags::HttpTruncated);
+        }
 
         TraceHeader header{};
         header.mode = static_cast<uint8_t>(current_mode_);
@@ -197,7 +212,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                      meta.uri,
                                      symbols_,
                                      buffer_.view(),
-                                     queries_)) {
+                                     queries_,
+                                     http_requests_)) {
                     last_trace_path_ = std::move(path);
                 }
             } catch (...) {
@@ -213,7 +229,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                        symbols_,
                                        buffer_.view(),
                                        meta.socket_timeout_ms,
-                                       queries_)) {
+                                       queries_,
+                                       http_requests_)) {
                 ++socket_sent_count_;
             } else {
                 ++socket_failed_count_;
@@ -379,6 +396,170 @@ void Runtime::on_pdo_query_end(uintptr_t frame_ptr, bool is_error) noexcept {
     }
 }
 
+void Runtime::on_curl_exec_begin(uintptr_t frame_ptr,
+                                 uint32_t handle_id,
+                                 std::string_view origin_file,
+                                 uint32_t origin_line,
+                                 std::string_view origin_func) noexcept {
+    if (!request_active_) {
+        return;
+    }
+
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t start_ns = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+
+    try {
+        pending_http_.push_back(PendingHttp{
+            .frame_ptr = frame_ptr,
+            .start_ns = start_ns,
+            .handle_id = handle_id,
+            .origin_line = origin_line,
+            .origin_file = std::string(origin_file),
+            .origin_func = std::string(origin_func),
+        });
+    } catch (...) {
+        ++dropped_http_;
+    }
+}
+
+namespace {
+
+bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_http_transfer(std::string_view scheme, std::string_view raw_url) noexcept {
+    if (!scheme.empty()) {
+        return equals_ascii_ci(scheme, "http") || equals_ascii_ci(scheme, "https");
+    }
+    while (!raw_url.empty() && std::isspace(static_cast<unsigned char>(raw_url.front()))) {
+        raw_url.remove_prefix(1);
+    }
+    const size_t sep = raw_url.find("://");
+    if (sep != std::string_view::npos) {
+        const std::string_view url_scheme = raw_url.substr(0, sep);
+        return equals_ascii_ci(url_scheme, "http") || equals_ascii_ci(url_scheme, "https");
+    }
+    // Also reject explicit non-HTTP colon schemes like "file:/etc/passwd" or "mailto:...".
+    const size_t colon = raw_url.find(':');
+    const size_t slash = raw_url.find('/');
+    if (colon != std::string_view::npos && (slash == std::string_view::npos || colon < slash)) {
+        const std::string_view prefix = raw_url.substr(0, colon);
+        if (equals_ascii_ci(prefix, "file") || equals_ascii_ci(prefix, "ftp") ||
+            equals_ascii_ci(prefix, "ftps") || equals_ascii_ci(prefix, "sftp") ||
+            equals_ascii_ci(prefix, "scp") || equals_ascii_ci(prefix, "gopher") ||
+            equals_ascii_ci(prefix, "dict") || equals_ascii_ci(prefix, "ldap") ||
+            equals_ascii_ci(prefix, "ldaps") || equals_ascii_ci(prefix, "smtp") ||
+            equals_ascii_ci(prefix, "smtps") || equals_ascii_ci(prefix, "imap") ||
+            equals_ascii_ci(prefix, "pop3")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+void Runtime::on_curl_exec_end(uintptr_t frame_ptr, const HttpExecResult& res) noexcept {
+    if (!request_active_ || pending_http_.empty()) {
+        return;
+    }
+
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t end_ns = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+
+    for (auto it = pending_http_.rbegin(); it != pending_http_.rend(); ++it) {
+        if (it->frame_ptr == frame_ptr) {
+            PendingHttp pending = std::move(*it);
+            pending_http_.erase(std::next(it).base());
+
+            // Skip non-HTTP transfers (e.g. file://, ftp://) before consuming HTTP quota
+            // or recording handle reuse.
+            if (!is_http_transfer(res.scheme, res.raw_url)) {
+                return;
+            }
+
+            bool handle_reused = res.handle_reused;
+            if (!handle_reused && pending.handle_id != 0) {
+                if (seen_curl_handles_.find(pending.handle_id) != seen_curl_handles_.end()) {
+                    handle_reused = true;
+                } else if (seen_curl_handles_.size() < kMaxHttpRequestsPerRequest) {
+                    try {
+                        seen_curl_handles_.insert(pending.handle_id);
+                    } catch (...) {
+                    }
+                }
+            }
+
+            if (http_requests_.size() >= kMaxHttpRequestsPerRequest) {
+                ++dropped_http_;
+                return;
+            }
+
+            try {
+                const SanitizedUrl clean = sanitize_http_url(res.raw_url);
+                std::string method_str;
+                if (res.method.empty()) {
+                    method_str = "GET";
+                } else {
+                    method_str.reserve(std::min<size_t>(res.method.size(), 16));
+                    for (size_t i = 0; i < res.method.size() && i < 16; ++i) {
+                        method_str.push_back(static_cast<char>(
+                            std::toupper(static_cast<unsigned char>(res.method[i]))));
+                    }
+                }
+
+                uint8_t flags = static_cast<uint8_t>(HttpFlags::None);
+                if (res.is_error || res.curl_errno != 0 || res.status_code == 0 ||
+                    res.status_code >= 400) {
+                    flags |= static_cast<uint8_t>(HttpFlags::Error);
+                }
+                if (handle_reused) {
+                    flags |= static_cast<uint8_t>(HttpFlags::HandleReused);
+                }
+                if (res.connection_reused) {
+                    flags |= static_cast<uint8_t>(HttpFlags::ConnectionReused);
+                }
+
+                HttpRecord rec;
+                rec.start_ns = pending.start_ns;
+                rec.duration_ns =
+                    (end_ns >= pending.start_ns) ? (end_ns - pending.start_ns) : 0;
+                rec.dns_ns = res.dns_ns;
+                rec.connect_ns = res.connect_ns;
+                rec.tls_ns = res.tls_ns;
+                rec.ttfb_ns = res.ttfb_ns;
+                rec.download_ns = res.download_ns;
+                rec.upload_bytes = res.upload_bytes;
+                rec.download_bytes = res.download_bytes;
+                rec.origin_line = pending.origin_line;
+                rec.status_code = res.status_code;
+                rec.curl_errno = res.curl_errno;
+                rec.redirect_count = res.redirect_count;
+                rec.flags = flags;
+                rec.method = std::move(method_str);
+                rec.host = clean.host;
+                rec.path = clean.path;
+                rec.origin_file = std::move(pending.origin_file);
+                rec.origin_func = std::move(pending.origin_func);
+                http_requests_.push_back(std::move(rec));
+            } catch (...) {
+                ++dropped_http_;
+            }
+            return;
+        }
+    }
+}
+
 Runtime::FiberStack* Runtime::find_or_create_fiber(uintptr_t ctx) noexcept {
     FiberStack* free_slot = nullptr;
     for (size_t i = 0; i < fiber_stacks_.size(); ++i) {
@@ -530,13 +711,16 @@ RuntimeStats Runtime::stats() const noexcept {
         .symbol_count = static_cast<uint64_t>(symbols_.size()),
         .query_count = static_cast<uint64_t>(queries_.size()),
         .dropped_queries = dropped_queries_,
+        .http_count = static_cast<uint64_t>(http_requests_.size()),
+        .dropped_http = dropped_http_,
         .socket_sent_count = socket_sent_count_,
         .socket_failed_count = socket_failed_count_,
         .buffer_capacity = static_cast<uint32_t>(buffer_.capacity()),
         .event_size = static_cast<uint32_t>(sizeof(Event)),
         .pid = pid_,
         .active = request_active_,
-        .incomplete = trace_incomplete_ || (buffer_.dropped() > 0) || (dropped_queries_ > 0),
+        .incomplete = trace_incomplete_ || (buffer_.dropped() > 0) || (dropped_queries_ > 0) ||
+                      (dropped_http_ > 0),
         .mode = current_mode_,
     };
 }

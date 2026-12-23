@@ -64,11 +64,40 @@ struct QueryDiffRow {
     DiffStatus status = DiffStatus::Unchanged;
 };
 
+struct HttpDiffRow {
+    std::string method;
+    std::string host;
+    std::string endpoint;
+    std::string origin_file;
+    uint32_t origin_line = 0;
+    std::string origin_func;
+
+    uint64_t base_count = 0;
+    uint64_t target_count = 0;
+    int64_t delta_count = 0;
+
+    uint64_t base_total_ns = 0;
+    uint64_t target_total_ns = 0;
+    int64_t delta_total_ns = 0;
+
+    uint64_t base_errors = 0;
+    uint64_t target_errors = 0;
+    int64_t delta_errors = 0;
+
+    bool base_repeated = false;
+    bool target_repeated = false;
+    bool repeated_fixed = false;
+    bool repeated_new = false;
+    DiffStatus status = DiffStatus::Unchanged;
+};
+
 struct CompareResult {
     bool base_incomplete = false;
     bool target_incomplete = false;
     bool base_queries_truncated = false;
     bool target_queries_truncated = false;
+    bool base_http_truncated = false;
+    bool target_http_truncated = false;
     bool mode_mismatch = false;
     uint8_t base_mode = 0;
     uint8_t target_mode = 0;
@@ -81,6 +110,10 @@ struct CompareResult {
     int64_t delta_duplicate_queries = 0;
     int64_t delta_n_plus_one_groups = 0;
     int64_t delta_query_errors = 0;
+    int64_t delta_total_http_requests = 0;
+    int64_t delta_total_http_ns = 0;
+    int64_t delta_http_errors = 0;
+    int64_t delta_repeated_http_groups = 0;
 
     uint32_t regressed_functions = 0;
     uint32_t improved_functions = 0;
@@ -92,8 +125,13 @@ struct CompareResult {
     uint32_t new_n_plus_one = 0;
     uint32_t incomplete_queries = 0;
 
+    uint32_t fixed_repeated_http = 0;
+    uint32_t new_repeated_http = 0;
+    uint32_t incomplete_http = 0;
+
     std::vector<FunctionDiffRow> functions;
     std::vector<QueryDiffRow> queries;
+    std::vector<HttpDiffRow> http_requests;
 };
 
 [[nodiscard]] const char* diff_status_str(DiffStatus status) noexcept;

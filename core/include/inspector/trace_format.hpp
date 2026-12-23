@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "inspector/event.hpp"
+#include "inspector/http.hpp"
 #include "inspector/query.hpp"
 #include "inspector/symbol_table.hpp"
 
@@ -16,13 +17,15 @@ namespace inspector {
 
 inline constexpr uint8_t kTraceMagic[8] = {'I', 'N', 'S', 'P', 'T', 'R', 'C', '\0'};
 inline constexpr uint16_t kTraceFormatVersionV1 = 1;
-inline constexpr uint16_t kTraceFormatVersion = 2;
+inline constexpr uint16_t kTraceFormatVersionV2 = 2;
+inline constexpr uint16_t kTraceFormatVersion = 3;
 
 enum class TraceFlags : uint8_t {
     None = 0,
     Truncated = 1U << 0,
     Incomplete = 1U << 1,
     QueriesTruncated = 1U << 2,
+    HttpTruncated = 1U << 3,
 };
 
 struct TraceHeader {
@@ -92,6 +95,34 @@ static_assert(alignof(QueryRecordHeader) == 8, "QueryRecordHeader must be 8-byte
 static_assert(std::is_trivially_copyable_v<QueryRecordHeader>);
 static_assert(std::is_standard_layout_v<QueryRecordHeader>);
 
+struct HttpRecordHeader {
+    uint64_t start_ns;
+    uint64_t duration_ns;
+    uint64_t dns_ns;
+    uint64_t connect_ns;
+    uint64_t tls_ns;
+    uint64_t ttfb_ns;
+    uint64_t download_ns;
+    uint64_t upload_bytes;
+    uint64_t download_bytes;
+    uint32_t origin_line;
+    uint16_t status_code;
+    uint16_t curl_errno;
+    uint16_t redirect_count;
+    uint16_t method_len;
+    uint16_t host_len;
+    uint16_t path_len;
+    uint16_t origin_file_len;
+    uint16_t origin_func_len;
+    uint8_t flags;
+    uint8_t reserved[3];
+};
+
+static_assert(sizeof(HttpRecordHeader) == 96, "HttpRecordHeader must be 96 bytes");
+static_assert(alignof(HttpRecordHeader) == 8, "HttpRecordHeader must be 8-byte aligned");
+static_assert(std::is_trivially_copyable_v<HttpRecordHeader>);
+static_assert(std::is_standard_layout_v<HttpRecordHeader>);
+
 struct TraceData {
     TraceHeader header{};
     std::string method;
@@ -99,6 +130,7 @@ struct TraceData {
     std::vector<Symbol> symbols;
     std::vector<Event> events;
     std::vector<QueryRecord> queries;
+    std::vector<HttpRecord> http_requests;
 };
 
 bool serialize_trace(const TraceHeader& header,
@@ -107,7 +139,8 @@ bool serialize_trace(const TraceHeader& header,
                      const SymbolTable& symbols,
                      std::span<const Event> events,
                      std::vector<uint8_t>& out,
-                     std::span<const QueryRecord> queries = {}) noexcept;
+                     std::span<const QueryRecord> queries = {},
+                     std::span<const HttpRecord> http_requests = {}) noexcept;
 
 bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept;
 
@@ -117,7 +150,8 @@ bool write_trace_file(std::string_view path,
                       std::string_view uri,
                       const SymbolTable& symbols,
                       std::span<const Event> events,
-                      std::span<const QueryRecord> queries = {}) noexcept;
+                      std::span<const QueryRecord> queries = {},
+                      std::span<const HttpRecord> http_requests = {}) noexcept;
 
 bool read_trace_file(std::string_view path, TraceData& out) noexcept;
 

@@ -103,24 +103,29 @@ CompareResult compare_traces(const TraceData& base_trace,
     CompareResult res;
 
     const bool base_events_incomplete =
-        base_analysis.incomplete && !base_analysis.queries_truncated ? true
-        : (base_trace.header.dropped_events > 0 ||
-           (base_trace.header.flags &
-            (static_cast<uint8_t>(TraceFlags::Truncated) |
-             static_cast<uint8_t>(TraceFlags::Incomplete))) != 0 ||
-           base_analysis.unclosed_frames > 0 || base_analysis.mismatched_ends > 0);
+        (base_analysis.incomplete && !base_analysis.queries_truncated && !base_analysis.http_truncated)
+            ? true
+            : (base_trace.header.dropped_events > 0 ||
+               (base_trace.header.flags &
+                (static_cast<uint8_t>(TraceFlags::Truncated) |
+                 static_cast<uint8_t>(TraceFlags::Incomplete))) != 0 ||
+               base_analysis.unclosed_frames > 0 || base_analysis.mismatched_ends > 0);
     const bool target_events_incomplete =
-        target_analysis.incomplete && !target_analysis.queries_truncated ? true
-        : (target_trace.header.dropped_events > 0 ||
-           (target_trace.header.flags &
-            (static_cast<uint8_t>(TraceFlags::Truncated) |
-             static_cast<uint8_t>(TraceFlags::Incomplete))) != 0 ||
-           target_analysis.unclosed_frames > 0 || target_analysis.mismatched_ends > 0);
+        (target_analysis.incomplete && !target_analysis.queries_truncated &&
+         !target_analysis.http_truncated)
+            ? true
+            : (target_trace.header.dropped_events > 0 ||
+               (target_trace.header.flags &
+                (static_cast<uint8_t>(TraceFlags::Truncated) |
+                 static_cast<uint8_t>(TraceFlags::Incomplete))) != 0 ||
+               target_analysis.unclosed_frames > 0 || target_analysis.mismatched_ends > 0);
 
     res.base_incomplete = base_analysis.incomplete;
     res.target_incomplete = target_analysis.incomplete;
     res.base_queries_truncated = base_analysis.queries_truncated;
     res.target_queries_truncated = target_analysis.queries_truncated;
+    res.base_http_truncated = base_analysis.http_truncated;
+    res.target_http_truncated = target_analysis.http_truncated;
     res.base_mode = base_trace.header.mode;
     res.target_mode = target_trace.header.mode;
     res.mode_mismatch = (base_trace.header.mode != target_trace.header.mode);
@@ -141,6 +146,14 @@ CompareResult compare_traces(const TraceData& base_trace,
     res.delta_n_plus_one_groups = signed_diff(target_analysis.query_analysis.n_plus_one_groups,
                                               base_analysis.query_analysis.n_plus_one_groups);
     res.delta_query_errors = signed_diff(target_q_errors, base_q_errors);
+    res.delta_total_http_requests = signed_diff(target_analysis.http_analysis.total_requests,
+                                                base_analysis.http_analysis.total_requests);
+    res.delta_total_http_ns = signed_diff(target_analysis.http_analysis.total_http_ns,
+                                          base_analysis.http_analysis.total_http_ns);
+    res.delta_http_errors = signed_diff(target_analysis.http_analysis.error_count,
+                                        base_analysis.http_analysis.error_count);
+    res.delta_repeated_http_groups = signed_diff(target_analysis.http_analysis.repeated_groups,
+                                                 base_analysis.http_analysis.repeated_groups);
 
     // 1. Function diff keyed by (name, filename) so per-request symbol IDs and line shifts match cleanly.
     std::unordered_map<std::string, size_t> func_map;
@@ -503,6 +516,220 @@ CompareResult compare_traces(const TraceData& base_trace,
                   const uint64_t cb = abs_i64(b.delta_count);
                   if (ca != cb) return ca > cb;
                   return a.fingerprint < b.fingerprint;
+              });
+
+    // 3. Outbound HTTP diff bucketed by (method, host, endpoint, origin_file, origin_func)
+    // with line-ordered call-site matching and HTTP truncation awareness.
+    const bool http_truncated_either = res.base_http_truncated || res.target_http_truncated;
+    auto make_http_bucket_key = [](const HttpGroupSummary& g) -> std::string {
+        std::string k;
+        k.reserve(g.method.size() + g.host.size() + g.endpoint.size() + g.origin_file.size() +
+                  g.origin_func.size() + 6);
+        k.append(g.method);
+        k.push_back('\x1F');
+        k.append(g.host);
+        k.push_back('\x1F');
+        k.append(g.endpoint);
+        k.push_back('\x1F');
+        k.append(g.origin_file);
+        k.push_back('\x1F');
+        k.append(g.origin_func);
+        return k;
+    };
+
+    struct HttpBucket {
+        std::vector<const HttpGroupSummary*> base;
+        std::vector<const HttpGroupSummary*> target;
+    };
+    std::unordered_map<std::string, HttpBucket> http_buckets;
+    http_buckets.reserve(base_analysis.http_analysis.groups.size() +
+                         target_analysis.http_analysis.groups.size());
+
+    for (const auto& g : base_analysis.http_analysis.groups) {
+        http_buckets[make_http_bucket_key(g)].base.push_back(&g);
+    }
+    for (const auto& g : target_analysis.http_analysis.groups) {
+        http_buckets[make_http_bucket_key(g)].target.push_back(&g);
+    }
+
+    auto emit_http_pair = [&](const HttpGroupSummary* bg, const HttpGroupSummary* tg) {
+        const HttpGroupSummary* ref = (tg != nullptr) ? tg : bg;
+        if (ref == nullptr) {
+            return;
+        }
+        HttpDiffRow row;
+        row.method = ref->method;
+        row.host = ref->host;
+        row.endpoint = ref->endpoint;
+        row.origin_file = ref->origin_file;
+        row.origin_line = (tg != nullptr && tg->origin_line != 0)
+                              ? tg->origin_line
+                              : (bg != nullptr ? bg->origin_line : 0);
+        row.origin_func = ref->origin_func;
+        if (bg != nullptr) {
+            row.base_count = bg->count;
+            row.base_total_ns = bg->total_ns;
+            row.base_errors = bg->error_count;
+            row.base_repeated = bg->is_repeated;
+        }
+        if (tg != nullptr) {
+            row.target_count = tg->count;
+            row.target_total_ns = tg->total_ns;
+            row.target_errors = tg->error_count;
+            row.target_repeated = tg->is_repeated;
+        }
+        row.delta_count = signed_diff(row.target_count, row.base_count);
+        row.delta_total_ns = signed_diff(row.target_total_ns, row.base_total_ns);
+        row.delta_errors = signed_diff(row.target_errors, row.base_errors);
+
+        if (http_truncated_either) {
+            row.status = DiffStatus::Incomplete;
+            ++res.incomplete_http;
+        } else {
+            row.repeated_fixed = row.base_repeated && !row.target_repeated;
+            row.repeated_new = !row.base_repeated && row.target_repeated;
+            if (row.repeated_fixed) {
+                ++res.fixed_repeated_http;
+            }
+            if (row.repeated_new) {
+                ++res.new_repeated_http;
+            }
+            constexpr int64_t kHttpNoiseThresholdNs = 500'000LL;  // 0.5 ms
+            if (row.base_count == 0 && row.target_count > 0) {
+                row.status = DiffStatus::Added;
+            } else if (row.base_count > 0 && row.target_count == 0) {
+                row.status = DiffStatus::Removed;
+            } else if (row.delta_errors > 0 || row.repeated_new) {
+                row.status = DiffStatus::Regressed;
+            } else if (row.delta_errors < 0 || row.repeated_fixed) {
+                row.status = DiffStatus::Improved;
+            } else if (row.delta_count > 0 ||
+                       (row.delta_count == 0 && row.delta_total_ns > kHttpNoiseThresholdNs)) {
+                row.status = DiffStatus::Regressed;
+            } else if (row.delta_count < 0 ||
+                       (row.delta_count == 0 && row.delta_total_ns < -kHttpNoiseThresholdNs)) {
+                row.status = DiffStatus::Improved;
+            } else {
+                row.status = DiffStatus::Unchanged;
+            }
+        }
+        res.http_requests.push_back(std::move(row));
+    };
+
+    for (auto& [bkey, bucket] : http_buckets) {
+        (void)bkey;
+        auto by_line = [](const HttpGroupSummary* a, const HttpGroupSummary* b) {
+            return a->origin_line < b->origin_line;
+        };
+        std::sort(bucket.base.begin(), bucket.base.end(), by_line);
+        std::sort(bucket.target.begin(), bucket.target.end(), by_line);
+
+        const size_t full_m = bucket.base.size();
+        const size_t full_n = bucket.target.size();
+
+        if (full_m == full_n) {
+            for (size_t k = 0; k < full_m; ++k) {
+                emit_http_pair(bucket.base[k], bucket.target[k]);
+            }
+            continue;
+        }
+
+        const bool swapped = (full_m > full_n);
+        const auto& small_vec = swapped ? bucket.target : bucket.base;
+        const auto& large_vec = swapped ? bucket.base : bucket.target;
+        const size_t s_len = small_vec.size();
+        const size_t l_len = large_vec.size();
+        const size_t diff = l_len - s_len;
+
+        auto emit_oriented = [&](const HttpGroupSummary* small_item,
+                                 const HttpGroupSummary* large_item) {
+            if (swapped) {
+                emit_http_pair(large_item, small_item);
+            } else {
+                emit_http_pair(small_item, large_item);
+            }
+        };
+
+        if (s_len == 0) {
+            for (const auto* item : large_vec) {
+                emit_oriented(nullptr, item);
+            }
+            continue;
+        }
+
+        constexpr size_t limit = Runtime::kMaxHttpRequestsPerRequest;
+        constexpr size_t kMaxChoiceBytes = (limit / 2 + 1) * (limit - limit / 2 + 1);
+        const size_t cols = diff + 1;
+        if ((s_len + 1) <= kMaxChoiceBytes / cols) {
+            constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max() / 4;
+            std::vector<uint64_t> prev_dp(cols, 0);
+            std::vector<uint64_t> curr_dp(cols, kInf);
+            std::vector<uint8_t> choice((s_len + 1) * cols, 0);
+
+            for (size_t k = 1; k <= diff; ++k) {
+                choice[k] = 1;
+            }
+
+            for (size_t i = 1; i <= s_len; ++i) {
+                const uint32_t sl = small_vec[i - 1]->origin_line;
+                for (size_t k = 0; k <= diff; ++k) {
+                    const uint32_t ll = large_vec[i + k - 1]->origin_line;
+                    const uint64_t dist = (sl >= ll) ? static_cast<uint64_t>(sl - ll)
+                                                     : static_cast<uint64_t>(ll - sl);
+                    uint64_t best = prev_dp[k] + dist;
+                    uint8_t ch = 0;
+                    if (k > 0 && curr_dp[k - 1] < best) {
+                        best = curr_dp[k - 1];
+                        ch = 1;
+                    }
+                    curr_dp[k] = best;
+                    choice[i * cols + k] = ch;
+                }
+                prev_dp.swap(curr_dp);
+                std::fill(curr_dp.begin(), curr_dp.end(), kInf);
+            }
+
+            std::vector<std::pair<const HttpGroupSummary*, const HttpGroupSummary*>> aligned;
+            aligned.reserve(l_len);
+            size_t i = s_len;
+            size_t k = diff;
+            while (i > 0 || k > 0) {
+                if (choice[i * cols + k] == 1 && k > 0) {
+                    aligned.emplace_back(nullptr, large_vec[i + k - 1]);
+                    --k;
+                } else {
+                    aligned.emplace_back(small_vec[i - 1], large_vec[i + k - 1]);
+                    --i;
+                }
+            }
+            std::reverse(aligned.begin(), aligned.end());
+            for (const auto& [si, li] : aligned) {
+                emit_oriented(si, li);
+            }
+        } else {
+            for (size_t k = 0; k < s_len; ++k) {
+                emit_oriented(small_vec[k], large_vec[k]);
+            }
+            for (size_t k = s_len; k < l_len; ++k) {
+                emit_oriented(nullptr, large_vec[k]);
+            }
+        }
+    }
+
+    std::sort(res.http_requests.begin(),
+              res.http_requests.end(),
+              [](const HttpDiffRow& a, const HttpDiffRow& b) {
+                  const bool a_err = (a.delta_errors != 0);
+                  const bool b_err = (b.delta_errors != 0);
+                  if (a_err != b_err) return a_err;
+                  const bool a_rep = (a.repeated_fixed || a.repeated_new);
+                  const bool b_rep = (b.repeated_fixed || b.repeated_new);
+                  if (a_rep != b_rep) return a_rep;
+                  const uint64_t ta = abs_i64(a.delta_total_ns);
+                  const uint64_t tb = abs_i64(b.delta_total_ns);
+                  if (ta != tb) return ta > tb;
+                  if (a.host != b.host) return a.host < b.host;
+                  return a.endpoint < b.endpoint;
               });
 
     return res;

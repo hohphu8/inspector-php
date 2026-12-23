@@ -5,9 +5,11 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "inspector/event_buffer.hpp"
+#include "inspector/http.hpp"
 #include "inspector/query.hpp"
 #include "inspector/symbol_table.hpp"
 
@@ -36,6 +38,8 @@ struct RuntimeStats {
     uint64_t symbol_count = 0;
     uint64_t query_count = 0;
     uint64_t dropped_queries = 0;
+    uint64_t http_count = 0;
+    uint64_t dropped_http = 0;
     uint64_t socket_sent_count = 0;
     uint64_t socket_failed_count = 0;
     uint32_t buffer_capacity = 0;
@@ -46,11 +50,31 @@ struct RuntimeStats {
     Mode mode = Mode::AlwaysOn;
 };
 
+struct HttpExecResult {
+    std::string_view method;
+    std::string_view raw_url;
+    std::string_view scheme;
+    uint64_t dns_ns = 0;
+    uint64_t connect_ns = 0;
+    uint64_t tls_ns = 0;
+    uint64_t ttfb_ns = 0;
+    uint64_t download_ns = 0;
+    uint64_t upload_bytes = 0;
+    uint64_t download_bytes = 0;
+    uint16_t status_code = 0;
+    uint16_t curl_errno = 0;
+    uint16_t redirect_count = 0;
+    bool handle_reused = false;
+    bool connection_reused = false;
+    bool is_error = false;
+};
+
 class Runtime {
 public:
     static constexpr uint32_t kDefaultBufferCapacity = 65536;
     static constexpr size_t kInitialCallStackReserve = 512;
     static constexpr size_t kMaxQueriesPerRequest = 4096;
+    static constexpr size_t kMaxHttpRequestsPerRequest = 4096;
     static constexpr size_t kMaxSqlBytes = 8192;
 
     Runtime() noexcept = default;
@@ -96,6 +120,13 @@ public:
                             std::string_view origin_func) noexcept;
     void on_pdo_query_end(uintptr_t frame_ptr, bool is_error) noexcept;
 
+    void on_curl_exec_begin(uintptr_t frame_ptr,
+                            uint32_t handle_id,
+                            std::string_view origin_file,
+                            uint32_t origin_line,
+                            std::string_view origin_func) noexcept;
+    void on_curl_exec_end(uintptr_t frame_ptr, const HttpExecResult& res) noexcept;
+
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool is_request_active() const noexcept { return request_active_; }
     [[nodiscard]] bool is_func_tracing_active() const noexcept {
@@ -106,6 +137,9 @@ public:
     [[nodiscard]] const EventBuffer& buffer() const noexcept { return buffer_; }
     [[nodiscard]] const SymbolTable& symbols() const noexcept { return symbols_; }
     [[nodiscard]] const std::vector<QueryRecord>& queries() const noexcept { return queries_; }
+    [[nodiscard]] const std::vector<HttpRecord>& http_requests() const noexcept {
+        return http_requests_;
+    }
     [[nodiscard]] const std::string& last_trace_path() const noexcept { return last_trace_path_; }
     [[nodiscard]] size_t fiber_slot_count() const noexcept { return fiber_stacks_.size(); }
 
@@ -138,6 +172,15 @@ private:
         std::string origin_func;
     };
 
+    struct PendingHttp {
+        uintptr_t frame_ptr = 0;
+        uint64_t start_ns = 0;
+        uint32_t handle_id = 0;
+        uint32_t origin_line = 0;
+        std::string origin_file;
+        std::string origin_func;
+    };
+
     FiberStack* find_or_create_fiber(uintptr_t ctx) noexcept;
 
     EventBuffer buffer_;
@@ -147,6 +190,9 @@ private:
     std::unordered_map<uint32_t, std::string> prepared_sqls_;
     std::vector<PendingPrepare> pending_prepares_;
     std::vector<PendingQuery> pending_queries_;
+    std::vector<HttpRecord> http_requests_;
+    std::vector<PendingHttp> pending_http_;
+    std::unordered_set<uint32_t> seen_curl_handles_;
     size_t active_fiber_index_ = 0;
     uint32_t next_fiber_id_ = 1;
     std::string last_trace_path_;
@@ -155,6 +201,7 @@ private:
     uint64_t wall_start_ns_ = 0;
     uint64_t last_request_duration_ns_ = 0;
     uint64_t dropped_queries_ = 0;
+    uint64_t dropped_http_ = 0;
     uint64_t socket_sent_count_ = 0;
     uint64_t socket_failed_count_ = 0;
     uint32_t pid_ = 0;

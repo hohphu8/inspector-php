@@ -25,8 +25,12 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         (trace.header.flags & static_cast<uint8_t>(TraceFlags::Incomplete)) != 0;
     const bool queries_truncated =
         (trace.header.flags & static_cast<uint8_t>(TraceFlags::QueriesTruncated)) != 0;
+    const bool http_truncated =
+        (trace.header.flags & static_cast<uint8_t>(TraceFlags::HttpTruncated)) != 0;
     result.queries_truncated = queries_truncated;
-    result.incomplete = header_truncated || header_incomplete || queries_truncated;
+    result.http_truncated = http_truncated;
+    result.incomplete =
+        header_truncated || header_incomplete || queries_truncated || http_truncated;
 
     std::vector<FiberAnalysisState> fibers(1);
     uint32_t active_fiber = 0;
@@ -240,6 +244,7 @@ AnalysisResult analyze_trace(const TraceData& trace) {
               });
 
     result.query_analysis = analyze_queries(trace.queries);
+    result.http_analysis = analyze_http(trace.http_requests);
     return result;
 }
 

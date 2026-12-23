@@ -164,7 +164,8 @@ bool send_trace_unix_socket(std::string_view socket_path,
                             const SymbolTable& symbols,
                             std::span<const Event> events,
                             int timeout_ms,
-                            std::span<const QueryRecord> queries) noexcept {
+                            std::span<const QueryRecord> queries,
+                            std::span<const HttpRecord> http_requests) noexcept {
     // Connect BEFORE serializing so requests pay zero serialization cost when
     // no daemon is listening on socket_path.
     const int fd = connect_nonblocking_unix(socket_path, timeout_ms);
@@ -173,7 +174,7 @@ bool send_trace_unix_socket(std::string_view socket_path,
     }
 
     std::vector<uint8_t> payload;
-    if (!serialize_trace(header, method, uri, symbols, events, payload, queries)) {
+    if (!serialize_trace(header, method, uri, symbols, events, payload, queries, http_requests)) {
         ::close(fd);
         return false;
     }

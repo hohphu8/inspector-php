@@ -694,9 +694,10 @@ void test_trace_v2_queries_and_v1_compat() {
 
     inspector::TraceData decoded;
     CHECK(inspector::deserialize_trace(bytes, decoded));
-    CHECK(decoded.header.version == 2);
+    CHECK(decoded.header.version == inspector::kTraceFormatVersion);
     CHECK(decoded.header.query_count == 4);
     CHECK(decoded.queries.size() == 4);
+    CHECK(decoded.http_requests.empty());
     CHECK(decoded.queries[0].sql == "SELECT * FROM users WHERE id = ?");
     CHECK(decoded.queries[0].origin_func == "App\\Repo::list");
     CHECK(decoded.queries[3].op == inspector::QueryOp::Exec);
@@ -706,16 +707,30 @@ void test_trace_v2_queries_and_v1_compat() {
     CHECK(analysis.query_analysis.total_queries == 4);
     CHECK(analysis.query_analysis.n_plus_one_groups == 1);
 
-    // Verify backward compatibility with .itrace v1 payloads (version=1, no query section).
+    // Verify backward compatibility with .itrace v2 payloads (version=2, queries, no http section).
+    std::vector<uint8_t> v2_bytes = bytes;
+    CHECK(v2_bytes.size() >= 4);
+    v2_bytes.resize(v2_bytes.size() - 4);  // drop v3 trailing uint32_t http_count=0
+    v2_bytes[8] = 2;
+    v2_bytes[9] = 0;
+    inspector::TraceData v2_decoded;
+    CHECK(inspector::deserialize_trace(v2_bytes, v2_decoded));
+    CHECK(v2_decoded.header.version == 2);
+    CHECK(v2_decoded.queries.size() == 4);
+    CHECK(v2_decoded.http_requests.empty());
+
+    // Verify backward compatibility with .itrace v1 payloads (version=1, no query/http sections).
     std::vector<uint8_t> v1_bytes;
     CHECK(inspector::serialize_trace(
         hdr, "GET", "/legacy", rt.symbols(), rt.buffer().view(), v1_bytes));
-    v1_bytes[8] = 1;  // version = 1 (little-endian uint16)
+    v1_bytes.resize(v1_bytes.size() - 4);  // drop v3 trailing uint32_t http_count=0
+    v1_bytes[8] = 1;                       // version = 1 (little-endian uint16)
     v1_bytes[9] = 0;
     inspector::TraceData v1_decoded;
     CHECK(inspector::deserialize_trace(v1_bytes, v1_decoded));
     CHECK(v1_decoded.header.version == 1);
     CHECK(v1_decoded.queries.empty());
+    CHECK(v1_decoded.http_requests.empty());
     CHECK(v1_decoded.uri == "/legacy");
 
     rt.shutdown();
@@ -1433,6 +1448,252 @@ void test_pdo_prepare_error_and_buffer_overflow_incomplete() {
     }
 }
 
+void test_http_sanitize_analyze_v3_and_compare() {
+    // 1. URL sanitization: strip credentials, query, fragment, default ports, redact secrets.
+    {
+        const auto s1 = inspector::sanitize_http_url(
+            "https://alice:topsecret@API.Payment.com:443/v1/charges/42?api_key=abc#frag");
+        CHECK(s1.host == "api.payment.com");
+        CHECK(s1.path == "/v1/charges/42");
+
+        const auto s2 = inspector::sanitize_http_url(
+            "https://api.example.com/v1/tokens/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig/verify/my-code");
+        CHECK(s2.host == "api.example.com");
+        CHECK(s2.path == "/v1/tokens/<redacted>/verify/<redacted>");
+
+        const auto s3 = inspector::sanitize_http_url(
+            "http://127.0.0.1:18080/users/alice@example.com/keys/sk_live_1234567890abcdef");
+        CHECK(s3.host == "127.0.0.1:18080");
+        CHECK(s3.path == "/users/<redacted>/keys/<redacted>");
+
+        const auto s4 = inspector::sanitize_http_url("http://[::1]:8080");
+        CHECK(s4.host == "[::1]:8080");
+        CHECK(s4.path == "/");
+
+        // Percent-encoded emails, chained sensitive keywords, percent-encoded keywords, and %2F.
+        const auto s5 = inspector::sanitize_http_url(
+            "https://api.example.com/users/demo%40example.test/other/test%2B42%40example.test");
+        CHECK(s5.path == "/users/<redacted>/other/<redacted>");
+
+        const auto s6 = inspector::sanitize_http_url(
+            "https://api.example.com/auth/token/SHORTDEMO/reset/verify/TESTCODE");
+        CHECK(s6.path == "/auth/<redacted>/<redacted>/reset/<redacted>/<redacted>");
+
+        const auto s7 = inspector::sanitize_http_url(
+            "https://api.example.com/v1/tok%65n/MYVAL/box/token%2Finnersecret");
+        CHECK(s7.path == "/v1/tok%65n/<redacted>/box/<redacted>");
+
+        CHECK(inspector::normalize_http_path("/v1/users/42/orders/550e8400-e29b-41d4-a716-446655440000") ==
+              "/v1/users/{id}/orders/{uuid}");
+    }
+
+    // 2. Runtime curl_exec capture, handle reuse, .itrace v3 roundtrip, and repeated detection.
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(64));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+
+        for (int i = 1; i <= 3; ++i) {
+            rt.on_curl_exec_begin(0xC000 + static_cast<uintptr_t>(i),
+                                  77,
+                                  "/app/Client.php",
+                                  31,
+                                  "App\\Client::fetchUsers");
+            inspector::HttpExecResult r;
+            r.method = "get";
+            const std::string url = "https://api.service.test/v1/users/" + std::to_string(i) + "?token=secret";
+            r.raw_url = url;
+            r.dns_ns = 1'000'000ULL;
+            r.connect_ns = (i == 1) ? 2'000'000ULL : 0ULL;
+            r.tls_ns = (i == 1) ? 3'000'000ULL : 0ULL;
+            r.ttfb_ns = 10'000'000ULL;
+            r.download_ns = 500'000ULL;
+            r.upload_bytes = 0;
+            r.download_bytes = 512;
+            r.status_code = 200;
+            r.curl_errno = 0;
+            r.redirect_count = 0;
+            r.connection_reused = (i > 1);
+            rt.on_curl_exec_end(0xC000 + static_cast<uintptr_t>(i), r);
+        }
+
+        // 4th call: 500 error on new handle
+        rt.on_curl_exec_begin(0xC010, 88, "/app/Client.php", 45, "App\\Client::charge");
+        inspector::HttpExecResult err_r;
+        err_r.method = "POST";
+        err_r.raw_url = "https://api.service.test/v1/charges";
+        err_r.status_code = 500;
+        err_r.upload_bytes = 128;
+        err_r.download_bytes = 64;
+        rt.on_curl_exec_end(0xC010, err_r);
+
+        CHECK(rt.stats().http_count == 4);
+        CHECK(rt.stats().dropped_http == 0);
+        CHECK((rt.http_requests()[0].flags & static_cast<uint8_t>(inspector::HttpFlags::HandleReused)) == 0);
+        CHECK((rt.http_requests()[1].flags & static_cast<uint8_t>(inspector::HttpFlags::HandleReused)) != 0);
+        CHECK((rt.http_requests()[1].flags & static_cast<uint8_t>(inspector::HttpFlags::ConnectionReused)) != 0);
+        CHECK((rt.http_requests()[3].flags & static_cast<uint8_t>(inspector::HttpFlags::Error)) != 0);
+        CHECK(rt.http_requests()[0].path == "/v1/users/1");
+        CHECK(rt.http_requests()[0].method == "GET");
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.pid = 7771;
+        hdr.duration_ns = 50'000'000ULL;
+        std::vector<uint8_t> bytes;
+        CHECK(inspector::serialize_trace(hdr,
+                                         "GET",
+                                         "/http-test",
+                                         rt.symbols(),
+                                         rt.buffer().view(),
+                                         bytes,
+                                         rt.queries(),
+                                         rt.http_requests()));
+        rt.on_request_end(inspector::RequestMeta{});
+        rt.shutdown();
+
+        inspector::TraceData decoded;
+        CHECK(inspector::deserialize_trace(bytes, decoded));
+        CHECK(decoded.header.version == 3);
+        CHECK(decoded.http_requests.size() == 4);
+        CHECK(decoded.http_requests[0].dns_ns == 1'000'000ULL);
+        CHECK(decoded.http_requests[0].ttfb_ns == 10'000'000ULL);
+        CHECK(decoded.http_requests[3].status_code == 500);
+
+        const auto an = inspector::analyze_trace(decoded);
+        CHECK(an.http_analysis.total_requests == 4);
+        CHECK(an.http_analysis.error_count == 1);
+        CHECK(an.http_analysis.repeated_groups == 1);
+        CHECK(an.http_analysis.total_download_bytes == 512 * 3 + 64);
+        CHECK(an.http_analysis.total_upload_bytes == 128);
+
+        // Compare base (3x repeated + 1 error) vs target (1x batched, 0 errors).
+        inspector::TraceData target;
+        target.header.version = 3;
+        target.header.duration_ns = 15'000'000ULL;
+        target.http_requests.push_back(inspector::HttpRecord{
+            .start_ns = 1'000'000ULL,
+            .duration_ns = 5'000'000ULL,
+            .origin_line = 31,
+            .status_code = 200,
+            .method = "GET",
+            .host = "api.service.test",
+            .path = "/v1/users/1",
+            .origin_file = "/app/Client.php",
+            .origin_func = "App\\Client::fetchUsers",
+        });
+        const auto target_an = inspector::analyze_trace(target);
+        const auto cmp = inspector::compare_traces(decoded, an, target, target_an);
+        CHECK(cmp.delta_total_http_requests == -3);
+        CHECK(cmp.delta_http_errors == -1);
+        CHECK(cmp.fixed_repeated_http == 1);
+        CHECK(cmp.new_repeated_http == 0);
+        CHECK(cmp.http_requests.size() == 2);
+
+        // Verify HttpTruncated marks HTTP diff incomplete without false REPEATED FIXED.
+        target.header.flags = static_cast<uint8_t>(inspector::TraceFlags::HttpTruncated);
+        const auto target_trunc_an = inspector::analyze_trace(target);
+        CHECK(target_trunc_an.http_truncated);
+        CHECK(target_trunc_an.incomplete);
+        const auto trunc_cmp = inspector::compare_traces(decoded, an, target, target_trunc_an);
+        CHECK(trunc_cmp.target_http_truncated);
+        CHECK(trunc_cmp.fixed_repeated_http == 0);
+        CHECK(trunc_cmp.incomplete_http == trunc_cmp.http_requests.size());
+        for (const auto& row : trunc_cmp.http_requests) {
+            CHECK(row.status == inspector::DiffStatus::Incomplete);
+            CHECK(!row.repeated_fixed);
+            CHECK(!row.repeated_new);
+        }
+    }
+
+    // 3. HTTP Compare call-site alignment when inserting a new call site before an existing repeated loop,
+    //    plus ensuring HttpTruncated alone does NOT mark Function Diff incomplete.
+    {
+        inspector::TraceData a;
+        a.header.version = 3;
+        a.header.duration_ns = 20'000'000ULL;
+        a.symbols.push_back(inspector::Symbol{1, 1, 0, "onlyA", "/app/align.php"});
+        a.events.push_back(inspector::Event{1'000'000ULL, 1, 0, inspector::EventType::FuncBegin, 0});
+        a.events.push_back(inspector::Event{2'000'000ULL, 1, 0, inspector::EventType::FuncEnd, 0});
+        for (int i = 0; i < 4; ++i) {
+            a.http_requests.push_back(inspector::HttpRecord{
+                .start_ns = static_cast<uint64_t>(i) * 1'000'000ULL,
+                .duration_ns = 500'000ULL,
+                .origin_line = 6,
+                .status_code = 200,
+                .method = "GET",
+                .host = "mock.local",
+                .path = "/v1/items/" + std::to_string(i + 1),
+                .origin_file = "/app/align.php",
+                .origin_func = "same",
+            });
+        }
+        a.http_requests.push_back(inspector::HttpRecord{
+            .start_ns = 5'000'000ULL,
+            .duration_ns = 500'000ULL,
+            .origin_line = 7,
+            .status_code = 200,
+            .method = "GET",
+            .host = "mock.local",
+            .path = "/v1/items/99",
+            .origin_file = "/app/align.php",
+            .origin_func = "same",
+        });
+
+        inspector::TraceData b = a;
+        b.symbols.clear();
+        b.events.clear();
+        // Insert new single call at line 5 before lines 6 and 7.
+        b.http_requests.insert(b.http_requests.begin(),
+                               inspector::HttpRecord{
+                                   .start_ns = 100'000ULL,
+                                   .duration_ns = 500'000ULL,
+                                   .origin_line = 5,
+                                   .status_code = 200,
+                                   .method = "GET",
+                                   .host = "mock.local",
+                                   .path = "/v1/items/0",
+                                   .origin_file = "/app/align.php",
+                                   .origin_func = "same",
+                               });
+
+        const auto aa = inspector::analyze_trace(a);
+        const auto ba = inspector::analyze_trace(b);
+        const auto fwd = inspector::compare_traces(a, aa, b, ba);
+        CHECK(fwd.fixed_repeated_http == 0);
+        CHECK(fwd.new_repeated_http == 0);
+        CHECK(fwd.http_requests.size() == 3);
+        const auto rev = inspector::compare_traces(b, ba, a, aa);
+        CHECK(rev.fixed_repeated_http == 0);
+        CHECK(rev.new_repeated_http == 0);
+
+        // When b has ONLY HttpTruncated (no event drops), onlyA must still be Removed (not Incomplete).
+        b.header.flags = static_cast<uint8_t>(inspector::TraceFlags::HttpTruncated);
+        const auto b_trunc_an = inspector::analyze_trace(b);
+        const auto fn_cmp = inspector::compare_traces(a, aa, b, b_trunc_an);
+        CHECK(fn_cmp.incomplete_functions == 0);
+        CHECK(fn_cmp.removed_functions == 1);
+        CHECK(fn_cmp.functions.size() == 1);
+        CHECK(fn_cmp.functions[0].status == inspector::DiffStatus::Removed);
+
+        // Non-HTTP file:// transfer must be skipped cleanly without consuming quota.
+        inspector::Runtime rt;
+        CHECK(rt.init(32));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        rt.on_curl_exec_begin(0xD001, 1, "/app/file.php", 10, "readLocal");
+        inspector::HttpExecResult f_res;
+        f_res.scheme = "FILE";
+        f_res.raw_url = "file:///etc/hosts";
+        f_res.download_bytes = 15;
+        rt.on_curl_exec_end(0xD001, f_res);
+        CHECK(rt.http_requests().empty());
+        CHECK(rt.stats().http_count == 0);
+        CHECK(rt.stats().dropped_http == 0);
+        rt.on_request_end(inspector::RequestMeta{});
+        rt.shutdown();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1450,6 +1711,7 @@ int main() {
     test_trace_v2_queries_and_v1_compat();
     test_compare_traces();
     test_pdo_prepare_error_and_buffer_overflow_incomplete();
+    test_http_sanitize_analyze_v3_and_compare();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

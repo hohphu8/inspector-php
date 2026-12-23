@@ -22,7 +22,8 @@ bool send_trace_unix_socket(std::string_view socket_path,
                             const SymbolTable& symbols,
                             std::span<const Event> events,
                             int timeout_ms = kDefaultSocketTimeoutMs,
-                            std::span<const QueryRecord> queries = {}) noexcept;
+                            std::span<const QueryRecord> queries = {},
+                            std::span<const HttpRecord> http_requests = {}) noexcept;
 
 // Sends an already-serialized .itrace payload framed with a 4-byte little-endian length prefix.
 bool send_frame_unix_socket(std::string_view socket_path,

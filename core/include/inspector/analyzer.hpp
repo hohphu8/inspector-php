@@ -49,6 +49,7 @@ struct AnalysisResult {
     bool balanced = true;
     bool incomplete = false;
     bool queries_truncated = false;
+    bool http_truncated = false;
     uint32_t unclosed_frames = 0;
     uint32_t mismatched_ends = 0;
     uint32_t fiber_switches = 0;
@@ -59,6 +60,7 @@ struct AnalysisResult {
     std::vector<uint32_t> root_nodes;
     std::vector<FunctionSummary> hotspots;
     QueryAnalysis query_analysis;
+    HttpAnalysis http_analysis;
 };
 
 AnalysisResult analyze_trace(const TraceData& trace);
