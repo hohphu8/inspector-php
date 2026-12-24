@@ -3301,6 +3301,517 @@ void test_diagnosis_json_serialization() {
     }
 }
 
+void test_compare_insights_ck18_4() {
+    using namespace inspector;
+
+    auto find_item = [](const InsightCompareSummary& ins,
+                        std::string_view rule_id,
+                        uint32_t line = 0) -> const InsightDiffRow* {
+        for (const auto& it : ins.items) {
+            if (it.rule_id == rule_id && (line == 0 || it.origin_line == line)) {
+                return &it;
+            }
+        }
+        return nullptr;
+    };
+
+    // 1. N+1 fixed + SQL error fixed -> fixed_count == 2, primary_bottleneck Database -> None.
+    {
+        TraceData base;
+        base.header.version = kTraceFormatVersion;
+        base.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        base.header.duration_ns = 200'000'000ULL;
+        for (uint64_t i = 0; i < 6; ++i) {
+            base.queries.push_back(QueryRecord{
+                .start_ns = 10'000'000ULL + i * 20'000'000ULL,
+                .duration_ns = 15'000'000ULL,
+                .origin_line = 26,
+                .op = QueryOp::Execute,
+                .flags = 0,
+                .sql = "SELECT * FROM comments WHERE post_id = " + std::to_string(i + 1),
+                .origin_file = "/app/Ctrl.php",
+                .origin_func = "Ctrl::posts",
+            });
+        }
+        base.queries.push_back(QueryRecord{
+            .start_ns = 160'000'000ULL,
+            .duration_ns = 2'000'000ULL,
+            .origin_line = 80,
+            .op = QueryOp::Prepare,
+            .flags = static_cast<uint8_t>(QueryFlags::Error),
+            .sql = "SELECT * FROM missing_tbl",
+            .origin_file = "/app/Ctrl.php",
+            .origin_func = "Ctrl::posts",
+        });
+
+        TraceData target;
+        target.header.version = kTraceFormatVersion;
+        target.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        target.header.duration_ns = 15'000'000ULL;
+        target.queries.push_back(QueryRecord{
+            .start_ns = 2'000'000ULL,
+            .duration_ns = 4'000'000ULL,
+            .origin_line = 26,
+            .op = QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT * FROM comments WHERE post_id IN (1, 2, 3, 4, 5, 6)",
+            .origin_file = "/app/Ctrl.php",
+            .origin_func = "Ctrl::posts",
+        });
+
+        const auto cmp =
+            compare_traces(base, analyze_trace(base), target, analyze_trace(target));
+        CHECK(cmp.insights.base_primary_bottleneck == BottleneckKind::Database);
+        CHECK(cmp.insights.target_primary_bottleneck == BottleneckKind::None);
+        CHECK(cmp.insights.fixed_count == 2);
+        CHECK(cmp.insights.new_count == 0);
+        const auto* n1 = find_item(cmp.insights, "db.n_plus_one");
+        const auto* err = find_item(cmp.insights, "db.sql_error");
+        CHECK(n1 != nullptr && n1->status == InsightDiffStatus::Fixed && n1->in_base &&
+              !n1->in_target && n1->delta_impact_score < 0);
+        CHECK(err != nullptr && err->status == InsightDiffStatus::Fixed);
+    }
+
+    // 2. Line shift resilience: shifting 2 call sites by +1 line produces 0 false Fixed/New;
+    //    inserting a new call site above an existing one marks only the inserted call site as New.
+    {
+        auto make_two_n1 = [](uint32_t line_a, uint32_t line_b) {
+            TraceData t;
+            t.header.version = kTraceFormatVersion;
+            t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+            t.header.duration_ns = 200'000'000ULL;
+            for (int i = 0; i < 4; ++i) {
+                t.queries.push_back(QueryRecord{
+                    .start_ns = static_cast<uint64_t>(i) * 10'000'000ULL,
+                    .duration_ns = 5'000'000ULL,
+                    .origin_line = line_a,
+                    .op = QueryOp::Query,
+                    .flags = 0,
+                    .sql = "SELECT * FROM items WHERE id = " + std::to_string(i),
+                    .origin_file = "/app/Shift.php",
+                    .origin_func = "run",
+                });
+            }
+            for (int i = 0; i < 4; ++i) {
+                t.queries.push_back(QueryRecord{
+                    .start_ns = 60'000'000ULL + static_cast<uint64_t>(i) * 10'000'000ULL,
+                    .duration_ns = 5'000'000ULL,
+                    .origin_line = line_b,
+                    .op = QueryOp::Query,
+                    .flags = 0,
+                    .sql = "SELECT * FROM items WHERE id = " + std::to_string(i + 10),
+                    .origin_file = "/app/Shift.php",
+                    .origin_func = "run",
+                });
+            }
+            return t;
+        };
+
+        const auto b_shift = make_two_n1(10, 11);
+        const auto t_shift = make_two_n1(11, 12);
+        const auto cmp_shift =
+            compare_traces(b_shift, analyze_trace(b_shift), t_shift, analyze_trace(t_shift));
+        CHECK(cmp_shift.insights.fixed_count == 0);
+        CHECK(cmp_shift.insights.new_count == 0);
+        CHECK(cmp_shift.insights.unchanged_count == 2);
+
+        // One call site at line 20 -> two call sites at lines 10 (new) and 21 (shifted existing).
+        TraceData b_one;
+        b_one.header.version = kTraceFormatVersion;
+        b_one.header.duration_ns = 200'000'000ULL;
+        for (int i = 0; i < 4; ++i) {
+            b_one.queries.push_back(QueryRecord{
+                .start_ns = static_cast<uint64_t>(i) * 10'000'000ULL,
+                .duration_ns = 5'000'000ULL,
+                .origin_line = 20,
+                .op = QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT * FROM items WHERE id = " + std::to_string(i),
+                .origin_file = "/app/Shift.php",
+                .origin_func = "run",
+            });
+        }
+        const auto t_ins = make_two_n1(10, 21);
+        const auto cmp_ins =
+            compare_traces(b_one, analyze_trace(b_one), t_ins, analyze_trace(t_ins));
+        CHECK(cmp_ins.insights.fixed_count == 0);
+        CHECK(cmp_ins.insights.new_count == 1);
+        const auto* new_row = find_item(cmp_ins.insights, "db.n_plus_one", 10);
+        CHECK(new_row != nullptr && new_row->status == InsightDiffStatus::New);
+    }
+
+    // 3. Domain-scoped truncation & comparability safety:
+    //    a) SQL truncation on target prevents db.n_plus_one from falsely claiming Fixed.
+    //    b) Memory disabled on target prevents mem.hotspot from falsely claiming Fixed.
+    //    c) Peak-triggered mem.excessive_growth with memory disabled on BOTH sides IS Fixed.
+    //    d) Mode mismatch prevents PHP diagnostic from falsely claiming Fixed/New.
+    //    e) req.truncated_trace disappearing IS Fixed.
+    {
+        TraceData base;
+        base.header.version = kTraceFormatVersion;
+        base.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        base.header.duration_ns = 200'000'000ULL;
+        base.header.flags = static_cast<uint8_t>(TraceFlags::HasMemory);
+        base.header.peak_memory_bytes = 20ULL * 1024 * 1024;
+        base.symbols = {Symbol{.id = 1, .line = 5, .flags = 0, .name = "grow", .filename = "/app/M.php"}};
+        base.events = {
+            Event{0, 0, 0, EventType::RequestBegin, 0},
+            Event{1'000'000ULL, 1, 0, EventType::FuncBegin, 0},
+            Event{20'000'000ULL, 1, 0, EventType::FuncEnd, 0},
+            Event{200'000'000ULL, 0, 0, EventType::RequestEnd, 0},
+        };
+        base.memory_samples = {1'000'000, 1'000'000, 11'000'000, 11'000'000};
+        for (int i = 0; i < 4; ++i) {
+            base.queries.push_back(QueryRecord{
+                .start_ns = 30'000'000ULL + static_cast<uint64_t>(i) * 10'000'000ULL,
+                .duration_ns = 5'000'000ULL,
+                .origin_line = 12,
+                .op = QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT * FROM users WHERE id = " + std::to_string(i),
+                .origin_file = "/app/M.php",
+                .origin_func = "grow",
+            });
+        }
+
+        TraceData target;
+        target.header.version = kTraceFormatVersion;
+        target.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        target.header.flags = static_cast<uint8_t>(TraceFlags::QueriesTruncated);
+        target.header.duration_ns = 20'000'000ULL;
+        target.header.peak_memory_bytes = 4ULL * 1024 * 1024;
+
+        const auto cmp =
+            compare_traces(base, analyze_trace(base), target, analyze_trace(target));
+        const auto* n1 = find_item(cmp.insights, "db.n_plus_one");
+        const auto* mhot = find_item(cmp.insights, "mem.hotspot");
+        const auto* tr = find_item(cmp.insights, "req.truncated_trace");
+        CHECK(n1 != nullptr && n1->status == InsightDiffStatus::Incomplete);
+        CHECK(mhot != nullptr && mhot->status == InsightDiffStatus::Incomplete);
+        CHECK(tr != nullptr && tr->status == InsightDiffStatus::New);
+        CHECK(cmp.insights.fixed_count == 0);
+
+        // Peak-only mem.excessive_growth (has_memory=false on both sides): 80 MiB -> 8 MiB IS Fixed!
+        TraceData peak_b;
+        peak_b.header.version = kTraceFormatVersion;
+        peak_b.header.duration_ns = 20'000'000ULL;
+        peak_b.header.peak_memory_bytes = 80ULL * 1024 * 1024;
+        TraceData peak_t;
+        peak_t.header.version = kTraceFormatVersion;
+        peak_t.header.duration_ns = 20'000'000ULL;
+        peak_t.header.peak_memory_bytes = 8ULL * 1024 * 1024;
+        const auto cmp_peak =
+            compare_traces(peak_b, analyze_trace(peak_b), peak_t, analyze_trace(peak_t));
+        const auto* mg = find_item(cmp_peak.insights, "mem.excessive_growth");
+        CHECK(mg != nullptr && mg->status == InsightDiffStatus::Fixed);
+
+        // Mode mismatch (always_on vs deep) prevents PHP diagnostic from falsely claiming Fixed.
+        TraceData php_deep;
+        php_deep.header.version = kTraceFormatVersion;
+        php_deep.header.mode = static_cast<uint8_t>(Mode::Deep);
+        php_deep.header.duration_ns = 150'000'000ULL;
+        php_deep.symbols = {Symbol{.id = 1, .line = 1, .flags = 0, .name = "busy", .filename = "/app/B.php"}};
+        php_deep.events = {
+            Event{0, 0, 0, EventType::RequestBegin, 0},
+            Event{1'000'000ULL, 1, 0, EventType::FuncBegin, 0},
+            Event{140'000'000ULL, 1, 0, EventType::FuncEnd, 0},
+            Event{150'000'000ULL, 0, 0, EventType::RequestEnd, 0},
+        };
+        TraceData php_always;
+        php_always.header.version = kTraceFormatVersion;
+        php_always.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        php_always.header.duration_ns = 10'000'000ULL;
+        const auto cmp_mode = compare_traces(
+            php_deep, analyze_trace(php_deep), php_always, analyze_trace(php_always));
+        const auto* ph = find_item(cmp_mode.insights, "php.high_self_time");
+        CHECK(ph != nullptr && ph->status == InsightDiffStatus::Incomplete);
+    }
+
+    // 4. Regression & improvement on matched diagnostics (slow query 60ms -> 300ms Regressed; reverse Improved).
+    {
+        auto make_slow = [](uint64_t q_ns, uint64_t total_ns) {
+            TraceData t;
+            t.header.version = kTraceFormatVersion;
+            t.header.duration_ns = total_ns;
+            t.queries.push_back(QueryRecord{
+                .start_ns = 1'000'000ULL,
+                .duration_ns = q_ns,
+                .origin_line = 40,
+                .op = QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT * FROM big_reports ORDER BY created_at DESC",
+                .origin_file = "/app/Rpt.php",
+                .origin_func = "Rpt::run",
+            });
+            return t;
+        };
+        const auto s_warn = make_slow(60'000'000ULL, 100'000'000ULL);
+        const auto s_crit = make_slow(300'000'000ULL, 350'000'000ULL);
+        const auto cmp_reg =
+            compare_traces(s_warn, analyze_trace(s_warn), s_crit, analyze_trace(s_crit));
+        const auto* r_item = find_item(cmp_reg.insights, "db.slow_query");
+        CHECK(r_item != nullptr && r_item->status == InsightDiffStatus::Regressed);
+        CHECK(cmp_reg.insights.regressed_count == 1);
+
+        const auto cmp_imp =
+            compare_traces(s_crit, analyze_trace(s_crit), s_warn, analyze_trace(s_warn));
+        const auto* i_item = find_item(cmp_imp.insights, "db.slow_query");
+        CHECK(i_item != nullptr && i_item->status == InsightDiffStatus::Improved);
+        CHECK(cmp_imp.insights.improved_count == 1);
+    }
+
+    // 5. CK18.4 follow-up regressions (A-D):
+    //    5a) PHP & Memory declaration line shift (+1 comment line) -> unchanged (0 fixed, 0 new).
+    {
+        auto make_shifted_fn = [](uint32_t fn_line) {
+            TraceData t;
+            t.header.version = kTraceFormatVersion;
+            t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+            t.header.flags = static_cast<uint8_t>(TraceFlags::HasMemory);
+            t.header.duration_ns = 150'000'000ULL;
+            t.header.peak_memory_bytes = 12ULL * 1024 * 1024;
+            t.symbols = {
+                Symbol{.id = 1, .line = fn_line, .flags = 0, .name = "work", .filename = "/app/S.php"},
+                Symbol{.id = 2,
+                       .line = fn_line + 10,
+                       .flags = 0,
+                       .name = "{closure:/app/S.php:" + std::to_string(fn_line + 10) + "}",
+                       .filename = "/app/S.php"},
+            };
+            t.events = {
+                Event{0, 0, 0, EventType::RequestBegin, 0},
+                Event{1'000'000ULL, 1, 0, EventType::FuncBegin, 0},
+                Event{95'000'000ULL, 1, 0, EventType::FuncEnd, 0},
+                Event{96'000'000ULL, 2, 0, EventType::FuncBegin, 0},
+                Event{148'000'000ULL, 2, 0, EventType::FuncEnd, 0},
+                Event{150'000'000ULL, 0, 0, EventType::RequestEnd, 0},
+            };
+            t.memory_samples = {1'000'000, 1'000'000, 7'000'000, 7'000'000, 12'500'000, 12'500'000};
+            return t;
+        };
+        const auto b = make_shifted_fn(10);
+        const auto t = make_shifted_fn(11);
+        const auto cmp = compare_traces(b, analyze_trace(b), t, analyze_trace(t));
+        CHECK(cmp.insights.fixed_count == 0);
+        CHECK(cmp.insights.new_count == 0);
+        CHECK(cmp.insights.regressed_count == 0);
+        CHECK(cmp.insights.improved_count == 0);
+        CHECK(cmp.insights.unchanged_count >= 4);
+    }
+
+    // PHP 8.4 closure names carry line numbers in both symbols and I/O origins.
+    {
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        const auto analysis = analyze_trace(t);
+        auto make = [](uint32_t line, const std::string& method) {
+            DiagnosisResult result;
+            const std::string loc = std::to_string(line);
+            const std::string name = "C::{closure:{closure:C::" + method + "():" +
+                                     loc + "}:" + std::to_string(line + 1) + "}";
+            auto add = [&](const char* rule, DiagnosticCategory category, bool io) {
+                Diagnostic d;
+                d.rule_id = rule;
+                d.category = category;
+                d.origin_func = name;
+                d.origin_file = "/app/C.php";
+                d.origin_line = line;
+                d.group_key = d.rule_id + (io ? ":subject\x1f/app/C.php\x1f" + loc
+                                              : ":" + name + "@/app/C.php:" + loc);
+                result.diagnostics.push_back(std::move(d));
+            };
+            add("php.high_self_time", DiagnosticCategory::Php, false);
+            add("db.n_plus_one", DiagnosticCategory::Database, true);
+            add("http.error", DiagnosticCategory::Network, true);
+            result.summary.total_diagnostics = 3;
+            return result;
+        };
+        const auto base = make(9, "run");
+        const auto same = compare_diagnoses(t, analysis, base, t, analysis, make(10, "run"));
+        CHECK(same.items.size() == 3 && same.unchanged_count == 3);
+        const auto other = compare_diagnoses(t, analysis, base, t, analysis, make(10, "other"));
+        CHECK(other.fixed_count == 3 && other.new_count == 3);
+    }
+
+    //    5b) Top-5 hotspot cap does not cause false fixed/new when a 6th larger hotspot is added.
+    {
+        auto make_mem_hotspots = [](int count, bool with_extra) {
+            TraceData t;
+            t.header.version = kTraceFormatVersion;
+            t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+            t.header.flags = static_cast<uint8_t>(TraceFlags::HasMemory);
+            t.header.duration_ns = 100'000'000ULL;
+            t.events.push_back(Event{0, 0, 0, EventType::RequestBegin, 0});
+            t.memory_samples.push_back(1'000'000);
+            int64_t cur_mem = 1'000'000;
+            uint64_t cur_ts = 1'000'000ULL;
+            uint32_t sym_id = 1;
+            for (int i = 0; i < count; ++i) {
+                t.symbols.push_back(Symbol{
+                    .id = sym_id,
+                    .line = static_cast<uint32_t>(10 + i * 5),
+                    .flags = 0,
+                    .name = "m" + std::to_string(i),
+                    .filename = "/app/M.php",
+                });
+                t.events.push_back(Event{cur_ts, sym_id, 0, EventType::FuncBegin, 0});
+                t.memory_samples.push_back(cur_mem);
+                cur_ts += 2'000'000ULL;
+                cur_mem += 5'247'000LL;  // > 4 MiB mem_hotspot_growth_warn_bytes
+                t.events.push_back(Event{cur_ts, sym_id, 0, EventType::FuncEnd, 0});
+                t.memory_samples.push_back(cur_mem);
+                cur_ts += 1'000'000ULL;
+                ++sym_id;
+            }
+            if (with_extra) {
+                t.symbols.push_back(Symbol{
+                    .id = sym_id,
+                    .line = 99,
+                    .flags = 0,
+                    .name = "m_big",
+                    .filename = "/app/M.php",
+                });
+                t.events.push_back(Event{cur_ts, sym_id, 0, EventType::FuncBegin, 0});
+                t.memory_samples.push_back(cur_mem);
+                cur_ts += 2'000'000ULL;
+                cur_mem += 12'000'000LL;  // Larger than m0..m4 -> pushes m0 to rank #6
+                t.events.push_back(Event{cur_ts, sym_id, 0, EventType::FuncEnd, 0});
+                t.memory_samples.push_back(cur_mem);
+                cur_ts += 1'000'000ULL;
+            }
+            t.events.push_back(Event{100'000'000ULL, 0, 0, EventType::RequestEnd, 0});
+            t.memory_samples.push_back(cur_mem);
+            t.header.peak_memory_bytes = static_cast<uint64_t>(cur_mem);
+            return t;
+        };
+
+        const auto b5 = make_mem_hotspots(5, false);
+        const auto t6 = make_mem_hotspots(5, true);
+        const auto cmp_fwd = compare_traces(b5, analyze_trace(b5), t6, analyze_trace(t6));
+        CHECK(cmp_fwd.insights.fixed_count == 0);
+        CHECK(cmp_fwd.insights.new_count == 1);
+        const auto* mbig_new = find_item(cmp_fwd.insights, "mem.hotspot", 99);
+        CHECK(mbig_new != nullptr && mbig_new->status == InsightDiffStatus::New);
+
+        const auto cmp_rev = compare_traces(t6, analyze_trace(t6), b5, analyze_trace(b5));
+        CHECK(cmp_rev.insights.new_count == 0);
+        CHECK(cmp_rev.insights.fixed_count == 1);
+        const auto* mbig_fix = find_item(cmp_rev.insights, "mem.hotspot", 99);
+        CHECK(mbig_fix != nullptr && mbig_fix->status == InsightDiffStatus::Fixed);
+    }
+
+    //    5c) always_on <-> deep mode mismatch marks per-function mem.hotspot diffs as Incomplete.
+    {
+        TraceData always_t;
+        always_t.header.version = kTraceFormatVersion;
+        always_t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        always_t.header.flags = static_cast<uint8_t>(TraceFlags::HasMemory);
+        always_t.header.duration_ns = 20'000'000ULL;
+        always_t.header.peak_memory_bytes = 8ULL * 1024 * 1024;
+        always_t.symbols = {
+            Symbol{.id = 1, .line = 5, .flags = 0, .name = "work", .filename = "/app/W.php"},
+        };
+        always_t.events = {
+            Event{0, 0, 0, EventType::RequestBegin, 0},
+            Event{1'000'000ULL, 1, 0, EventType::FuncBegin, 0},
+            Event{15'000'000ULL, 1, 0, EventType::FuncEnd, 0},
+            Event{20'000'000ULL, 0, 0, EventType::RequestEnd, 0},
+        };
+        always_t.memory_samples = {1'000'000, 1'000'000, 7'500'000, 7'500'000};
+
+        TraceData deep_t;
+        deep_t.header.version = kTraceFormatVersion;
+        deep_t.header.mode = static_cast<uint8_t>(Mode::Deep);
+        deep_t.header.flags = static_cast<uint8_t>(TraceFlags::HasMemory);
+        deep_t.header.duration_ns = 20'000'000ULL;
+        deep_t.header.peak_memory_bytes = 8ULL * 1024 * 1024;
+        deep_t.symbols = {
+            Symbol{.id = 1, .line = 5, .flags = 0, .name = "work", .filename = "/app/W.php"},
+            Symbol{.id = 2, .line = 0, .flags = 1, .name = "str_repeat", .filename = ""},
+        };
+        deep_t.events = {
+            Event{0, 0, 0, EventType::RequestBegin, 0},
+            Event{1'000'000ULL, 1, 0, EventType::FuncBegin, 0},
+            Event{2'000'000ULL, 2, 1, EventType::FuncBegin, 1},
+            Event{14'000'000ULL, 2, 1, EventType::FuncEnd, 1},
+            Event{15'000'000ULL, 1, 0, EventType::FuncEnd, 0},
+            Event{20'000'000ULL, 0, 0, EventType::RequestEnd, 0},
+        };
+        deep_t.memory_samples = {1'000'000, 1'000'000, 1'000'000, 7'500'000, 7'500'000, 7'500'000};
+
+        const auto cmp = compare_traces(
+            always_t, analyze_trace(always_t), deep_t, analyze_trace(deep_t));
+        CHECK(cmp.insights.fixed_count == 0);
+        CHECK(cmp.insights.new_count == 0);
+        CHECK(cmp.insights.incomplete_count == 2);
+        for (const auto& it : cmp.insights.items) {
+            CHECK(it.rule_id == "mem.hotspot" && it.status == InsightDiffStatus::Incomplete);
+        }
+    }
+
+    //    5d) Legacy .itrace v1/v2 backward compatibility:
+    //        v1 lacks SQL & HTTP capture; v2 lacks HTTP capture -> Incomplete instead of Fixed/New.
+    {
+        TraceData v4;
+        v4.header.version = kTraceFormatVersion;
+        v4.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        v4.header.duration_ns = 150'000'000ULL;
+        for (int i = 0; i < 4; ++i) {
+            v4.queries.push_back(QueryRecord{
+                .start_ns = static_cast<uint64_t>(i) * 10'000'000ULL,
+                .duration_ns = 5'000'000ULL,
+                .origin_line = 12,
+                .op = QueryOp::Query,
+                .flags = 0,
+                .sql = "SELECT * FROM orders WHERE id = " + std::to_string(i),
+                .origin_file = "/app/Old.php",
+                .origin_func = "run",
+            });
+        }
+        v4.http_requests.push_back(HttpRecord{
+            .start_ns = 50'000'000ULL,
+            .duration_ns = 30'000'000ULL,
+            .origin_line = 20,
+            .status_code = 500,
+            .flags = static_cast<uint8_t>(HttpFlags::Error),
+            .method = "GET",
+            .host = "api.test",
+            .path = "/fail",
+            .origin_file = "/app/Old.php",
+            .origin_func = "run",
+        });
+
+        TraceData v1;
+        v1.header.version = kTraceFormatVersionV1;
+        v1.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        v1.header.duration_ns = 150'000'000ULL;
+
+        TraceData v2;
+        v2.header.version = kTraceFormatVersionV2;
+        v2.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        v2.header.duration_ns = 150'000'000ULL;
+
+        const auto cmp_v1_v4 = compare_traces(v1, analyze_trace(v1), v4, analyze_trace(v4));
+        CHECK(cmp_v1_v4.insights.new_count == 0);
+        CHECK(cmp_v1_v4.insights.fixed_count == 0);
+        const auto* db_v1 = find_item(cmp_v1_v4.insights, "db.n_plus_one");
+        const auto* http_v1 = find_item(cmp_v1_v4.insights, "http.error");
+        CHECK(db_v1 != nullptr && db_v1->status == InsightDiffStatus::Incomplete);
+        CHECK(http_v1 != nullptr && http_v1->status == InsightDiffStatus::Incomplete);
+        CHECK(cmp_v1_v4.new_n_plus_one == 0);
+
+        const auto cmp_v4_v1 = compare_traces(v4, analyze_trace(v4), v1, analyze_trace(v1));
+        CHECK(cmp_v4_v1.insights.fixed_count == 0);
+        CHECK(cmp_v4_v1.fixed_n_plus_one == 0);
+
+        const auto cmp_v2_v4 = compare_traces(v2, analyze_trace(v2), v4, analyze_trace(v4));
+        const auto* db_v2 = find_item(cmp_v2_v4.insights, "db.n_plus_one");
+        const auto* http_v2 = find_item(cmp_v2_v4.insights, "http.error");
+        CHECK(db_v2 != nullptr && db_v2->status == InsightDiffStatus::New);
+        CHECK(http_v2 != nullptr && http_v2->status == InsightDiffStatus::Incomplete);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3325,6 +3836,7 @@ int main() {
     test_mysqli_driver_flags_ops_v4_and_compare();
     test_diagnosis_engine_ck18_1();
     test_diagnosis_json_serialization();
+    test_compare_insights_ck18_4();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

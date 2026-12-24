@@ -243,7 +243,26 @@ try {
         str_contains($cliRichTxt, 'db.sql_error') &&
         str_contains($cliRichTxt, 'mem.hotspot') ? 'yes' : 'no') . "\n";
 
-    // 3. Error handling: CLI --json guards and HTTP error status codes.
+    // 3. Compare Insights (rich -> clean): db.n_plus_one & db.sql_error fixed, mem.hotspot incomplete (mem=1 -> mem=0).
+    [$stCmp, $apiCmpBody] = $httpGet($port, "/api/compare?base=$richId&target=$cleanId");
+    [$rcCmpCli, $cliCmpTxt] = $runCli([$richTrace, '--compare', $cleanTrace]);
+    $apiCmp = json_decode($apiCmpBody, true);
+    $cmpIns = $apiCmp['insights'] ?? [];
+    $byRule = [];
+    foreach ($cmpIns['items'] ?? [] as $it) {
+        $byRule[(string) ($it['rule_id'] ?? '')] = (string) ($it['status'] ?? '');
+    }
+    echo 'cmp_insights_api=' . ($stCmp === 200 &&
+        ($byRule['db.n_plus_one'] ?? '') === 'fixed' &&
+        ($byRule['db.sql_error'] ?? '') === 'fixed' &&
+        ($byRule['mem.hotspot'] ?? '') === 'incomplete' ? 'yes' : 'no') . "\n";
+    echo 'cmp_insights_cli=' . ($rcCmpCli === 0 &&
+        str_contains($cliCmpTxt, 'Insights:') &&
+        str_contains($cliCmpTxt, 'Insights Diff:') &&
+        str_contains($cliCmpTxt, 'db.n_plus_one') &&
+        str_contains($cliCmpTxt, 'incomplete') ? 'yes' : 'no') . "\n";
+
+    // 4. Error handling: CLI --json guards and HTTP error status codes.
     [$rcJsonOnly] = $runCli([$richTrace, '--json']);
     [$rcJsonMixed] = $runCli([$richTrace, '--summary', '--insights', '--json']);
     [$st404] = $httpGet($port, '/api/traces/999999/diagnosis');
@@ -292,5 +311,7 @@ rich_cli_rc=yes
 rich_parity=yes
 rich_rules=yes
 rich_text=yes
+cmp_insights_api=yes
+cmp_insights_cli=yes
 cli_json_guards=yes
 http_errors=yes

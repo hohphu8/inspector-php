@@ -590,7 +590,45 @@ function verifyLaravelMode(
             "Unexpected /api/compare result in {$tagName}: delta_queries=" . ($deltas['total_queries'] ?? 0)
         );
     }
-    echo "  PASS: All Laravel 13 {$tagName} invariants verified!\n";
+
+    // CK18.4: Verify /api/traces/{id}/diagnosis and Compare Insights on real Laravel 13 traces.
+    $diagN1 = httpGetJson($httpPort, "/api/traces/{$n1Id}/diagnosis");
+    $diagEager = httpGetJson($httpPort, "/api/traces/{$eagerId}/diagnosis");
+    $diagBladeN1 = httpGetJson($httpPort, '/api/traces/' . $byUri['/posts-blade-n1']['id'] . '/diagnosis');
+    $diagErr = httpGetJson($httpPort, '/api/traces/' . $byUri['/posts-error']['id'] . '/diagnosis');
+    $diagRules = static fn(array $d): array => array_map(
+        static fn(array $x): string => (string) ($x['rule_id'] ?? ''),
+        $d['diagnostics'] ?? []
+    );
+    if (!in_array('db.n_plus_one', $diagRules($diagN1), true)) {
+        throw new RuntimeException("Expected db.n_plus_one diagnostic on /posts-n1 ({$tagName})");
+    }
+    if (!in_array('db.n_plus_one', $diagRules($diagBladeN1), true)) {
+        throw new RuntimeException("Expected db.n_plus_one diagnostic on /posts-blade-n1 ({$tagName})");
+    }
+    if (in_array('db.n_plus_one', $diagRules($diagEager), true)) {
+        throw new RuntimeException("Unexpected db.n_plus_one diagnostic on /posts-eager ({$tagName})");
+    }
+    if (!in_array('db.sql_error', $diagRules($diagErr), true)) {
+        throw new RuntimeException("Expected db.sql_error diagnostic on /posts-error ({$tagName})");
+    }
+    if ($tagName === 'deep_64k') {
+        if (!in_array('req.truncated_trace', $diagRules($diagN1), true) ||
+            empty($diagN1['summary']['incomplete_trace'])) {
+            throw new RuntimeException("Expected req.truncated_trace on truncated deep_64k trace");
+        }
+    }
+    $cmpIns = $cmp['insights'] ?? [];
+    $cmpN1Fixed = false;
+    foreach ($cmpIns['items'] ?? [] as $it) {
+        if (($it['rule_id'] ?? '') === 'db.n_plus_one' && ($it['status'] ?? '') === 'fixed') {
+            $cmpN1Fixed = true;
+        }
+    }
+    if (!$cmpN1Fixed || ($cmpIns['fixed_count'] ?? 0) < 1) {
+        throw new RuntimeException("Expected db.n_plus_one marked fixed in /api/compare insights ({$tagName})");
+    }
+    echo "  PASS: All Laravel 13 {$tagName} invariants + CK18.4 Insights/Compare verified!\n";
 
     // Check FPM error log for any PHP warnings/notices/crashes
     $fpmLog = is_file($fpm['err_log']) ? trim((string) file_get_contents($fpm['err_log'])) : '';
@@ -1220,7 +1258,44 @@ function verifyLaravelHttpMode(
         ($cmpPool['deltas']['http_wall_ns'] ?? 0) >= 0) {
         throw new RuntimeException("Failed serial-vs-pool /api/compare http_wall_ns assertion in {$tagName}");
     }
-    echo "  PASS: All 11 Laravel 13 sync+async HTTP routes + Compare + Chrome Trace verified ({$tagName})!\n";
+
+    // CK18.4: Verify HTTP diagnosis rules and Compare Insights on real Laravel 13 HTTP routes.
+    $diagRules = static fn(array $d): array => array_map(
+        static fn(array $x): string => (string) ($x['rule_id'] ?? ''),
+        $d['diagnostics'] ?? []
+    );
+    $diagRep = httpGetJson($httpPort, "/api/traces/{$repId}/diagnosis");
+    $diagTo = httpGetJson($httpPort, '/api/traces/' . $byUri['/http-timeout']['id'] . '/diagnosis');
+    $diag500 = httpGetJson($httpPort, '/api/traces/' . $byUri['/http-500']['id'] . '/diagnosis');
+    $diagPool = httpGetJson($httpPort, "/api/traces/{$poolId}/diagnosis");
+    $diagPoolMix = httpGetJson($httpPort, '/api/traces/' . $byUri['/http-pool-mixed']['id'] . '/diagnosis');
+
+    if (!in_array('http.repeated', $diagRules($diagRep), true)) {
+        throw new RuntimeException("Expected http.repeated diagnostic on /http-repeated ({$tagName})");
+    }
+    if (!in_array('http.timeout', $diagRules($diagTo), true)) {
+        throw new RuntimeException("Expected http.timeout diagnostic on /http-timeout ({$tagName})");
+    }
+    if (!in_array('http.error', $diagRules($diag500), true)) {
+        throw new RuntimeException("Expected http.error diagnostic on /http-500 ({$tagName})");
+    }
+    if (in_array('http.sequential', $diagRules($diagPool), true)) {
+        throw new RuntimeException("Unexpected http.sequential diagnostic on concurrent /http-pool ({$tagName})");
+    }
+    if (!in_array('http.timeout', $diagRules($diagPoolMix), true) ||
+        !in_array('http.error', $diagRules($diagPoolMix), true)) {
+        throw new RuntimeException("Expected http.timeout + http.error diagnostics on /http-pool-mixed ({$tagName})");
+    }
+    $repFixedInCmp = false;
+    foreach ($cmp['insights']['items'] ?? [] as $it) {
+        if (($it['rule_id'] ?? '') === 'http.repeated' && ($it['status'] ?? '') === 'fixed') {
+            $repFixedInCmp = true;
+        }
+    }
+    if (!$repFixedInCmp) {
+        throw new RuntimeException("Expected http.repeated marked fixed in /api/compare insights ({$tagName})");
+    }
+    echo "  PASS: All 11 Laravel 13 sync+async HTTP routes + Compare + Insights + Chrome Trace verified ({$tagName})!\n";
 
     stopProcess($fpm);
     stopProcess($daemon);

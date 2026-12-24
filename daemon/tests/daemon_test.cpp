@@ -1621,6 +1621,40 @@ void test_diagnosis_api_and_cli_parity() {
         port, "POST /api/traces/1/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(resp_post.find("404 Not Found") != std::string::npos);
 
+    // 5. Compare Insights via GET /api/compare?base=2&target=1 (rich -> clean: bottlenecks fixed)
+    //    and GET /api/compare?base=1&target=2 (clean -> rich: new bottlenecks with target_related_*).
+    const std::string cmp_fixed = http_request_local(
+        port, "GET /api/compare?base=2&target=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_fixed.find("200 OK") != std::string::npos);
+    CHECK(cmp_fixed.find("\"insights\":{") != std::string::npos);
+    CHECK(cmp_fixed.find("\"target_primary_bottleneck\":\"none\"") != std::string::npos);
+    CHECK(cmp_fixed.find("\"new_count\":0") != std::string::npos);
+    CHECK(cmp_fixed.find("\"rule_id\":\"db.n_plus_one\",\"category\":\"database\",\"status\":\"fixed\"") !=
+          std::string::npos);
+    CHECK(cmp_fixed.find("\"rule_id\":\"db.sql_error\",\"category\":\"database\",\"status\":\"fixed\"") !=
+          std::string::npos);
+    CHECK(cmp_fixed.find("\"rule_id\":\"http.error\",\"category\":\"network\",\"status\":\"fixed\"") !=
+          std::string::npos);
+    CHECK(cmp_fixed.find("\"rule_id\":\"php.high_self_time\",\"category\":\"php\",\"status\":\"fixed\"") !=
+          std::string::npos);
+    CHECK(cmp_fixed.find("\"rule_id\":\"mem.hotspot\",\"category\":\"memory\",\"status\":\"incomplete\"") !=
+          std::string::npos);
+    CHECK(cmp_fixed.find("\"rule_id\":\"mem.excessive_growth\",\"category\":\"memory\",\"status\":\"incomplete\"") !=
+          std::string::npos);
+    CHECK(cmp_fixed.find("\"target_severity\":null") != std::string::npos);
+
+    const std::string cmp_new = http_request_local(
+        port, "GET /api/compare?base=1&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_new.find("200 OK") != std::string::npos);
+    CHECK(cmp_new.find("\"base_primary_bottleneck\":\"none\"") != std::string::npos);
+    CHECK(cmp_new.find("\"fixed_count\":0") != std::string::npos);
+    CHECK(cmp_new.find("\"rule_id\":\"db.n_plus_one\",\"category\":\"database\",\"status\":\"new\"") !=
+          std::string::npos);
+    CHECK(cmp_new.find("\"rule_id\":\"mem.hotspot\",\"category\":\"memory\",\"status\":\"incomplete\"") !=
+          std::string::npos);
+    CHECK(cmp_new.find("\"base_severity\":null") != std::string::npos);
+    CHECK(cmp_new.find("\"target_related_queries\":[0,1,2,3,4,5]") != std::string::npos);
+
     stop_flag.store(true, std::memory_order_relaxed);
     http.wakeup();
     http_thread.join();
