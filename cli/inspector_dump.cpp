@@ -8,7 +8,9 @@
 
 #include "inspector/analyzer.hpp"
 #include "inspector/compare.hpp"
+#include "inspector/diagnosis.hpp"
 #include "inspector/event.hpp"
+#include "inspector/json.hpp"
 #include "inspector/trace_format.hpp"
 
 namespace {
@@ -426,31 +428,7 @@ void print_events(const inspector::TraceData& data) {
 }
 
 std::string json_escape(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (const char c : s) {
-        switch (c) {
-            case '"':
-                out.append("\\\"");
-                break;
-            case '\\':
-                out.append("\\\\");
-                break;
-            case '\n':
-                out.append("\\n");
-                break;
-            case '\r':
-                out.append("\\r");
-                break;
-            case '\t':
-                out.append("\\t");
-                break;
-            default:
-                out.push_back(c);
-                break;
-        }
-    }
-    return out;
+    return inspector::json_escape(s);
 }
 
 bool write_chrome_trace(const char* out_path,
@@ -780,24 +758,160 @@ void print_compare(const inspector::TraceData& base_data,
     }
 }
 
+const char* severity_upper_str(inspector::DiagnosticSeverity s) noexcept {
+    switch (s) {
+        case inspector::DiagnosticSeverity::Critical:
+            return "CRITICAL";
+        case inspector::DiagnosticSeverity::Warning:
+            return "WARNING";
+        case inspector::DiagnosticSeverity::Info:
+            return "INFO";
+    }
+    return "INFO";
+}
+
+void print_insights(const inspector::DiagnosisResult& diag, bool leading_newline) {
+    if (leading_newline) {
+        std::printf("\n");
+    }
+    const auto& s = diag.summary;
+    const auto& bd = s.breakdown;
+    std::printf("Insights: %s\n", s.headline.c_str());
+    std::printf("Primary:  %s (confidence=%s, max_impact=%" PRIu32 ", diagnostics=%" PRIu32
+                ": critical=%" PRIu32 ", warning=%" PRIu32 ", info=%" PRIu32 ")\n",
+                inspector::bottleneck_kind_str(s.primary_bottleneck),
+                inspector::diagnostic_confidence_str(s.confidence),
+                s.max_impact_score,
+                s.total_diagnostics,
+                s.critical_count,
+                s.warning_count,
+                s.info_count);
+    std::printf("Status:   %s\n",
+                s.incomplete_trace ? "incomplete (confidence downgraded for affected domains)"
+                                   : "complete");
+    std::printf("Breakdown:\n");
+    std::printf("  Request wall: %.3f ms\n", static_cast<double>(bd.request_wall_ns) / 1'000'000.0);
+    std::printf("  Database:     %.3f ms (%.1f%%, sum=%.3f ms)\n",
+                static_cast<double>(bd.database_wall_ns) / 1'000'000.0,
+                bd.database_pct,
+                static_cast<double>(bd.database_sum_ns) / 1'000'000.0);
+    std::printf("  Network:      %.3f ms (%.1f%%, sum=%.3f ms)\n",
+                static_cast<double>(bd.network_wall_ns) / 1'000'000.0,
+                bd.network_pct,
+                static_cast<double>(bd.network_sum_ns) / 1'000'000.0);
+    std::printf("  PHP/Other:    %.3f ms (%.1f%%)\n",
+                static_cast<double>(bd.php_other_wall_ns) / 1'000'000.0,
+                bd.php_other_pct);
+    if (bd.io_overlap_ns > 0) {
+        std::printf("  I/O overlap:  %.3f ms (%.1f%%)\n",
+                    static_cast<double>(bd.io_overlap_ns) / 1'000'000.0,
+                    bd.io_overlap_pct);
+    }
+
+    if (diag.diagnostics.empty()) {
+        std::printf("\nDiagnostics: none\n");
+        return;
+    }
+
+    std::printf("\nDiagnostics:\n");
+    for (size_t i = 0; i < diag.diagnostics.size(); ++i) {
+        const auto& d = diag.diagnostics[i];
+        std::printf("  %zu. [%s] [%" PRIu32 "] [%s] [%s] %s (%s)%s\n",
+                    i + 1,
+                    severity_upper_str(d.severity),
+                    d.impact_score,
+                    inspector::diagnostic_category_str(d.category),
+                    inspector::diagnostic_confidence_str(d.confidence),
+                    d.title.c_str(),
+                    d.rule_id.c_str(),
+                    d.truncated_evidence ? " [truncated]" : "");
+        if (!d.origin_file.empty() || !d.origin_func.empty()) {
+            std::printf("     Origin: ");
+            if (!d.origin_file.empty()) {
+                std::printf("%s", d.origin_file.c_str());
+                if (d.origin_line > 0) {
+                    std::printf(":%" PRIu32, d.origin_line);
+                }
+                if (!d.origin_func.empty()) {
+                    std::printf(" (%s)", d.origin_func.c_str());
+                }
+            } else {
+                std::printf("%s", d.origin_func.c_str());
+            }
+            std::printf("\n");
+        }
+        if (!d.description.empty()) {
+            std::printf("     Detail: %s\n", d.description.c_str());
+        }
+        if (!d.recommendation.empty()) {
+            std::printf("     Advice: %s\n", d.recommendation.c_str());
+        }
+        if (!d.evidence.empty()) {
+            std::printf("     Evidence: ");
+            for (size_t e = 0; e < d.evidence.size(); ++e) {
+                if (e > 0) {
+                    std::printf(", ");
+                }
+                std::printf("%s=%s", d.evidence[e].key.c_str(), d.evidence[e].value.c_str());
+            }
+            std::printf("\n");
+        }
+        if (!d.related_nodes.empty() || !d.related_queries.empty() || !d.related_http.empty() ||
+            !d.related_symbols.empty()) {
+            std::printf("     Related:");
+            bool first = true;
+            auto emit_rel = [&](const char* label, size_t n) {
+                if (n == 0) {
+                    return;
+                }
+                std::printf("%s %s=%zu", first ? "" : ",", label, n);
+                first = false;
+            };
+            emit_rel("nodes", d.related_nodes.size());
+            emit_rel("queries", d.related_queries.size());
+            emit_rel("http", d.related_http.size());
+            emit_rel("symbols", d.related_symbols.size());
+            std::printf("\n");
+        }
+    }
+}
+
+void print_usage(FILE* stream, const char* prog) {
+    std::fprintf(
+        stream,
+        "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
+        prog);
+}
+
+bool is_known_option(std::string_view arg) noexcept {
+    return arg == "--summary" || arg == "--tree" || arg == "--hotspots" || arg == "--sort-mem" ||
+           arg == "--queries" || arg == "--http" || arg == "--insights" || arg == "--json" ||
+           arg == "--events" || arg == "--chrome-trace" || arg == "--compare" ||
+           arg == "--help" || arg == "-h";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(
-            stderr,
-            "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
-            argv[0]);
+        print_usage(stderr, argv[0]);
         return 1;
     }
 
     const std::string_view path = argv[1];
+    if (path == "--help" || path == "-h") {
+        print_usage(stdout, argv[0]);
+        return 0;
+    }
+
     bool show_summary = false;
     bool show_tree = false;
     bool show_hotspots = false;
     bool sort_mem = false;
     bool show_queries = false;
     bool show_http = false;
+    bool show_insights = false;
+    bool json_output = false;
     bool show_events = false;
     const char* chrome_trace_path = nullptr;
     const char* compare_path = nullptr;
@@ -817,11 +931,23 @@ int main(int argc, char** argv) {
             show_queries = true;
         } else if (arg == "--http") {
             show_http = true;
+        } else if (arg == "--insights") {
+            show_insights = true;
+        } else if (arg == "--json") {
+            json_output = true;
         } else if (arg == "--events") {
             show_events = true;
-        } else if (arg == "--chrome-trace" && i + 1 < argc) {
+        } else if (arg == "--chrome-trace") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: --chrome-trace requires an output file path\n");
+                return 1;
+            }
             chrome_trace_path = argv[++i];
-        } else if (arg == "--compare" && i + 1 < argc) {
+        } else if (arg == "--compare") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: --compare requires a target trace file path\n");
+                return 1;
+            }
             compare_path = argv[++i];
         } else {
             std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
@@ -829,8 +955,20 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (json_output) {
+        if (!show_insights) {
+            std::fprintf(stderr, "Error: --json is currently supported only with --insights\n");
+            return 1;
+        }
+        if (show_summary || show_tree || show_hotspots || sort_mem || show_queries || show_http ||
+            show_events || chrome_trace_path != nullptr || compare_path != nullptr) {
+            std::fprintf(stderr, "Error: --json cannot be combined with other output options\n");
+            return 1;
+        }
+    }
+
     if (!show_summary && !show_tree && !show_hotspots && !show_queries && !show_http &&
-        !show_events && chrome_trace_path == nullptr && compare_path == nullptr) {
+        !show_insights && !show_events && chrome_trace_path == nullptr && compare_path == nullptr) {
         show_summary = true;
     }
 
@@ -842,6 +980,22 @@ int main(int argc, char** argv) {
 
     const inspector::AnalysisResult analysis = inspector::analyze_trace(data);
 
+    if (show_insights && json_output) {
+        const inspector::DiagnosisResult diag = inspector::diagnose_trace(data, analysis);
+        const std::string json = inspector::diagnosis_to_json(diag, true);
+        const bool wrote_body =
+            json.empty() || std::fwrite(json.data(), 1, json.size(), stdout) == json.size();
+        const bool wrote_nl = wrote_body && (std::fputc('\n', stdout) != EOF);
+        const bool flushed = wrote_nl && (std::fflush(stdout) == 0) && !std::ferror(stdout);
+        if (!flushed) {
+            std::fprintf(stderr, "Error: failed to write diagnosis JSON to stdout\n");
+            return 1;
+        }
+        return 0;
+    }
+
+    bool printed_any = false;
+
     if (compare_path != nullptr) {
         inspector::TraceData target_data;
         if (!inspector::read_trace_file(compare_path, target_data)) {
@@ -852,6 +1006,7 @@ int main(int argc, char** argv) {
         const inspector::CompareResult cmp =
             inspector::compare_traces(data, analysis, target_data, target_analysis);
         print_compare(data, target_data, cmp);
+        printed_any = true;
     }
 
     if (show_summary) {
@@ -859,24 +1014,35 @@ int main(int argc, char** argv) {
         if (!show_hotspots && !analysis.hotspots.empty()) {
             print_hotspots(data, analysis, 10, sort_mem);
         }
+        printed_any = true;
     }
     if (show_hotspots) {
         print_hotspots(data, analysis, 0, sort_mem);
+        printed_any = true;
     }
     if (show_queries) {
         print_queries(data, analysis);
+        printed_any = true;
     }
     if (show_http) {
         print_http(data, analysis);
+        printed_any = true;
+    }
+    if (show_insights) {
+        const inspector::DiagnosisResult diag = inspector::diagnose_trace(data, analysis);
+        print_insights(diag, printed_any);
+        printed_any = true;
     }
     if (show_tree) {
         std::printf("\nCall Tree:\n");
         for (const uint32_t root_id : analysis.root_nodes) {
             print_tree_node(data, analysis, root_id, 0);
         }
+        printed_any = true;
     }
     if (show_events) {
         print_events(data);
+        printed_any = true;
     }
     if (chrome_trace_path != nullptr) {
         if (!write_chrome_trace(chrome_trace_path, data, analysis)) {

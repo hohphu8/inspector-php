@@ -654,11 +654,9 @@ bool Storage::get_trace_blob(int64_t trace_id, std::vector<uint8_t>& out) const 
 
     const auto* blob = static_cast<const uint8_t*>(sqlite3_column_blob(s, 0));
     const int size = sqlite3_column_bytes(s, 0);
-    if (blob == nullptr || size <= 0) {
-        return false;
+    if (blob != nullptr && size > 0) {
+        out.assign(blob, blob + size);
     }
-
-    out.assign(blob, blob + size);
     return true;
 }
 

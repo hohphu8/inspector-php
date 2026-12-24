@@ -21,7 +21,9 @@
 #include "inspector/analyzer.hpp"
 #include "inspector/clock.hpp"
 #include "inspector/compare.hpp"
+#include "inspector/diagnosis.hpp"
 #include "inspector/event.hpp"
+#include "inspector/json.hpp"
 #include "inspector/trace_format.hpp"
 
 namespace inspectord {
@@ -29,43 +31,7 @@ namespace inspectord {
 namespace {
 
 std::string json_escape(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (const unsigned char c : s) {
-        switch (c) {
-            case '"':
-                out.append("\\\"");
-                break;
-            case '\\':
-                out.append("\\\\");
-                break;
-            case '\b':
-                out.append("\\b");
-                break;
-            case '\f':
-                out.append("\\f");
-                break;
-            case '\n':
-                out.append("\\n");
-                break;
-            case '\r':
-                out.append("\\r");
-                break;
-            case '\t':
-                out.append("\\t");
-                break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                    out.append(buf);
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
-        }
-    }
-    return out;
+    return inspector::json_escape(s);
 }
 
 const char* mode_str(uint8_t mode) noexcept {
@@ -79,17 +45,11 @@ const char* mode_str(uint8_t mode) noexcept {
 }
 
 void append_json_string(std::string& out, std::string_view s) {
-    out.push_back('"');
-    out.append(json_escape(s));
-    out.push_back('"');
+    inspector::append_json_string(out, s);
 }
 
 void append_json_double(std::string& out, double v) {
-    char num[64];
-    const int n = std::snprintf(num, sizeof(num), "%.3f", v);
-    if (n > 0) {
-        out.append(num, static_cast<size_t>(n));
-    }
+    inspector::append_json_double(out, v, 3);
 }
 
 void append_json_i64_or_null(std::string& out, bool present, int64_t v) {
@@ -1403,10 +1363,21 @@ void HttpServer::handle_http_client(int fd) {
             ::close(fd);
             return;
         }
+        const bool valid_sub =
+            sub_part.empty() || sub_part == "/chrome-trace" || sub_part == "/diagnosis";
+        if (!valid_sub) {
+            send_http_response(fd, 404, "Not Found", "application/json", "{\"error\":\"not found\"}");
+            ::close(fd);
+            return;
+        }
 
         StoredTraceSummary summary;
         std::vector<uint8_t> raw;
-        if (!storage_.get_trace_summary(trace_id, summary) || !storage_.get_trace_blob(trace_id, raw)) {
+        const bool found = sub_part.empty()
+                               ? (storage_.get_trace_summary(trace_id, summary) &&
+                                  storage_.get_trace_blob(trace_id, raw))
+                               : storage_.get_trace_blob(trace_id, raw);
+        if (!found) {
             send_http_response(fd, 404, "Not Found", "application/json", "{\"error\":\"trace not found\"}");
             ::close(fd);
             return;
@@ -1423,6 +1394,13 @@ void HttpServer::handle_http_client(int fd) {
 
         if (sub_part.empty()) {
             const std::string body = build_trace_detail_json(summary, trace, analysis);
+            send_http_response(fd, 200, "OK", "application/json", body);
+            ::close(fd);
+            return;
+        }
+        if (sub_part == "/diagnosis") {
+            const inspector::DiagnosisResult diag = inspector::diagnose_trace(trace, analysis);
+            const std::string body = inspector::diagnosis_to_json(diag, false);
             send_http_response(fd, 200, "OK", "application/json", body);
             ::close(fd);
             return;
