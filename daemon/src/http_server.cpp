@@ -118,6 +118,104 @@ std::string summary_to_json(const StoredTraceSummary& t) {
     append_json_string(out, t.top_symbol);
     out.append(",\"top_self_ns\":");
     out.append(std::to_string(t.top_self_ns));
+    out.append(",\"pinned\":");
+    out.append(t.pinned ? "true" : "false");
+    out.append(",\"created_at\":");
+    out.append(std::to_string(t.created_at));
+    out.push_back('}');
+    return out;
+}
+
+const char* auto_vacuum_mode_str(int mode) noexcept {
+    if (mode == 2) {
+        return "incremental";
+    }
+    if (mode == 1) {
+        return "full";
+    }
+    return "none";
+}
+
+std::string build_storage_json(const StorageMetrics& metrics,
+                               const RetentionPolicy& policy,
+                               const CleanupStats& cleanup,
+                               bool include_just_deleted,
+                               uint64_t just_deleted,
+                               int64_t pin_change_id = 0,
+                               bool pin_change_val = false) {
+    const auto live_bytes = metrics.active_bytes >= metrics.wal_file_bytes
+                                ? metrics.active_bytes - metrics.wal_file_bytes
+                                : 0;
+    const bool effective_pinned_blocked =
+        metrics.pinned_count > 0 && metrics.unpinned_count == 0 &&
+        ((policy.max_traces > 0 &&
+          static_cast<uint64_t>(metrics.pinned_count) > policy.max_traces) ||
+         (policy.max_db_size_bytes > 0 && live_bytes > policy.max_db_size_bytes));
+    std::string out;
+    out.reserve(512);
+    out.append("{\"metrics\":{\"trace_count\":");
+    out.append(std::to_string(metrics.trace_count));
+    out.append(",\"pinned_count\":");
+    out.append(std::to_string(metrics.pinned_count));
+    out.append(",\"unpinned_count\":");
+    out.append(std::to_string(metrics.unpinned_count));
+    out.append(",\"db_file_bytes\":");
+    out.append(std::to_string(metrics.db_file_bytes));
+    out.append(",\"wal_file_bytes\":");
+    out.append(std::to_string(metrics.wal_file_bytes));
+    out.append(",\"shm_file_bytes\":");
+    out.append(std::to_string(metrics.shm_file_bytes));
+    out.append(",\"disk_bytes\":");
+    out.append(std::to_string(metrics.disk_bytes));
+    out.append(",\"active_bytes\":");
+    out.append(std::to_string(metrics.active_bytes));
+    out.append(",\"reclaimable_bytes\":");
+    out.append(std::to_string(metrics.reclaimable_bytes));
+    out.append(",\"auto_vacuum_mode\":");
+    append_json_string(out, auto_vacuum_mode_str(metrics.auto_vacuum_mode));
+
+    out.append("},\"policy\":{\"max_traces\":");
+    out.append(std::to_string(policy.max_traces));
+    out.append(",\"max_db_size_bytes\":");
+    out.append(std::to_string(policy.max_db_size_bytes));
+    out.append(",\"retention_seconds\":");
+    out.append(std::to_string(policy.retention_seconds));
+    out.append(",\"cleanup_batch_size\":");
+    out.append(std::to_string(policy.cleanup_batch_size));
+    out.append(",\"cleanup_interval_seconds\":");
+    out.append(std::to_string(policy.cleanup_interval_seconds));
+    out.append(",\"vacuum_pages_per_sweep\":");
+    out.append(std::to_string(policy.vacuum_pages_per_sweep));
+
+    out.append("},\"cleanup\":{\"deleted_total\":");
+    out.append(std::to_string(cleanup.deleted_total));
+    out.append(",\"deleted_by_age\":");
+    out.append(std::to_string(cleanup.deleted_by_age));
+    out.append(",\"deleted_by_count\":");
+    out.append(std::to_string(cleanup.deleted_by_count));
+    out.append(",\"deleted_by_size\":");
+    out.append(std::to_string(cleanup.deleted_by_size));
+    out.append(",\"wal_checkpoints\":");
+    out.append(std::to_string(cleanup.wal_checkpoints));
+    out.append(",\"vacuum_steps\":");
+    out.append(std::to_string(cleanup.vacuum_steps));
+    out.append(",\"last_cleanup_ts\":");
+    out.append(std::to_string(cleanup.last_cleanup_ts));
+    out.append(",\"pinned_blocked\":");
+    out.append(effective_pinned_blocked ? "true" : "false");
+    out.push_back('}');
+
+    if (include_just_deleted) {
+        out.append(",\"just_deleted\":");
+        out.append(std::to_string(just_deleted));
+    }
+    if (pin_change_id > 0) {
+        out.append(",\"pin_change\":{\"id\":");
+        out.append(std::to_string(pin_change_id));
+        out.append(",\"pinned\":");
+        out.append(pin_change_val ? "true" : "false");
+        out.push_back('}');
+    }
     out.push_back('}');
     return out;
 }
@@ -1223,8 +1321,42 @@ void HttpServer::wakeup() noexcept {
     }
 }
 
+void HttpServer::set_retention_policy(const RetentionPolicy& policy) {
+    std::lock_guard<std::mutex> lock(policy_mu_);
+    retention_policy_ = policy;
+}
+
 void HttpServer::notify_trace(const StoredTraceSummary& summary) {
     std::string msg = "event: trace\ndata: " + summary_to_json(summary) + "\n\n";
+    {
+        std::lock_guard<std::mutex> lock(sse_mu_);
+        if (pending_sse_.size() >= kMaxPendingEvents) {
+            pending_sse_.pop_front();
+        }
+        pending_sse_.push_back(std::move(msg));
+    }
+    wakeup();
+}
+
+void HttpServer::notify_storage(const StorageMetrics& metrics,
+                                const CleanupStats& cleanup,
+                                uint64_t just_deleted,
+                                int64_t pin_change_id,
+                                bool pin_change_val) {
+    RetentionPolicy pol;
+    {
+        std::lock_guard<std::mutex> lock(policy_mu_);
+        pol = retention_policy_;
+    }
+    std::string msg = "event: storage\ndata: " +
+                      build_storage_json(metrics,
+                                         pol,
+                                         cleanup,
+                                         true,
+                                         just_deleted,
+                                         pin_change_id,
+                                         pin_change_val) +
+                      "\n\n";
     {
         std::lock_guard<std::mutex> lock(sse_mu_);
         if (pending_sse_.size() >= kMaxPendingEvents) {
@@ -1368,19 +1500,161 @@ void HttpServer::handle_http_client(int fd) {
         return;
     }
 
+    if (method == "GET" && path == "/api/storage") {
+        RetentionPolicy pol;
+        CleanupStats cleanup;
+        {
+            std::lock_guard<std::mutex> lock(policy_mu_);
+            pol = retention_policy_;
+            cleanup = standalone_cleanup_stats_;
+        }
+        if (cleanup_stats_provider_) {
+            cleanup = cleanup_stats_provider_();
+        }
+        const StorageMetrics metrics = storage_.get_metrics();
+        const std::string body = build_storage_json(metrics, pol, cleanup, false, 0);
+        send_http_response(fd, 200, "OK", "application/json", body);
+        ::close(fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/api/storage/cleanup") {
+        RetentionPolicy pol;
+        {
+            std::lock_guard<std::mutex> lock(policy_mu_);
+            pol = retention_policy_;
+        }
+        CleanupStats pass;
+        CleanupStats cumulative;
+        if (cleanup_handler_) {
+            if (!cleanup_handler_(&pass)) {
+                send_http_response(fd,
+                                   500,
+                                   "Internal Server Error",
+                                   "application/json",
+                                   "{\"error\":\"cleanup failed\"}");
+                ::close(fd);
+                return;
+            }
+            cumulative = cleanup_stats_provider_ ? cleanup_stats_provider_() : pass;
+        } else {
+            pass = storage_.enforce_retention(pol);
+            if (!pass.ok) {
+                send_http_response(fd,
+                                   500,
+                                   "Internal Server Error",
+                                   "application/json",
+                                   "{\"error\":\"cleanup failed\"}");
+                ::close(fd);
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(policy_mu_);
+                standalone_cleanup_stats_.deleted_total += pass.deleted_total;
+                standalone_cleanup_stats_.deleted_by_age += pass.deleted_by_age;
+                standalone_cleanup_stats_.deleted_by_count += pass.deleted_by_count;
+                standalone_cleanup_stats_.deleted_by_size += pass.deleted_by_size;
+                standalone_cleanup_stats_.wal_checkpoints += pass.wal_checkpoints;
+                standalone_cleanup_stats_.vacuum_steps += pass.vacuum_steps;
+                standalone_cleanup_stats_.last_cleanup_ts = pass.last_cleanup_ts;
+                standalone_cleanup_stats_.pinned_blocked = pass.pinned_blocked;
+                cumulative = standalone_cleanup_stats_;
+            }
+            notify_storage(storage_.get_metrics(), cumulative, pass.deleted_total);
+        }
+        const StorageMetrics metrics = storage_.get_metrics();
+        const std::string body =
+            build_storage_json(metrics, pol, cumulative, true, pass.deleted_total);
+        send_http_response(fd, 200, "OK", "application/json", body);
+        ::close(fd);
+        return;
+    }
+
     if (method == "DELETE" && path == "/api/traces") {
-        const bool ok = clear_handler_ ? clear_handler_() : storage_.clear_traces();
+        const std::string inc_s = get_query_param(query, "include_pinned");
+        const bool include_pinned = (inc_s == "1" || inc_s == "true");
+        const bool ok = clear_handler_ ? clear_handler_(include_pinned)
+                                       : storage_.clear_traces(include_pinned);
         if (ok) {
             if (!clear_handler_) {
                 clear_pending_sse();
+                CleanupStats cleanup;
+                {
+                    std::lock_guard<std::mutex> lock(policy_mu_);
+                    if (include_pinned) {
+                        standalone_cleanup_stats_.pinned_blocked = false;
+                    }
+                    cleanup = standalone_cleanup_stats_;
+                }
+                notify_storage(storage_.get_metrics(), cleanup, 0);
             }
-            send_http_response(fd, 200, "OK", "application/json", "{\"cleared\":true}");
+            const int64_t remaining = storage_.count_traces();
+            const int64_t pinned_rem = storage_.count_pinned_traces();
+            char body[192];
+            std::snprintf(body,
+                          sizeof(body),
+                          "{\"cleared\":true,\"include_pinned\":%s,\"remaining_traces\":%" PRId64
+                          ",\"pinned_traces\":%" PRId64 "}",
+                          include_pinned ? "true" : "false",
+                          remaining,
+                          pinned_rem);
+            send_http_response(fd, 200, "OK", "application/json", body);
         } else {
             send_http_response(
                 fd, 500, "Internal Server Error", "application/json", "{\"error\":\"clear failed\"}");
         }
         ::close(fd);
         return;
+    }
+
+    if ((method == "POST" || method == "DELETE") && path.starts_with("/api/traces/")) {
+        const std::string_view rest = path.substr(12);
+        const size_t slash = rest.find('/');
+        if (slash != std::string_view::npos && rest.substr(slash) == "/pin") {
+            const std::string_view id_part = rest.substr(0, slash);
+            int64_t trace_id = 0;
+            if (!parse_positive_id(id_part, trace_id)) {
+                send_http_response(
+                    fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid id\"}");
+                ::close(fd);
+                return;
+            }
+            const bool want_pin = (method == "POST");
+            bool found = false;
+            const bool ok = storage_.set_trace_pinned(trace_id, want_pin, &found);
+            if (!found && ok) {
+                send_http_response(
+                    fd, 404, "Not Found", "application/json", "{\"error\":\"trace not found\"}");
+                ::close(fd);
+                return;
+            }
+            if (!ok) {
+                send_http_response(fd,
+                                   500,
+                                   "Internal Server Error",
+                                   "application/json",
+                                   "{\"error\":\"pin update failed\"}");
+                ::close(fd);
+                return;
+            }
+            CleanupStats cleanup;
+            if (cleanup_stats_provider_) {
+                cleanup = cleanup_stats_provider_();
+            } else {
+                std::lock_guard<std::mutex> lock(policy_mu_);
+                cleanup = standalone_cleanup_stats_;
+            }
+            notify_storage(storage_.get_metrics(), cleanup, 0, trace_id, want_pin);
+            char body[96];
+            std::snprintf(body,
+                          sizeof(body),
+                          "{\"id\":%" PRId64 ",\"pinned\":%s}",
+                          trace_id,
+                          want_pin ? "true" : "false");
+            send_http_response(fd, 200, "OK", "application/json", body);
+            ::close(fd);
+            return;
+        }
     }
 
     if (method == "GET" && path == "/api/compare") {
@@ -1447,8 +1721,10 @@ void HttpServer::handle_http_client(int fd) {
             after_id = std::strtoll(after_s.c_str(), nullptr, 10);
         }
         const std::string uri_filter = get_query_param(query, "uri");
+        const std::string pinned_s = get_query_param(query, "pinned");
+        const bool pinned_only = (pinned_s == "1" || pinned_s == "true");
 
-        const auto traces = storage_.list_traces(limit, uri_filter, after_id);
+        const auto traces = storage_.list_traces(limit, uri_filter, after_id, pinned_only);
         std::string body = "{\"traces\":[";
         for (size_t i = 0; i < traces.size(); ++i) {
             if (i > 0) {

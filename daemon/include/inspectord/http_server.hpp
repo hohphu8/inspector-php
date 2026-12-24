@@ -33,10 +33,24 @@ public:
     void run(std::atomic<bool>& stop_flag);
     void stop() noexcept;
 
-    // Thread-safe notification called by the Unix-socket collector when a new trace is committed.
+    // Thread-safe notifications called by the Unix-socket collector.
     void notify_trace(const StoredTraceSummary& summary);
+    void notify_storage(const StorageMetrics& metrics,
+                        const CleanupStats& cleanup,
+                        uint64_t just_deleted = 0,
+                        int64_t pin_change_id = 0,
+                        bool pin_change_val = false);
     void clear_pending_sse();
-    void set_clear_handler(std::function<bool()> handler) { clear_handler_ = std::move(handler); }
+    void set_clear_handler(std::function<bool(bool)> handler) {
+        clear_handler_ = std::move(handler);
+    }
+    void set_cleanup_handler(std::function<bool(CleanupStats*)> handler) {
+        cleanup_handler_ = std::move(handler);
+    }
+    void set_retention_policy(const RetentionPolicy& policy);
+    void set_cleanup_stats_provider(std::function<CleanupStats()> provider) {
+        cleanup_stats_provider_ = std::move(provider);
+    }
     void wakeup() noexcept;
 
     [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
@@ -56,7 +70,12 @@ private:
     std::vector<int> sse_clients_;
     std::mutex sse_mu_;
     std::deque<std::string> pending_sse_;
-    std::function<bool()> clear_handler_;
+    mutable std::mutex policy_mu_;
+    RetentionPolicy retention_policy_{};
+    CleanupStats standalone_cleanup_stats_{};
+    std::function<bool(bool)> clear_handler_;
+    std::function<bool(CleanupStats*)> cleanup_handler_;
+    std::function<CleanupStats()> cleanup_stats_provider_;
 };
 
 }  // namespace inspectord

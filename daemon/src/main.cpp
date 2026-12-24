@@ -1,10 +1,14 @@
 #include <sys/stat.h>
 
 #include <atomic>
+#include <cctype>
+#include <charconv>
 #include <cinttypes>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -24,9 +28,154 @@ void handle_signal(int /*sig*/) {
 void print_usage(const char* prog) {
     std::fprintf(
         stderr,
-        "Usage: %s [--socket <path>] [--db <path>] [--http <host:port>] [--no-http] "
-        "[--ui-dir <dir>] [--quiet] [--list [limit]]\n",
+        "Usage: %s [--socket <path>] [--db <path>] [--http <host:port>] [--no-http]\n"
+        "          [--ui-dir <dir>] [--max-traces <N>] [--max-db-size <size>]\n"
+        "          [--retention <duration>] [--cleanup-interval <duration>]\n"
+        "          [--quiet] [--list [limit]]\n"
+        "\n"
+        "Retention options (0 = unlimited):\n"
+        "  --max-traces <N>             Max stored traces (default: 10000)\n"
+        "  --max-db-size <size>         Max SQLite DB size, e.g. 512M, 1G (default: 1G)\n"
+        "  --retention <duration>       Max trace age, e.g. 30m, 24h, 7d (default: 24h)\n"
+        "  --cleanup-interval <dur>     Background cleanup interval (default: 30s)\n",
         prog);
+}
+
+bool parse_u64_strict(std::string_view s, uint64_t& out) {
+    if (s.empty()) {
+        return false;
+    }
+    for (const unsigned char c : s) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    uint64_t v = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+bool parse_byte_size(std::string_view spec, uint64_t& out) {
+    if (spec.empty()) {
+        return false;
+    }
+    size_t num_end = 0;
+    while (num_end < spec.size() &&
+           std::isdigit(static_cast<unsigned char>(spec[num_end])) != 0) {
+        ++num_end;
+    }
+    if (num_end == 0) {
+        return false;
+    }
+    uint64_t value = 0;
+    if (!parse_u64_strict(spec.substr(0, num_end), value)) {
+        return false;
+    }
+    std::string suffix;
+    for (size_t i = num_end; i < spec.size(); ++i) {
+        suffix.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(spec[i]))));
+    }
+
+    uint64_t mult = 1;
+    if (suffix.empty() || suffix == "b") {
+        mult = 1;
+    } else if (suffix == "k" || suffix == "kb" || suffix == "kib") {
+        mult = 1024ULL;
+    } else if (suffix == "m" || suffix == "mb" || suffix == "mib") {
+        mult = 1024ULL * 1024ULL;
+    } else if (suffix == "g" || suffix == "gb" || suffix == "gib") {
+        mult = 1024ULL * 1024ULL * 1024ULL;
+    } else if (suffix == "t" || suffix == "tb" || suffix == "tib") {
+        mult = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+    } else {
+        return false;
+    }
+
+    if (value > std::numeric_limits<uint64_t>::max() / mult) {
+        return false;
+    }
+    out = value * mult;
+    return true;
+}
+
+bool parse_duration_seconds(std::string_view spec, uint64_t& out) {
+    if (spec.empty()) {
+        return false;
+    }
+    size_t num_end = 0;
+    while (num_end < spec.size() &&
+           std::isdigit(static_cast<unsigned char>(spec[num_end])) != 0) {
+        ++num_end;
+    }
+    if (num_end == 0) {
+        return false;
+    }
+    uint64_t value = 0;
+    if (!parse_u64_strict(spec.substr(0, num_end), value)) {
+        return false;
+    }
+    std::string suffix;
+    for (size_t i = num_end; i < spec.size(); ++i) {
+        suffix.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(spec[i]))));
+    }
+
+    uint64_t mult = 1;
+    if (suffix.empty() || suffix == "s" || suffix == "sec") {
+        mult = 1;
+    } else if (suffix == "m" || suffix == "min") {
+        mult = 60ULL;
+    } else if (suffix == "h" || suffix == "hr") {
+        mult = 3600ULL;
+    } else if (suffix == "d" || suffix == "day") {
+        mult = 86400ULL;
+    } else {
+        return false;
+    }
+
+    if (value > std::numeric_limits<uint64_t>::max() / mult) {
+        return false;
+    }
+    out = value * mult;
+    return true;
+}
+
+std::string format_bytes_short(uint64_t bytes) {
+    if (bytes == 0) {
+        return "unlimited";
+    }
+    char buf[64];
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.2fGiB",
+                      static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1fMiB",
+                      static_cast<double>(bytes) / (1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1fKiB", static_cast<double>(bytes) / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%" PRIu64 "B", bytes);
+    }
+    return buf;
+}
+
+std::string format_duration_short(uint64_t sec) {
+    if (sec == 0) {
+        return "unlimited";
+    }
+    if (sec % 86400ULL == 0) {
+        return std::to_string(sec / 86400ULL) + "d";
+    }
+    if (sec % 3600ULL == 0) {
+        return std::to_string(sec / 3600ULL) + "h";
+    }
+    if (sec % 60ULL == 0) {
+        return std::to_string(sec / 60ULL) + "m";
+    }
+    return std::to_string(sec) + "s";
 }
 
 bool dir_exists(const std::string& path) {
@@ -114,6 +263,7 @@ int main(int argc, char** argv) {
     bool quiet = false;
     bool list_mode = false;
     size_t list_limit = 20;
+    inspectord::RetentionPolicy retention_policy{};
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -135,6 +285,39 @@ int main(int argc, char** argv) {
             enable_http = false;
         } else if (arg == "--ui-dir" && i + 1 < argc) {
             ui_dir = argv[++i];
+        } else if (arg == "--max-traces" && i + 1 < argc) {
+            const std::string_view val = argv[++i];
+            if (!parse_u64_strict(val, retention_policy.max_traces) ||
+                retention_policy.max_traces >
+                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                std::fprintf(stderr, "Invalid --max-traces value: %s\n", argv[i]);
+                return 1;
+            }
+        } else if (arg == "--max-db-size" && i + 1 < argc) {
+            const std::string_view val = argv[++i];
+            if (!parse_byte_size(val, retention_policy.max_db_size_bytes) ||
+                retention_policy.max_db_size_bytes >
+                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                std::fprintf(stderr, "Invalid --max-db-size value: %s\n", argv[i]);
+                return 1;
+            }
+        } else if (arg == "--retention" && i + 1 < argc) {
+            const std::string_view val = argv[++i];
+            if (!parse_duration_seconds(val, retention_policy.retention_seconds) ||
+                retention_policy.retention_seconds >
+                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                std::fprintf(stderr, "Invalid --retention value: %s\n", argv[i]);
+                return 1;
+            }
+        } else if (arg == "--cleanup-interval" && i + 1 < argc) {
+            const std::string_view val = argv[++i];
+            uint64_t sec = 0;
+            if (!parse_duration_seconds(val, sec) ||
+                sec > std::numeric_limits<uint32_t>::max()) {
+                std::fprintf(stderr, "Invalid --cleanup-interval value: %s\n", argv[i]);
+                return 1;
+            }
+            retention_policy.cleanup_interval_seconds = static_cast<uint32_t>(sec);
         } else if (arg == "--quiet") {
             quiet = true;
         } else if (arg == "--list") {
@@ -165,6 +348,7 @@ int main(int argc, char** argv) {
     }
 
     inspectord::Server server(storage);
+    server.set_retention_policy(retention_policy);
     inspectord::HttpServer http_server;
     std::thread http_thread;
 
@@ -203,6 +387,8 @@ int main(int argc, char** argv) {
             summary.http_time_ns = analysis.http_analysis.total_http_ns;
             summary.http_errors = static_cast<uint32_t>(analysis.http_analysis.error_count);
             summary.http_repeated_count = analysis.http_analysis.repeated_groups;
+            summary.pinned = false;
+            summary.created_at = static_cast<int64_t>(std::time(nullptr));
             http_server.notify_trace(summary);
         }
 
@@ -224,8 +410,19 @@ int main(int argc, char** argv) {
     });
 
     if (enable_http) {
+        http_server.set_retention_policy(retention_policy);
+        http_server.set_cleanup_stats_provider([&]() { return server.cleanup_stats(); });
         server.set_clear_callback([&]() { http_server.clear_pending_sse(); });
-        http_server.set_clear_handler([&]() { return server.clear_and_wait(); });
+        server.set_storage_callback([&](const inspectord::StorageMetrics& metrics,
+                                        const inspectord::CleanupStats& cumulative,
+                                        uint64_t just_deleted) {
+            http_server.notify_storage(metrics, cumulative, just_deleted);
+        });
+        http_server.set_clear_handler(
+            [&](bool include_pinned) { return server.clear_and_wait(include_pinned); });
+        http_server.set_cleanup_handler([&](inspectord::CleanupStats* last_pass) {
+            return server.run_cleanup_and_wait(last_pass);
+        });
     }
 
     if (!server.start(socket_path)) {
@@ -244,6 +441,20 @@ int main(int argc, char** argv) {
         std::printf("inspectord listening on %s (db=%s)\n",
                     socket_path.c_str(),
                     db_path.c_str());
+        const std::string max_t = retention_policy.max_traces == 0
+                                      ? "unlimited"
+                                      : std::to_string(retention_policy.max_traces);
+        const std::string max_sz = format_bytes_short(retention_policy.max_db_size_bytes);
+        const std::string max_age = format_duration_short(retention_policy.retention_seconds);
+        const std::string interval =
+            retention_policy.cleanup_interval_seconds == 0
+                ? "off"
+                : format_duration_short(retention_policy.cleanup_interval_seconds);
+        std::printf("retention: max_traces=%s max_db_size=%s retention=%s interval=%s\n",
+                    max_t.c_str(),
+                    max_sz.c_str(),
+                    max_age.c_str(),
+                    interval.c_str());
         if (enable_http) {
             std::printf("inspector UI at http://%s:%u (ui=%s)\n",
                         http_host.c_str(),
