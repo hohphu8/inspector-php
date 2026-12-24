@@ -102,17 +102,11 @@ const char *inspector_event_type_to_str(uint8_t type) {
 }
 
 const char *inspector_query_op_to_str(uint8_t op) {
-    switch (static_cast<inspector::QueryOp>(op)) {
-        case inspector::QueryOp::Query:
-            return "query";
-        case inspector::QueryOp::Exec:
-            return "exec";
-        case inspector::QueryOp::Execute:
-            return "execute";
-        case inspector::QueryOp::Prepare:
-            return "prepare";
-    }
-    return "unknown";
+    return inspector::query_op_str(static_cast<inspector::QueryOp>(op));
+}
+
+const char *inspector_query_driver_to_str(uint8_t flags) {
+    return inspector::query_driver_str(flags);
 }
 
 bool inspector_bridge_init(uint32_t buffer_capacity, bool memory_enabled) {
@@ -244,8 +238,12 @@ void inspector_bridge_mark_incomplete(void) {
     g_runtime.mark_incomplete();
 }
 
-void inspector_bridge_pdo_prepare_begin(uintptr_t frame_ptr, const char *sql, size_t sql_len) {
-    g_runtime.on_pdo_prepare_begin(frame_ptr, make_sv(sql, sql_len));
+void inspector_bridge_pdo_prepare_begin(uintptr_t frame_ptr,
+                                        const char *sql,
+                                        size_t sql_len,
+                                        uint8_t driver_flags,
+                                        bool defer_sql) {
+    g_runtime.on_pdo_prepare_begin(frame_ptr, make_sv(sql, sql_len), driver_flags, defer_sql);
 }
 
 void inspector_bridge_pdo_prepare_end(uintptr_t frame_ptr,
@@ -255,13 +253,16 @@ void inspector_bridge_pdo_prepare_end(uintptr_t frame_ptr,
                                       size_t origin_file_len,
                                       uint32_t origin_line,
                                       const char *origin_func,
-                                      size_t origin_func_len) {
+                                      size_t origin_func_len,
+                                      const char *resolved_sql,
+                                      size_t resolved_sql_len) {
     g_runtime.on_pdo_prepare_end(frame_ptr,
                                  stmt_obj_handle,
                                  is_error,
                                  make_sv(origin_file, origin_file_len),
                                  origin_line,
-                                 make_sv(origin_func, origin_func_len));
+                                 make_sv(origin_func, origin_func_len),
+                                 make_sv(resolved_sql, resolved_sql_len));
 }
 
 void inspector_bridge_pdo_query_begin(uintptr_t frame_ptr,
@@ -273,18 +274,35 @@ void inspector_bridge_pdo_query_begin(uintptr_t frame_ptr,
                                       size_t origin_file_len,
                                       uint32_t origin_line,
                                       const char *origin_func,
-                                      size_t origin_func_len) {
+                                      size_t origin_func_len,
+                                      uint8_t driver_flags,
+                                      bool defer_sql) {
     g_runtime.on_pdo_query_begin(frame_ptr,
                                  static_cast<inspector::QueryOp>(op),
                                  make_sv(sql, sql_len),
                                  stmt_obj_handle,
                                  make_sv(origin_file, origin_file_len),
                                  origin_line,
-                                 make_sv(origin_func, origin_func_len));
+                                 make_sv(origin_func, origin_func_len),
+                                 driver_flags,
+                                 defer_sql);
 }
 
-void inspector_bridge_pdo_query_end(uintptr_t frame_ptr, bool is_error) {
-    g_runtime.on_pdo_query_end(frame_ptr, is_error);
+int64_t inspector_bridge_pdo_query_end(uintptr_t frame_ptr,
+                                       bool is_error,
+                                       const char *resolved_sql,
+                                       size_t resolved_sql_len,
+                                       bool cancel) {
+    return g_runtime.on_pdo_query_end(
+        frame_ptr, is_error, make_sv(resolved_sql, resolved_sql_len), cancel);
+}
+
+void inspector_bridge_mark_query_error(uint32_t query_idx) {
+    g_runtime.mark_query_error(query_idx);
+}
+
+void inspector_bridge_record_dropped_query(void) {
+    g_runtime.record_dropped_query();
 }
 
 void inspector_bridge_curl_exec_begin(uintptr_t frame_ptr,

@@ -42,6 +42,42 @@ static HashTable g_multi_handles;
 static bool g_multi_handles_init = false;
 static HashTable g_vendor_curl_cbs;
 static bool g_vendor_curl_cbs_init = false;
+static HashTable g_mysqli_stmts;
+static bool g_mysqli_stmts_init = false;
+static HashTable g_mysqli_multi_batches;
+static bool g_mysqli_multi_batches_init = false;
+static uint32_t g_next_mysqli_batch_id = 1;
+typedef struct inspector_mysqli_direct_frame_t {
+    const zend_execute_data *ex;
+    zend_object *db_obj;
+    uint8_t op;
+    uint32_t sql_arg_num;
+    bool deferred_sql;
+} inspector_mysqli_direct_frame_t;
+static inspector_mysqli_direct_frame_t *g_mysqli_direct_frames = NULL;
+static size_t g_mysqli_direct_depth = 0;
+static size_t g_mysqli_direct_cap = 0;
+typedef struct inspector_mysqli_prep_frame_t {
+    const zend_execute_data *ex;
+    zend_string *sql;
+    zend_object *db_obj;
+    zend_object *stmt_obj;
+    uint32_t sql_arg_num;
+    bool deferred_sql;
+} inspector_mysqli_prep_frame_t;
+static inspector_mysqli_prep_frame_t *g_mysqli_prep_frames = NULL;
+static size_t g_mysqli_prep_depth = 0;
+static size_t g_mysqli_prep_cap = 0;
+typedef struct inspector_mysqli_next_res_frame_t {
+    const zend_execute_data *ex;
+    zend_object *db_obj;
+    uint32_t batch_id;
+    uint32_t query_idx;
+    bool had_more_results;
+} inspector_mysqli_next_res_frame_t;
+static inspector_mysqli_next_res_frame_t *g_mysqli_next_res_frames = NULL;
+static size_t g_mysqli_next_res_depth = 0;
+static size_t g_mysqli_next_res_cap = 0;
 static uint64_t g_next_mh_id = 1;
 static zend_long g_opt_writefunction = -1;
 static zend_long g_opt_headerfunction = -1;
@@ -49,6 +85,8 @@ static zend_long g_opt_readfunction = -1;
 static zend_long g_opt_progressfunction = -1;
 static zend_long g_opt_xferinfofunction = -1;
 static bool g_curl_opt_consts_loaded = false;
+static zend_long g_mysqli_async_flag = -1;
+static bool g_mysqli_consts_loaded = false;
 
 static void inspector_multi_pending_dtor(zval *zv)
 {
@@ -114,6 +152,257 @@ static void inspector_clear_vendor_curl_cbs(void)
     }
     zend_hash_destroy(&g_vendor_curl_cbs);
     g_vendor_curl_cbs_init = false;
+}
+
+static void inspector_clear_mysqli_direct_stack(void)
+{
+    g_mysqli_direct_depth = 0;
+}
+
+static void inspector_clear_mysqli_prep_stack(void)
+{
+    for (size_t i = 0; i < g_mysqli_prep_depth; ++i) {
+        if (g_mysqli_prep_frames[i].sql != NULL) {
+            zend_string_release(g_mysqli_prep_frames[i].sql);
+            g_mysqli_prep_frames[i].sql = NULL;
+        }
+        g_mysqli_prep_frames[i].ex = NULL;
+        g_mysqli_prep_frames[i].db_obj = NULL;
+        g_mysqli_prep_frames[i].stmt_obj = NULL;
+        g_mysqli_prep_frames[i].sql_arg_num = 0;
+        g_mysqli_prep_frames[i].deferred_sql = false;
+    }
+    g_mysqli_prep_depth = 0;
+}
+
+static void inspector_clear_mysqli_next_res_stack(void)
+{
+    g_mysqli_next_res_depth = 0;
+}
+
+static void inspector_free_mysqli_frame_buffers(void)
+{
+    inspector_clear_mysqli_direct_stack();
+    inspector_clear_mysqli_prep_stack();
+    inspector_clear_mysqli_next_res_stack();
+    free(g_mysqli_direct_frames);
+    g_mysqli_direct_frames = NULL;
+    g_mysqli_direct_cap = 0;
+    free(g_mysqli_prep_frames);
+    g_mysqli_prep_frames = NULL;
+    g_mysqli_prep_cap = 0;
+    free(g_mysqli_next_res_frames);
+    g_mysqli_next_res_frames = NULL;
+    g_mysqli_next_res_cap = 0;
+}
+
+static void inspector_clear_mysqli_stmts(void)
+{
+    if (!g_mysqli_stmts_init) {
+        return;
+    }
+    zend_ulong obj_key;
+    ZEND_HASH_FOREACH_NUM_KEY(&g_mysqli_stmts, obj_key) {
+        zend_weakrefs_hash_del(&g_mysqli_stmts, zend_weakref_key_to_object(obj_key));
+    } ZEND_HASH_FOREACH_END();
+    zend_hash_destroy(&g_mysqli_stmts);
+    g_mysqli_stmts_init = false;
+}
+
+static void inspector_clear_mysqli_multi_batches(void)
+{
+    if (!g_mysqli_multi_batches_init) {
+        return;
+    }
+    zend_ulong obj_key;
+    ZEND_HASH_FOREACH_NUM_KEY(&g_mysqli_multi_batches, obj_key) {
+        zend_weakrefs_hash_del(&g_mysqli_multi_batches, zend_weakref_key_to_object(obj_key));
+    } ZEND_HASH_FOREACH_END();
+    zend_hash_destroy(&g_mysqli_multi_batches);
+    g_mysqli_multi_batches_init = false;
+}
+
+static zend_long inspector_pack_mysqli_batch(uint32_t batch_id, uint32_t query_idx)
+{
+    return (zend_long)((((uint64_t)(batch_id & 0x7FFFFFFFU)) << 32) | (uint64_t)query_idx);
+}
+
+static void inspector_unpack_mysqli_batch(zend_long packed,
+                                          uint32_t *out_batch_id,
+                                          uint32_t *out_query_idx)
+{
+    const uint64_t u = (uint64_t)packed;
+    *out_batch_id = (uint32_t)((u >> 32) & 0x7FFFFFFFU);
+    *out_query_idx = (uint32_t)(u & 0xFFFFFFFFU);
+}
+
+static uint32_t inspector_mysqli_multi_set(zend_object *db_obj, uint32_t query_idx)
+{
+    if (!g_mysqli_multi_batches_init || db_obj == NULL) {
+        return 0;
+    }
+    uint32_t batch_id = g_next_mysqli_batch_id++;
+    if (batch_id == 0 || batch_id > 0x7FFFFFFFU) {
+        batch_id = 1;
+        g_next_mysqli_batch_id = 2;
+    }
+    const zend_long packed = inspector_pack_mysqli_batch(batch_id, query_idx);
+    zval *existing =
+        zend_hash_index_find(&g_mysqli_multi_batches, zend_object_to_weakref_key(db_obj));
+    if (existing != NULL) {
+        ZVAL_LONG(existing, packed);
+        return batch_id;
+    }
+    zval zv;
+    ZVAL_LONG(&zv, packed);
+    if (zend_weakrefs_hash_add(&g_mysqli_multi_batches, db_obj, &zv) == NULL) {
+        return 0;
+    }
+    return batch_id;
+}
+
+static void inspector_mysqli_multi_del(zend_object *db_obj)
+{
+    if (!g_mysqli_multi_batches_init || db_obj == NULL) {
+        return;
+    }
+    zend_weakrefs_hash_del(&g_mysqli_multi_batches, db_obj);
+}
+
+static bool inspector_mysqli_multi_get(zend_object *db_obj,
+                                       uint32_t *out_batch_id,
+                                       uint32_t *out_query_idx)
+{
+    if (!g_mysqli_multi_batches_init || db_obj == NULL) {
+        return false;
+    }
+    zval *existing =
+        zend_hash_index_find(&g_mysqli_multi_batches, zend_object_to_weakref_key(db_obj));
+    if (existing != NULL && Z_TYPE_P(existing) == IS_LONG && Z_LVAL_P(existing) > 0) {
+        inspector_unpack_mysqli_batch(Z_LVAL_P(existing), out_batch_id, out_query_idx);
+        return *out_batch_id != 0;
+    }
+    return false;
+}
+
+static void inspector_mysqli_multi_del_if_batch(zend_object *db_obj, uint32_t expected_batch_id)
+{
+    uint32_t cur_batch_id = 0;
+    uint32_t cur_q_idx = 0;
+    if (inspector_mysqli_multi_get(db_obj, &cur_batch_id, &cur_q_idx) &&
+        cur_batch_id == expected_batch_id) {
+        inspector_mysqli_multi_del(db_obj);
+    }
+}
+
+/* Pure in-memory probe of mysqlnd SERVER_MORE_RESULTS_EXISTS via mysqli_more_results().
+ * Performs zero network I/O and never reads/consumes results. */
+static bool inspector_mysqli_probe_more_results(zend_object *db_obj, bool *out_available)
+{
+    if (out_available != NULL) {
+        *out_available = false;
+    }
+    if (db_obj == NULL) {
+        return false;
+    }
+    zend_function *fn = zend_hash_str_find_ptr(
+        CG(function_table), "mysqli_more_results", sizeof("mysqli_more_results") - 1);
+    if (fn == NULL) {
+        return false;
+    }
+    zval arg;
+    GC_ADDREF(db_obj);
+    ZVAL_OBJ(&arg, db_obj);
+    zval res;
+    ZVAL_UNDEF(&res);
+
+    zend_object *saved_ex = EG(exception);
+    EG(exception) = NULL;
+    const bool prev_probe = g_in_internal_probe;
+    g_in_internal_probe = true;
+
+    zend_call_known_function(fn, NULL, NULL, &res, 1, &arg, NULL);
+
+    g_in_internal_probe = prev_probe;
+    bool ok = false;
+    bool has_more = false;
+    if (EG(exception) != NULL) {
+        zend_clear_exception();
+    } else if (Z_TYPE(res) == IS_TRUE) {
+        ok = true;
+        has_more = true;
+    } else if (Z_TYPE(res) == IS_FALSE) {
+        ok = true;
+        has_more = false;
+    }
+    EG(exception) = saved_ex;
+
+    if (Z_TYPE(res) != IS_UNDEF) {
+        zval_ptr_dtor(&res);
+    }
+    zval_ptr_dtor(&arg);
+    if (out_available != NULL) {
+        *out_available = ok;
+    }
+    return has_more;
+}
+
+static void inspector_mysqli_multi_clear_if_drained(zend_object *db_obj)
+{
+    uint32_t batch_id = 0;
+    uint32_t q_idx = 0;
+    if (!inspector_mysqli_multi_get(db_obj, &batch_id, &q_idx)) {
+        return;
+    }
+    bool avail = false;
+    const bool has_more = inspector_mysqli_probe_more_results(db_obj, &avail);
+    if (avail && !has_more) {
+        inspector_mysqli_multi_del_if_batch(db_obj, batch_id);
+    }
+}
+
+static void inspector_mysqli_stmt_set_sql(zend_object *stmt_obj, zend_string *sql)
+{
+    if (!g_mysqli_stmts_init || stmt_obj == NULL || sql == NULL || ZSTR_LEN(sql) == 0) {
+        return;
+    }
+    const size_t max_len = 8192;
+    zend_string *stored = (ZSTR_LEN(sql) <= max_len)
+        ? zend_string_copy(sql)
+        : zend_string_init(ZSTR_VAL(sql), max_len, 0);
+
+    zval *existing = zend_hash_index_find(&g_mysqli_stmts, zend_object_to_weakref_key(stmt_obj));
+    if (existing != NULL) {
+        zval_ptr_dtor(existing);
+        ZVAL_STR(existing, stored);
+        return;
+    }
+
+    zval zv;
+    ZVAL_STR(&zv, stored);
+    if (zend_weakrefs_hash_add(&g_mysqli_stmts, stmt_obj, &zv) == NULL) {
+        zval_ptr_dtor(&zv);
+    }
+}
+
+static void inspector_mysqli_stmt_del_sql(zend_object *stmt_obj)
+{
+    if (!g_mysqli_stmts_init || stmt_obj == NULL) {
+        return;
+    }
+    zend_weakrefs_hash_del(&g_mysqli_stmts, stmt_obj);
+}
+
+static zend_string *inspector_mysqli_stmt_get_sql(zend_object *stmt_obj)
+{
+    if (!g_mysqli_stmts_init || stmt_obj == NULL) {
+        return NULL;
+    }
+    zval *existing = zend_hash_index_find(&g_mysqli_stmts, zend_object_to_weakref_key(stmt_obj));
+    if (existing != NULL && Z_TYPE_P(existing) == IS_STRING && Z_STRLEN_P(existing) > 0) {
+        return Z_STR_P(existing);
+    }
+    return NULL;
 }
 
 static bool inspector_cstr_ieq(const char *a, size_t a_len, const char *lit)
@@ -615,21 +904,66 @@ static void inspector_resolve_origin(const zend_execute_data *ex,
     }
 }
 
-static bool inspector_extract_first_string_arg(zend_execute_data *ex,
-                                             const char **out_str,
-                                             size_t *out_len)
+static bool inspector_extract_string_arg_at(zend_execute_data *ex,
+                                            uint32_t arg_num,
+                                            const char **out_str,
+                                            size_t *out_len,
+                                            zend_string **out_zstr)
 {
-    if (ZEND_CALL_NUM_ARGS(ex) < 1) {
+    if (ZEND_CALL_NUM_ARGS(ex) < arg_num) {
         return false;
     }
-    zval *arg = ZEND_CALL_ARG(ex, 1);
+    zval *arg = ZEND_CALL_ARG(ex, arg_num);
     ZVAL_DEREF(arg);
     if (Z_TYPE_P(arg) != IS_STRING) {
         return false;
     }
-    *out_str = Z_STRVAL_P(arg);
-    *out_len = Z_STRLEN_P(arg);
+    if (out_str != NULL) {
+        *out_str = Z_STRVAL_P(arg);
+    }
+    if (out_len != NULL) {
+        *out_len = Z_STRLEN_P(arg);
+    }
+    if (out_zstr != NULL) {
+        *out_zstr = Z_STR_P(arg);
+    }
     return true;
+}
+
+static bool inspector_is_class_or_subclass(const zend_class_entry *ce, const char *lit)
+{
+    for (const zend_class_entry *c = ce; c != NULL; c = c->parent) {
+        if (c->name != NULL && inspector_cstr_ieq(ZSTR_VAL(c->name), ZSTR_LEN(c->name), lit)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static zend_object *inspector_extract_obj_arg_at(zend_execute_data *ex,
+                                                 uint32_t arg_num,
+                                                 const char *class_lit)
+{
+    if (ZEND_CALL_NUM_ARGS(ex) < arg_num) {
+        return NULL;
+    }
+    zval *arg = ZEND_CALL_ARG(ex, arg_num);
+    ZVAL_DEREF(arg);
+    if (Z_TYPE_P(arg) != IS_OBJECT) {
+        return NULL;
+    }
+    zend_object *obj = Z_OBJ_P(arg);
+    if (class_lit != NULL && !inspector_is_class_or_subclass(obj->ce, class_lit)) {
+        return NULL;
+    }
+    return obj;
+}
+
+static bool inspector_extract_first_string_arg(zend_execute_data *ex,
+                                             const char **out_str,
+                                             size_t *out_len)
+{
+    return inspector_extract_string_arg_at(ex, 1, out_str, out_len, NULL);
 }
 
 static void inspector_on_pdo_prepare_begin(zend_execute_data *ex)
@@ -640,7 +974,7 @@ static void inspector_on_pdo_prepare_begin(zend_execute_data *ex)
     const char *sql = NULL;
     size_t sql_len = 0;
     if (inspector_extract_first_string_arg(ex, &sql, &sql_len)) {
-        inspector_bridge_pdo_prepare_begin((uintptr_t)ex, sql, sql_len);
+        inspector_bridge_pdo_prepare_begin((uintptr_t)ex, sql, sql_len, INSPECTOR_QUERY_FLAG_NONE, false);
     }
 }
 
@@ -675,7 +1009,9 @@ static void inspector_on_pdo_prepare_end(zend_execute_data *ex, zval *retval)
                                      origin_file_len,
                                      origin_line,
                                      func_buf,
-                                     func_len);
+                                     func_len,
+                                     NULL,
+                                     0);
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
@@ -709,7 +1045,9 @@ static void inspector_pdo_direct_begin(zend_execute_data *ex, uint8_t op)
                                      origin_file_len,
                                      origin_line,
                                      func_buf,
-                                     func_len);
+                                     func_len,
+                                     INSPECTOR_QUERY_FLAG_NONE,
+                                     false);
 }
 
 static void inspector_pdo_query_end_common(zend_execute_data *ex, zval *retval)
@@ -722,7 +1060,7 @@ static void inspector_pdo_query_end_common(zend_execute_data *ex, zval *retval)
             is_error = true;
         }
     }
-    inspector_bridge_pdo_query_end((uintptr_t)ex, is_error);
+    (void)inspector_bridge_pdo_query_end((uintptr_t)ex, is_error, NULL, 0, false);
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
@@ -782,10 +1120,793 @@ static void inspector_on_pdo_stmt_execute_begin(zend_execute_data *ex)
                                      origin_file_len,
                                      origin_line,
                                      func_buf,
-                                     func_len);
+                                     func_len,
+                                     INSPECTOR_QUERY_FLAG_NONE,
+                                     false);
 
     if (Z_TYPE(rv) != IS_UNDEF) {
         zval_ptr_dtor(&rv);
+    }
+}
+
+/* ---- MySQLi (OOP & Procedural) Instrumentation ---- */
+
+static bool inspector_is_direct_child_of_execute_query(const zend_execute_data *ex)
+{
+    const zend_execute_data *prev = (ex != NULL) ? ex->prev_execute_data : NULL;
+    if (prev == NULL || prev->func == NULL || prev->func->type != ZEND_INTERNAL_FUNCTION ||
+        prev->func->common.function_name == NULL) {
+        return false;
+    }
+    if (prev->func->common.scope != NULL && prev->func->common.scope->name != NULL) {
+        return zend_string_equals_literal_ci(prev->func->common.scope->name, "mysqli") &&
+               zend_string_equals_literal_ci(prev->func->common.function_name, "execute_query");
+    }
+    return prev->func->common.scope == NULL &&
+           zend_string_equals_literal_ci(prev->func->common.function_name, "mysqli_execute_query");
+}
+
+static bool inspector_has_deferred_sql_arg(zend_execute_data *ex, uint32_t arg_num)
+{
+    if (ZEND_CALL_NUM_ARGS(ex) < arg_num) {
+        return false;
+    }
+    zval *arg = ZEND_CALL_ARG(ex, arg_num);
+    if (arg == NULL) {
+        return false;
+    }
+    ZVAL_DEREF(arg);
+    const zend_uchar t = Z_TYPE_P(arg);
+    /* Non-string, non-null args (e.g., Stringable objects or weak-typed scalars)
+     * will be coerced in place by PHP's Z_PARAM_STRING during the call. */
+    return t != IS_STRING && t != IS_NULL && t != IS_UNDEF;
+}
+
+static bool inspector_is_mysqli_async_mode(zend_execute_data *ex, uint32_t mode_arg_num)
+{
+    if (ZEND_CALL_NUM_ARGS(ex) < mode_arg_num) {
+        return false;
+    }
+    zval *mode_zv = ZEND_CALL_ARG(ex, mode_arg_num);
+    if (mode_zv == NULL) {
+        return false;
+    }
+    ZVAL_DEREF(mode_zv);
+    zend_long mode_val = 0;
+    bool have_mode = false;
+    if (Z_TYPE_P(mode_zv) == IS_LONG) {
+        mode_val = Z_LVAL_P(mode_zv);
+        have_mode = true;
+    } else if (Z_TYPE_P(mode_zv) == IS_DOUBLE) {
+        mode_val = zend_dval_to_lval(Z_DVAL_P(mode_zv));
+        have_mode = true;
+    } else if (Z_TYPE_P(mode_zv) == IS_STRING) {
+        zend_long lval = 0;
+        double dval = 0.0;
+        const zend_uchar nt =
+            is_numeric_string(Z_STRVAL_P(mode_zv), Z_STRLEN_P(mode_zv), &lval, &dval, true);
+        if (nt == IS_LONG) {
+            mode_val = lval;
+            have_mode = true;
+        } else if (nt == IS_DOUBLE) {
+            mode_val = zend_dval_to_lval(dval);
+            have_mode = true;
+        }
+    }
+    if (!have_mode) {
+        return false;
+    }
+    if (UNEXPECTED(!g_mysqli_consts_loaded)) {
+        zval *c = zend_get_constant_str("MYSQLI_ASYNC", sizeof("MYSQLI_ASYNC") - 1);
+        if (c != NULL && Z_TYPE_P(c) == IS_LONG) {
+            g_mysqli_async_flag = Z_LVAL_P(c);
+        }
+        g_mysqli_consts_loaded = true;
+    }
+    return g_mysqli_async_flag > 0 && (mode_val & g_mysqli_async_flag) != 0;
+}
+
+static bool inspector_mysqli_direct_push(zend_execute_data *ex,
+                                         zend_object *db_obj,
+                                         uint8_t op,
+                                         uint32_t sql_arg_num,
+                                         bool deferred_sql)
+{
+    if (g_mysqli_direct_depth == g_mysqli_direct_cap) {
+        const size_t new_cap = (g_mysqli_direct_cap == 0) ? 32 : g_mysqli_direct_cap * 2;
+        inspector_mysqli_direct_frame_t *next = (inspector_mysqli_direct_frame_t *)realloc(
+            g_mysqli_direct_frames, new_cap * sizeof(inspector_mysqli_direct_frame_t));
+        if (next == NULL) {
+            return false;
+        }
+        g_mysqli_direct_frames = next;
+        g_mysqli_direct_cap = new_cap;
+    }
+    g_mysqli_direct_frames[g_mysqli_direct_depth].ex = ex;
+    g_mysqli_direct_frames[g_mysqli_direct_depth].db_obj = db_obj;
+    g_mysqli_direct_frames[g_mysqli_direct_depth].op = op;
+    g_mysqli_direct_frames[g_mysqli_direct_depth].sql_arg_num = sql_arg_num;
+    g_mysqli_direct_frames[g_mysqli_direct_depth].deferred_sql = deferred_sql;
+    ++g_mysqli_direct_depth;
+    return true;
+}
+
+static bool inspector_mysqli_direct_pop(const zend_execute_data *ex,
+                                        inspector_mysqli_direct_frame_t *out)
+{
+    for (size_t i = g_mysqli_direct_depth; i > 0; --i) {
+        const size_t idx = i - 1;
+        if (g_mysqli_direct_frames[idx].ex == ex) {
+            *out = g_mysqli_direct_frames[idx];
+            g_mysqli_direct_frames[idx] = g_mysqli_direct_frames[g_mysqli_direct_depth - 1];
+            --g_mysqli_direct_depth;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void inspector_mysqli_direct_begin(zend_execute_data *ex,
+                                          uint8_t op,
+                                          uint32_t sql_arg_num,
+                                          bool require_mysqli_arg1)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (op != INSPECTOR_QUERY_OP_EXECUTE_QUERY &&
+        UNEXPECTED(inspector_is_direct_child_of_execute_query(ex))) {
+        return;
+    }
+    zend_object *db_obj = NULL;
+    if (require_mysqli_arg1) {
+        db_obj = inspector_extract_obj_arg_at(ex, 1, "mysqli");
+        if (db_obj == NULL) {
+            return;
+        }
+    } else if (Z_TYPE(ex->This) == IS_OBJECT) {
+        db_obj = Z_OBJ(ex->This);
+    } else {
+        return;
+    }
+    /* Clear only an already-drained previous batch; preserve an active batch with unread
+     * results so an intervening 2014/TypeError call cannot erase its late-error tracking. */
+    inspector_mysqli_multi_clear_if_drained(db_obj);
+
+    /* MYSQLI_ASYNC + reap_async_query are deferred to a later checkpoint. */
+    if (op == INSPECTOR_QUERY_OP_QUERY && inspector_is_mysqli_async_mode(ex, sql_arg_num + 1)) {
+        return;
+    }
+
+    const char *sql = NULL;
+    size_t sql_len = 0;
+    bool deferred_sql = false;
+    if (!inspector_extract_string_arg_at(ex, sql_arg_num, &sql, &sql_len, NULL)) {
+        if (!inspector_has_deferred_sql_arg(ex, sql_arg_num)) {
+            return;
+        }
+        sql = NULL;
+        sql_len = 0;
+        deferred_sql = true;
+    } else if (sql_len == 0) {
+        return;
+    }
+
+    const char *origin_file = NULL;
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    if (!inspector_mysqli_direct_push(ex, db_obj, op, sql_arg_num, deferred_sql)) {
+        inspector_bridge_record_dropped_query();
+        return;
+    }
+    inspector_bridge_pdo_query_begin((uintptr_t)ex,
+                                     op,
+                                     sql,
+                                     sql_len,
+                                     0,
+                                     origin_file,
+                                     origin_file_len,
+                                     origin_line,
+                                     func_buf,
+                                     func_len,
+                                     INSPECTOR_QUERY_FLAG_MYSQLI,
+                                     deferred_sql);
+}
+
+static void inspector_on_mysqli_direct_end(zend_execute_data *ex, zval *retval)
+{
+    inspector_mysqli_direct_frame_t frame;
+    const bool have_frame = inspector_mysqli_direct_pop(ex, &frame);
+
+    bool is_error = (EG(exception) != NULL);
+    if (!is_error && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_FALSE) {
+            is_error = true;
+        }
+    }
+
+    bool cancel = false;
+    const char *resolved_sql = NULL;
+    size_t resolved_sql_len = 0;
+    if (have_frame) {
+        if (frame.op == INSPECTOR_QUERY_OP_QUERY &&
+            inspector_is_mysqli_async_mode(ex, frame.sql_arg_num + 1)) {
+            cancel = true;
+        } else if (frame.deferred_sql) {
+            inspector_extract_string_arg_at(
+                ex, frame.sql_arg_num, &resolved_sql, &resolved_sql_len, NULL);
+        }
+    }
+
+    const int64_t q_idx = inspector_bridge_pdo_query_end(
+        (uintptr_t)ex, is_error, resolved_sql, resolved_sql_len, cancel);
+
+    if (have_frame && frame.db_obj != NULL && !cancel && !is_error) {
+        if (frame.op == INSPECTOR_QUERY_OP_MULTI_QUERY && q_idx >= 0) {
+            (void)inspector_mysqli_multi_set(frame.db_obj, (uint32_t)q_idx);
+        } else {
+            inspector_mysqli_multi_del(frame.db_obj);
+        }
+    }
+
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_mysqli_oop_query_begin(zend_execute_data *ex)
+{
+    inspector_mysqli_direct_begin(ex, INSPECTOR_QUERY_OP_QUERY, 1, false);
+}
+
+static void inspector_on_mysqli_proc_query_begin(zend_execute_data *ex)
+{
+    inspector_mysqli_direct_begin(ex, INSPECTOR_QUERY_OP_QUERY, 2, true);
+}
+
+static void inspector_on_mysqli_oop_real_query_begin(zend_execute_data *ex)
+{
+    inspector_mysqli_direct_begin(ex, INSPECTOR_QUERY_OP_REAL_QUERY, 1, false);
+}
+
+static void inspector_on_mysqli_proc_real_query_begin(zend_execute_data *ex)
+{
+    inspector_mysqli_direct_begin(ex, INSPECTOR_QUERY_OP_REAL_QUERY, 2, true);
+}
+
+static void inspector_on_mysqli_oop_execute_query_begin(zend_execute_data *ex)
+{
+    inspector_mysqli_direct_begin(ex, INSPECTOR_QUERY_OP_EXECUTE_QUERY, 1, false);
+}
+
+static void inspector_on_mysqli_proc_execute_query_begin(zend_execute_data *ex)
+{
+    inspector_mysqli_direct_begin(ex, INSPECTOR_QUERY_OP_EXECUTE_QUERY, 2, true);
+}
+
+static void inspector_on_mysqli_oop_multi_query_begin(zend_execute_data *ex)
+{
+    inspector_mysqli_direct_begin(ex, INSPECTOR_QUERY_OP_MULTI_QUERY, 1, false);
+}
+
+static void inspector_on_mysqli_proc_multi_query_begin(zend_execute_data *ex)
+{
+    inspector_mysqli_direct_begin(ex, INSPECTOR_QUERY_OP_MULTI_QUERY, 2, true);
+}
+
+static bool inspector_mysqli_prepare_push(zend_execute_data *ex,
+                                          zend_string *sql,
+                                          zend_object *db_obj,
+                                          zend_object *stmt_obj,
+                                          uint32_t sql_arg_num,
+                                          bool deferred_sql)
+{
+    if (g_mysqli_prep_depth == g_mysqli_prep_cap) {
+        const size_t new_cap = (g_mysqli_prep_cap == 0) ? 32 : g_mysqli_prep_cap * 2;
+        inspector_mysqli_prep_frame_t *next = (inspector_mysqli_prep_frame_t *)realloc(
+            g_mysqli_prep_frames, new_cap * sizeof(inspector_mysqli_prep_frame_t));
+        if (next == NULL) {
+            if (stmt_obj != NULL) {
+                inspector_mysqli_stmt_del_sql(stmt_obj);
+            }
+            inspector_bridge_record_dropped_query();
+            return false;
+        }
+        g_mysqli_prep_frames = next;
+        g_mysqli_prep_cap = new_cap;
+    }
+    g_mysqli_prep_frames[g_mysqli_prep_depth].ex = ex;
+    g_mysqli_prep_frames[g_mysqli_prep_depth].sql = (sql != NULL) ? zend_string_copy(sql) : NULL;
+    g_mysqli_prep_frames[g_mysqli_prep_depth].db_obj = db_obj;
+    g_mysqli_prep_frames[g_mysqli_prep_depth].stmt_obj = stmt_obj;
+    g_mysqli_prep_frames[g_mysqli_prep_depth].sql_arg_num = sql_arg_num;
+    g_mysqli_prep_frames[g_mysqli_prep_depth].deferred_sql = deferred_sql;
+    ++g_mysqli_prep_depth;
+    inspector_bridge_pdo_prepare_begin((uintptr_t)ex,
+                                       sql ? ZSTR_VAL(sql) : NULL,
+                                       sql ? ZSTR_LEN(sql) : 0,
+                                       INSPECTOR_QUERY_FLAG_MYSQLI,
+                                       deferred_sql);
+    return true;
+}
+
+static bool inspector_mysqli_prepare_pop(const zend_execute_data *ex,
+                                         inspector_mysqli_prep_frame_t *out)
+{
+    for (size_t i = g_mysqli_prep_depth; i > 0; --i) {
+        const size_t idx = i - 1;
+        if (g_mysqli_prep_frames[idx].ex == ex) {
+            *out = g_mysqli_prep_frames[idx];
+            g_mysqli_prep_frames[idx] = g_mysqli_prep_frames[g_mysqli_prep_depth - 1];
+            --g_mysqli_prep_depth;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void inspector_mysqli_prepare_begin_common(zend_execute_data *ex,
+                                                  zend_object *db_obj,
+                                                  zend_object *stmt_obj,
+                                                  uint32_t sql_arg_num)
+{
+    zend_string *sql = NULL;
+    if (inspector_extract_string_arg_at(ex, sql_arg_num, NULL, NULL, &sql)) {
+        if (ZSTR_LEN(sql) > 0) {
+            (void)inspector_mysqli_prepare_push(ex, sql, db_obj, stmt_obj, sql_arg_num, false);
+        }
+    } else if (inspector_has_deferred_sql_arg(ex, sql_arg_num)) {
+        (void)inspector_mysqli_prepare_push(ex, NULL, db_obj, stmt_obj, sql_arg_num, true);
+    }
+}
+
+static void inspector_on_mysqli_oop_prepare_begin(zend_execute_data *ex)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (UNEXPECTED(inspector_is_direct_child_of_execute_query(ex)) || Z_TYPE(ex->This) != IS_OBJECT) {
+        return;
+    }
+    zend_object *db_obj = Z_OBJ(ex->This);
+    inspector_mysqli_multi_clear_if_drained(db_obj);
+    inspector_mysqli_prepare_begin_common(ex, db_obj, NULL, 1);
+}
+
+static void inspector_on_mysqli_proc_prepare_begin(zend_execute_data *ex)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (UNEXPECTED(inspector_is_direct_child_of_execute_query(ex))) {
+        return;
+    }
+    zend_object *db_obj = inspector_extract_obj_arg_at(ex, 1, "mysqli");
+    if (db_obj == NULL) {
+        return;
+    }
+    inspector_mysqli_multi_clear_if_drained(db_obj);
+    inspector_mysqli_prepare_begin_common(ex, db_obj, NULL, 2);
+}
+
+static void inspector_on_mysqli_oop_stmt_prepare_begin(zend_execute_data *ex)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (UNEXPECTED(inspector_is_direct_child_of_execute_query(ex)) || Z_TYPE(ex->This) != IS_OBJECT) {
+        return;
+    }
+    inspector_mysqli_prepare_begin_common(ex, NULL, Z_OBJ(ex->This), 1);
+}
+
+static void inspector_on_mysqli_proc_stmt_prepare_begin(zend_execute_data *ex)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (UNEXPECTED(inspector_is_direct_child_of_execute_query(ex))) {
+        return;
+    }
+    zend_object *stmt_obj = inspector_extract_obj_arg_at(ex, 1, "mysqli_stmt");
+    if (stmt_obj == NULL) {
+        return;
+    }
+    inspector_mysqli_prepare_begin_common(ex, NULL, stmt_obj, 2);
+}
+
+static void inspector_on_mysqli_stmt_construct_begin(zend_execute_data *ex)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (UNEXPECTED(inspector_is_direct_child_of_execute_query(ex)) || Z_TYPE(ex->This) != IS_OBJECT) {
+        return;
+    }
+    zend_object *db_obj = inspector_extract_obj_arg_at(ex, 1, "mysqli");
+    if (db_obj != NULL) {
+        inspector_mysqli_multi_clear_if_drained(db_obj);
+    }
+    inspector_mysqli_prepare_begin_common(ex, db_obj, Z_OBJ(ex->This), 2);
+}
+
+static void inspector_mysqli_prepare_end_common(zend_execute_data *ex,
+                                                zval *retval,
+                                                bool check_stmt_errno)
+{
+    inspector_mysqli_prep_frame_t frame;
+    const bool had_prep = inspector_mysqli_prepare_pop(ex, &frame);
+
+    if (had_prep) {
+        zend_string *sql = frame.sql;
+        zend_object *stmt_obj = frame.stmt_obj;
+
+        if (frame.deferred_sql && sql == NULL) {
+            zend_string *coerced = NULL;
+            if (inspector_extract_string_arg_at(ex, frame.sql_arg_num, NULL, NULL, &coerced) &&
+                ZSTR_LEN(coerced) > 0) {
+                sql = zend_string_copy(coerced);
+            }
+        }
+
+        bool is_error = (EG(exception) != NULL);
+        zend_object *target_stmt = stmt_obj;
+
+        if (!is_error && retval != NULL) {
+            zval *rv = retval;
+            ZVAL_DEREF(rv);
+            if (Z_TYPE_P(rv) == IS_FALSE) {
+                is_error = true;
+            } else if (target_stmt == NULL && Z_TYPE_P(rv) == IS_OBJECT &&
+                       inspector_is_class_or_subclass(Z_OBJCE_P(rv), "mysqli_stmt")) {
+                target_stmt = Z_OBJ_P(rv);
+            }
+        }
+
+        if (!is_error && check_stmt_errno && target_stmt != NULL) {
+            zval err_rv;
+            ZVAL_UNDEF(&err_rv);
+            zend_object *saved_ex = EG(exception);
+            EG(exception) = NULL;
+            const bool prev_probe = g_in_internal_probe;
+            g_in_internal_probe = true;
+            zval *errno_val =
+                zend_read_property(target_stmt->ce, target_stmt, "errno", sizeof("errno") - 1, 1, &err_rv);
+            g_in_internal_probe = prev_probe;
+            if (EG(exception) != NULL) {
+                zend_clear_exception();
+                is_error = true;
+            } else if (errno_val != NULL) {
+                zval *deref = errno_val;
+                ZVAL_DEREF(deref);
+                if (Z_TYPE_P(deref) == IS_LONG && Z_LVAL_P(deref) != 0) {
+                    is_error = true;
+                }
+            }
+            EG(exception) = saved_ex;
+            if (Z_TYPE(err_rv) != IS_UNDEF) {
+                zval_ptr_dtor(&err_rv);
+            }
+        }
+
+        if (!is_error) {
+            if (frame.db_obj != NULL) {
+                inspector_mysqli_multi_del(frame.db_obj);
+            }
+            if (target_stmt != NULL) {
+                if (sql != NULL) {
+                    inspector_mysqli_stmt_set_sql(target_stmt, sql);
+                } else {
+                    /* Prepare succeeded without recoverable coerced SQL: invalidate any stale
+                     * mapping so subsequent execute() never logs the previous SQL template. */
+                    inspector_mysqli_stmt_del_sql(target_stmt);
+                    inspector_bridge_record_dropped_query();
+                }
+            }
+        } else if (stmt_obj != NULL && (!frame.deferred_sql || sql != NULL)) {
+            inspector_mysqli_stmt_del_sql(stmt_obj);
+        }
+
+        const char *origin_file = NULL;
+        size_t origin_file_len = 0;
+        uint32_t origin_line = 0;
+        char func_buf[256];
+        size_t func_len = 0;
+        if (UNEXPECTED(is_error)) {
+            inspector_resolve_origin(
+                ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+        }
+
+        inspector_bridge_pdo_prepare_end((uintptr_t)ex,
+                                         0,
+                                         is_error,
+                                         origin_file,
+                                         origin_file_len,
+                                         origin_line,
+                                         func_buf,
+                                         func_len,
+                                         sql ? ZSTR_VAL(sql) : NULL,
+                                         sql ? ZSTR_LEN(sql) : 0);
+        if (sql != NULL) {
+            zend_string_release(sql);
+        }
+    }
+
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_mysqli_prepare_end(zend_execute_data *ex, zval *retval)
+{
+    inspector_mysqli_prepare_end_common(ex, retval, false);
+}
+
+static void inspector_on_mysqli_stmt_construct_end(zend_execute_data *ex, zval *retval)
+{
+    inspector_mysqli_prepare_end_common(ex, retval, true);
+}
+
+static void inspector_mysqli_stmt_execute_begin_common(zend_execute_data *ex,
+                                                       zend_object *stmt_obj)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (UNEXPECTED(inspector_is_direct_child_of_execute_query(ex)) || stmt_obj == NULL) {
+        return;
+    }
+
+    zend_string *sql = inspector_mysqli_stmt_get_sql(stmt_obj);
+    if (sql == NULL) {
+        return;
+    }
+
+    const char *origin_file = NULL;
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    inspector_bridge_pdo_query_begin((uintptr_t)ex,
+                                     INSPECTOR_QUERY_OP_EXECUTE,
+                                     ZSTR_VAL(sql),
+                                     ZSTR_LEN(sql),
+                                     0,
+                                     origin_file,
+                                     origin_file_len,
+                                     origin_line,
+                                     func_buf,
+                                     func_len,
+                                     INSPECTOR_QUERY_FLAG_MYSQLI,
+                                     false);
+}
+
+static void inspector_on_mysqli_oop_stmt_execute_begin(zend_execute_data *ex)
+{
+    zend_object *stmt_obj = (Z_TYPE(ex->This) == IS_OBJECT) ? Z_OBJ(ex->This) : NULL;
+    inspector_mysqli_stmt_execute_begin_common(ex, stmt_obj);
+}
+
+static void inspector_on_mysqli_proc_stmt_execute_begin(zend_execute_data *ex)
+{
+    zend_object *stmt_obj = inspector_extract_obj_arg_at(ex, 1, "mysqli_stmt");
+    inspector_mysqli_stmt_execute_begin_common(ex, stmt_obj);
+}
+
+static void inspector_mysqli_next_res_push(zend_execute_data *ex,
+                                           zend_object *db_obj,
+                                           uint32_t batch_id,
+                                           uint32_t query_idx,
+                                           bool had_more_results)
+{
+    if (g_mysqli_next_res_depth == g_mysqli_next_res_cap) {
+        const size_t new_cap = (g_mysqli_next_res_cap == 0) ? 16 : g_mysqli_next_res_cap * 2;
+        inspector_mysqli_next_res_frame_t *next = (inspector_mysqli_next_res_frame_t *)realloc(
+            g_mysqli_next_res_frames, new_cap * sizeof(inspector_mysqli_next_res_frame_t));
+        if (next == NULL) {
+            return;
+        }
+        g_mysqli_next_res_frames = next;
+        g_mysqli_next_res_cap = new_cap;
+    }
+    g_mysqli_next_res_frames[g_mysqli_next_res_depth].ex = ex;
+    g_mysqli_next_res_frames[g_mysqli_next_res_depth].db_obj = db_obj;
+    g_mysqli_next_res_frames[g_mysqli_next_res_depth].batch_id = batch_id;
+    g_mysqli_next_res_frames[g_mysqli_next_res_depth].query_idx = query_idx;
+    g_mysqli_next_res_frames[g_mysqli_next_res_depth].had_more_results = had_more_results;
+    ++g_mysqli_next_res_depth;
+}
+
+static bool inspector_mysqli_next_res_pop(const zend_execute_data *ex,
+                                          inspector_mysqli_next_res_frame_t *out)
+{
+    for (size_t i = g_mysqli_next_res_depth; i > 0; --i) {
+        const size_t idx = i - 1;
+        if (g_mysqli_next_res_frames[idx].ex == ex) {
+            *out = g_mysqli_next_res_frames[idx];
+            g_mysqli_next_res_frames[idx] =
+                g_mysqli_next_res_frames[g_mysqli_next_res_depth - 1];
+            --g_mysqli_next_res_depth;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void inspector_mysqli_next_result_begin_common(zend_execute_data *ex, zend_object *db_obj)
+{
+    if (UNEXPECTED(g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    uint32_t batch_id = 0;
+    uint32_t query_idx = 0;
+    if (db_obj != NULL && inspector_mysqli_multi_get(db_obj, &batch_id, &query_idx)) {
+        const bool had_more = inspector_mysqli_probe_more_results(db_obj, NULL);
+        inspector_mysqli_next_res_push(ex, db_obj, batch_id, query_idx, had_more);
+    }
+}
+
+static void inspector_on_mysqli_oop_next_result_begin(zend_execute_data *ex)
+{
+    zend_object *db_obj = (Z_TYPE(ex->This) == IS_OBJECT) ? Z_OBJ(ex->This) : NULL;
+    inspector_mysqli_next_result_begin_common(ex, db_obj);
+}
+
+static void inspector_on_mysqli_proc_next_result_begin(zend_execute_data *ex)
+{
+    zend_object *db_obj = inspector_extract_obj_arg_at(ex, 1, "mysqli");
+    inspector_mysqli_next_result_begin_common(ex, db_obj);
+}
+
+static void inspector_mysqli_next_result_end_common(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) {
+        return;
+    }
+    inspector_mysqli_next_res_frame_t frame;
+    if (inspector_mysqli_next_res_pop(ex, &frame)) {
+        bool returned_false = false;
+        if (retval != NULL) {
+            zval *rv = retval;
+            ZVAL_DEREF(rv);
+            returned_false = (Z_TYPE_P(rv) == IS_FALSE);
+        }
+        const bool threw = (EG(exception) != NULL);
+
+        if (threw || returned_false) {
+            bool is_late_error = false;
+            if (frame.had_more_results) {
+                /* SERVER_MORE_RESULTS_EXISTS was true at begin: returning false or throwing
+                 * means advancing to the next statement failed (even if an error handler
+                 * subsequently ran another query on $db and reset $db->errno to 0). */
+                is_late_error = true;
+            } else if (frame.db_obj != NULL) {
+                zval err_rv;
+                ZVAL_UNDEF(&err_rv);
+                zend_object *saved_ex = EG(exception);
+                EG(exception) = NULL;
+                const bool prev_probe = g_in_internal_probe;
+                g_in_internal_probe = true;
+                zval *errno_val = zend_read_property(
+                    frame.db_obj->ce, frame.db_obj, "errno", sizeof("errno") - 1, 1, &err_rv);
+                g_in_internal_probe = prev_probe;
+                if (EG(exception) != NULL) {
+                    zend_clear_exception();
+                } else if (errno_val != NULL) {
+                    zval *deref = errno_val;
+                    ZVAL_DEREF(deref);
+                    if (Z_TYPE_P(deref) == IS_LONG && Z_LVAL_P(deref) != 0) {
+                        is_late_error = true;
+                    }
+                }
+                EG(exception) = saved_ex;
+                if (Z_TYPE(err_rv) != IS_UNDEF) {
+                    zval_ptr_dtor(&err_rv);
+                }
+            }
+
+            if (is_late_error) {
+                inspector_bridge_mark_query_error(frame.query_idx);
+            }
+            /* Only remove the connection's batch link if it still belongs to this batch;
+             * an error handler may have already opened a new batch B on the same $db. */
+            inspector_mysqli_multi_del_if_batch(frame.db_obj, frame.batch_id);
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_mysqli_oop_next_result_end(zend_execute_data *ex, zval *retval)
+{
+    inspector_mysqli_next_result_end_common(ex, retval);
+}
+
+static void inspector_on_mysqli_proc_next_result_end(zend_execute_data *ex, zval *retval)
+{
+    inspector_mysqli_next_result_end_common(ex, retval);
+}
+
+static void inspector_on_mysqli_oop_close_end(zend_execute_data *ex, zval *retval)
+{
+    if (EG(exception) == NULL && Z_TYPE(ex->This) == IS_OBJECT && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_TRUE) {
+            inspector_mysqli_multi_del(Z_OBJ(ex->This));
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_mysqli_proc_close_end(zend_execute_data *ex, zval *retval)
+{
+    if (EG(exception) == NULL && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_TRUE) {
+            zend_object *db_obj = inspector_extract_obj_arg_at(ex, 1, "mysqli");
+            if (db_obj != NULL) {
+                inspector_mysqli_multi_del(db_obj);
+            }
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_mysqli_stmt_close_begin(zend_execute_data *ex)
+{
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_mysqli_oop_stmt_close_end(zend_execute_data *ex, zval *retval)
+{
+    if (EG(exception) == NULL && Z_TYPE(ex->This) == IS_OBJECT && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_TRUE) {
+            inspector_mysqli_stmt_del_sql(Z_OBJ(ex->This));
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_mysqli_proc_stmt_close_end(zend_execute_data *ex, zval *retval)
+{
+    if (EG(exception) == NULL && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_TRUE) {
+            zend_object *stmt_obj = inspector_extract_obj_arg_at(ex, 1, "mysqli_stmt");
+            if (stmt_obj != NULL) {
+                inspector_mysqli_stmt_del_sql(stmt_obj);
+            }
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
@@ -1721,10 +2842,118 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
                 handlers.end = inspector_pdo_query_end_common;
                 return handlers;
             }
+        } else if (zend_string_equals_literal_ci(func->common.scope->name, "mysqli")) {
+            if (zend_string_equals_literal_ci(func->common.function_name, "query")) {
+                handlers.begin = inspector_on_mysqli_oop_query_begin;
+                handlers.end = inspector_on_mysqli_direct_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "real_query")) {
+                handlers.begin = inspector_on_mysqli_oop_real_query_begin;
+                handlers.end = inspector_on_mysqli_direct_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "execute_query")) {
+                handlers.begin = inspector_on_mysqli_oop_execute_query_begin;
+                handlers.end = inspector_on_mysqli_direct_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "multi_query")) {
+                handlers.begin = inspector_on_mysqli_oop_multi_query_begin;
+                handlers.end = inspector_on_mysqli_direct_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "next_result")) {
+                handlers.begin = inspector_on_mysqli_oop_next_result_begin;
+                handlers.end = inspector_on_mysqli_oop_next_result_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "close")) {
+                handlers.begin = inspector_on_mysqli_stmt_close_begin;
+                handlers.end = inspector_on_mysqli_oop_close_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "prepare")) {
+                handlers.begin = inspector_on_mysqli_oop_prepare_begin;
+                handlers.end = inspector_on_mysqli_prepare_end;
+                return handlers;
+            }
+        } else if (zend_string_equals_literal_ci(func->common.scope->name, "mysqli_stmt")) {
+            if (zend_string_equals_literal_ci(func->common.function_name, "__construct")) {
+                handlers.begin = inspector_on_mysqli_stmt_construct_begin;
+                handlers.end = inspector_on_mysqli_stmt_construct_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "prepare")) {
+                handlers.begin = inspector_on_mysqli_oop_stmt_prepare_begin;
+                handlers.end = inspector_on_mysqli_prepare_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "execute")) {
+                handlers.begin = inspector_on_mysqli_oop_stmt_execute_begin;
+                handlers.end = inspector_pdo_query_end_common;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "close")) {
+                handlers.begin = inspector_on_mysqli_stmt_close_begin;
+                handlers.end = inspector_on_mysqli_oop_stmt_close_end;
+                return handlers;
+            }
         }
     }
 
     if (func->type == ZEND_INTERNAL_FUNCTION && func->common.scope == NULL) {
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_query")) {
+            handlers.begin = inspector_on_mysqli_proc_query_begin;
+            handlers.end = inspector_on_mysqli_direct_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_real_query")) {
+            handlers.begin = inspector_on_mysqli_proc_real_query_begin;
+            handlers.end = inspector_on_mysqli_direct_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_execute_query")) {
+            handlers.begin = inspector_on_mysqli_proc_execute_query_begin;
+            handlers.end = inspector_on_mysqli_direct_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_multi_query")) {
+            handlers.begin = inspector_on_mysqli_proc_multi_query_begin;
+            handlers.end = inspector_on_mysqli_direct_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_next_result")) {
+            handlers.begin = inspector_on_mysqli_proc_next_result_begin;
+            handlers.end = inspector_on_mysqli_proc_next_result_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_close")) {
+            handlers.begin = inspector_on_mysqli_stmt_close_begin;
+            handlers.end = inspector_on_mysqli_proc_close_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_prepare")) {
+            handlers.begin = inspector_on_mysqli_proc_prepare_begin;
+            handlers.end = inspector_on_mysqli_prepare_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_stmt_prepare")) {
+            handlers.begin = inspector_on_mysqli_proc_stmt_prepare_begin;
+            handlers.end = inspector_on_mysqli_prepare_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_stmt_execute") ||
+            zend_string_equals_literal_ci(func->common.function_name, "mysqli_execute")) {
+            handlers.begin = inspector_on_mysqli_proc_stmt_execute_begin;
+            handlers.end = inspector_pdo_query_end_common;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "mysqli_stmt_close")) {
+            handlers.begin = inspector_on_mysqli_stmt_close_begin;
+            handlers.end = inspector_on_mysqli_proc_stmt_close_end;
+            return handlers;
+        }
         if (zend_string_equals_literal_ci(func->common.function_name, "curl_exec")) {
             handlers.begin = inspector_on_curl_exec_begin;
             handlers.end = inspector_on_curl_exec_end;
@@ -1939,7 +3168,8 @@ PHP_FUNCTION(inspector_queries)
         }
 
         zval item;
-        array_init_size(&item, 8);
+        array_init_size(&item, 9);
+        add_assoc_string(&item, "driver", inspector_query_driver_to_str(q.flags));
         add_assoc_string(&item, "op", inspector_query_op_to_str(q.op));
         add_assoc_string(&item, "sql", q.sql ? q.sql : "");
         add_assoc_string(&item, "origin_file", q.origin_file ? q.origin_file : "");
@@ -1947,7 +3177,7 @@ PHP_FUNCTION(inspector_queries)
         add_assoc_string(&item, "origin_func", q.origin_func ? q.origin_func : "");
         add_assoc_long(&item, "start_ns", (zend_long)q.start_ns);
         add_assoc_long(&item, "duration_ns", (zend_long)q.duration_ns);
-        add_assoc_bool(&item, "error", (q.flags & 1U) != 0);
+        add_assoc_bool(&item, "error", (q.flags & INSPECTOR_QUERY_FLAG_ERROR) != 0);
         add_next_index_zval(return_value, &item);
     }
 }
@@ -2115,6 +3345,7 @@ PHP_MINIT_FUNCTION(inspector)
 
 PHP_MSHUTDOWN_FUNCTION(inspector)
 {
+    inspector_free_mysqli_frame_buffers();
     inspector_bridge_shutdown();
     g_observer_registered = false;
     UNREGISTER_INI_ENTRIES();
@@ -2135,10 +3366,16 @@ PHP_RINIT_FUNCTION(inspector)
     g_curl_multi_cb_err_marked = false;
     g_curl_cb_depth = 0;
     g_next_mh_id = 1;
+    g_next_mysqli_batch_id = 1;
     inspector_clear_seen_curl_handles();
     inspector_clear_multi_pending();
     inspector_clear_multi_handles();
     inspector_clear_vendor_curl_cbs();
+    inspector_clear_mysqli_direct_stack();
+    inspector_clear_mysqli_prep_stack();
+    inspector_clear_mysqli_next_res_stack();
+    inspector_clear_mysqli_stmts();
+    inspector_clear_mysqli_multi_batches();
     if (INSPECTOR_G(enabled)) {
         zend_hash_init(&g_seen_curl_handles, 16, NULL, NULL, 0);
         g_seen_curl_handles_init = true;
@@ -2148,6 +3385,10 @@ PHP_RINIT_FUNCTION(inspector)
         g_multi_handles_init = true;
         zend_hash_init(&g_vendor_curl_cbs, 8, NULL, NULL, 0);
         g_vendor_curl_cbs_init = true;
+        zend_hash_init(&g_mysqli_stmts, 16, NULL, ZVAL_PTR_DTOR, 0);
+        g_mysqli_stmts_init = true;
+        zend_hash_init(&g_mysqli_multi_batches, 8, NULL, NULL, 0);
+        g_mysqli_multi_batches_init = true;
     }
     /* Reconcile effective memory capture per request so FPM pool php_admin_value
      * overrides and USE_ZEND_ALLOC=0 stay consistent across Runtime, Fiber, and fcall hooks. */
@@ -2170,6 +3411,11 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
     g_curl_multi_exec_fn = NULL;
     g_curl_multi_cb_err_marked = false;
     g_curl_cb_depth = 0;
+    inspector_clear_mysqli_direct_stack();
+    inspector_clear_mysqli_prep_stack();
+    inspector_clear_mysqli_next_res_stack();
+    inspector_clear_mysqli_stmts();
+    inspector_clear_mysqli_multi_batches();
     inspector_clear_multi_pending();
     inspector_clear_multi_handles();
     inspector_clear_vendor_curl_cbs();

@@ -27,6 +27,15 @@ enum {
     INSPECTOR_QUERY_OP_EXEC = 1,
     INSPECTOR_QUERY_OP_EXECUTE = 2,
     INSPECTOR_QUERY_OP_PREPARE = 3,
+    INSPECTOR_QUERY_OP_REAL_QUERY = 4,
+    INSPECTOR_QUERY_OP_EXECUTE_QUERY = 5,
+    INSPECTOR_QUERY_OP_MULTI_QUERY = 6,
+};
+
+enum {
+    INSPECTOR_QUERY_FLAG_NONE = 0,
+    INSPECTOR_QUERY_FLAG_ERROR = 1U << 0,
+    INSPECTOR_QUERY_FLAG_MYSQLI = 1U << 1,
 };
 
 typedef struct inspector_stats_t {
@@ -133,6 +142,7 @@ uint8_t inspector_mode_from_str(const char *mode);
 const char *inspector_mode_to_str(uint8_t mode);
 const char *inspector_event_type_to_str(uint8_t type);
 const char *inspector_query_op_to_str(uint8_t op);
+const char *inspector_query_driver_to_str(uint8_t flags);
 
 bool inspector_bridge_init(uint32_t buffer_capacity, bool memory_enabled);
 void inspector_bridge_shutdown(void);
@@ -169,7 +179,11 @@ void inspector_bridge_fiber_switch_mem(uintptr_t from_ctx, uintptr_t to_ctx, int
 void inspector_bridge_fiber_destroy(uintptr_t ctx);
 void inspector_bridge_mark_incomplete(void);
 
-void inspector_bridge_pdo_prepare_begin(uintptr_t frame_ptr, const char *sql, size_t sql_len);
+void inspector_bridge_pdo_prepare_begin(uintptr_t frame_ptr,
+                                        const char *sql,
+                                        size_t sql_len,
+                                        uint8_t driver_flags,
+                                        bool defer_sql);
 void inspector_bridge_pdo_prepare_end(uintptr_t frame_ptr,
                                       uint32_t stmt_obj_handle,
                                       bool is_error,
@@ -177,7 +191,9 @@ void inspector_bridge_pdo_prepare_end(uintptr_t frame_ptr,
                                       size_t origin_file_len,
                                       uint32_t origin_line,
                                       const char *origin_func,
-                                      size_t origin_func_len);
+                                      size_t origin_func_len,
+                                      const char *resolved_sql,
+                                      size_t resolved_sql_len);
 void inspector_bridge_pdo_query_begin(uintptr_t frame_ptr,
                                       uint8_t op,
                                       const char *sql,
@@ -187,8 +203,16 @@ void inspector_bridge_pdo_query_begin(uintptr_t frame_ptr,
                                       size_t origin_file_len,
                                       uint32_t origin_line,
                                       const char *origin_func,
-                                      size_t origin_func_len);
-void inspector_bridge_pdo_query_end(uintptr_t frame_ptr, bool is_error);
+                                      size_t origin_func_len,
+                                      uint8_t driver_flags,
+                                      bool defer_sql);
+int64_t inspector_bridge_pdo_query_end(uintptr_t frame_ptr,
+                                       bool is_error,
+                                       const char *resolved_sql,
+                                       size_t resolved_sql_len,
+                                       bool cancel);
+void inspector_bridge_mark_query_error(uint32_t query_idx);
+void inspector_bridge_record_dropped_query(void);
 
 void inspector_bridge_curl_exec_begin(uintptr_t frame_ptr,
                                       uint32_t handle_id,
