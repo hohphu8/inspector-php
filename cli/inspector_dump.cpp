@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "inspector/analyzer.hpp"
 #include "inspector/compare.hpp"
@@ -37,6 +39,32 @@ const char* mode_str(uint8_t mode) noexcept {
     return (mode == 1) ? "deep" : "always_on";
 }
 
+uint64_t abs_i64(int64_t v) noexcept {
+    if (v == std::numeric_limits<int64_t>::min()) {
+        return static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL;
+    }
+    return static_cast<uint64_t>(v < 0 ? -v : v);
+}
+
+std::string format_signed_bytes(int64_t bytes) {
+    if (bytes == 0) {
+        return "0B";
+    }
+    const char sign = (bytes < 0) ? '-' : '+';
+    const double mag = static_cast<double>(abs_i64(bytes));
+    char buf[48];
+    if (mag >= 1024.0 * 1024.0 * 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%c%.2fGB", sign, mag / (1024.0 * 1024.0 * 1024.0));
+    } else if (mag >= 1024.0 * 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%c%.2fMB", sign, mag / (1024.0 * 1024.0));
+    } else if (mag >= 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%c%.1fKB", sign, mag / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%c%" PRIu64 "B", sign, abs_i64(bytes));
+    }
+    return std::string(buf);
+}
+
 const inspector::Symbol* find_symbol(const inspector::TraceData& data, uint32_t id) noexcept {
     if (id == 0 || id > data.symbols.size()) {
         return nullptr;
@@ -61,6 +89,16 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
     std::printf("PID:      %" PRIu32 "\n", data.header.pid);
     std::printf("Duration: %.3f ms (%" PRIu64 " ns)\n", duration_ms, data.header.duration_ns);
     std::printf("Peak mem: %.2f MiB (%" PRIu64 " bytes)\n", peak_mib, data.header.peak_memory_bytes);
+    if (analysis.has_total_net_memory) {
+        const std::string net_str = format_signed_bytes(analysis.total_net_memory_bytes);
+        std::printf("Net mem:  %s (%+" PRId64 " bytes, observer delta)\n",
+                    net_str.c_str(),
+                    analysis.total_net_memory_bytes);
+    } else if (analysis.has_memory) {
+        std::printf("Net mem:  partial (missing RequestEnd; per-span deltas observed)\n");
+    } else {
+        std::printf("Net mem:  N/A (memory capture disabled)\n");
+    }
     std::printf("Symbols:  %" PRIu32 "\n", data.header.symbol_count);
     std::printf("Calls:    %" PRIu64 " (events: %" PRIu32 ", dropped: %" PRIu64 ")\n",
                 analysis.total_calls,
@@ -209,11 +247,34 @@ void print_queries(const inspector::TraceData& data, const inspector::AnalysisRe
 
 void print_hotspots(const inspector::TraceData& data,
                     const inspector::AnalysisResult& analysis,
-                    size_t limit) {
+                    size_t limit,
+                    bool sort_mem = false) {
     const double total_ns =
         (data.header.duration_ns > 0) ? static_cast<double>(data.header.duration_ns) : 1.0;
 
-    std::printf("\n%-8s %-6s %-11s %-11s %-11s %-11s %-12s %-7s %s\n",
+    std::vector<const inspector::FunctionSummary*> rows;
+    rows.reserve(analysis.hotspots.size());
+    for (const auto& hs : analysis.hotspots) {
+        rows.push_back(&hs);
+    }
+    if (sort_mem && analysis.has_memory) {
+        std::sort(rows.begin(),
+                  rows.end(),
+                  [](const inspector::FunctionSummary* a, const inspector::FunctionSummary* b) {
+                      const uint64_t sa = abs_i64(a->self_memory_bytes);
+                      const uint64_t sb = abs_i64(b->self_memory_bytes);
+                      if (sa != sb) return sa > sb;
+                      const uint64_t na = abs_i64(a->net_memory_bytes);
+                      const uint64_t nb = abs_i64(b->net_memory_bytes);
+                      if (na != nb) return na > nb;
+                      if (a->observed_self_ns != b->observed_self_ns) {
+                          return a->observed_self_ns > b->observed_self_ns;
+                      }
+                      return a->symbol_id < b->symbol_id;
+                  });
+    }
+
+    std::printf("\n%-8s %-6s %-11s %-11s %-11s %-11s %-12s %-7s %-11s %-11s %s\n",
                 "CALLS",
                 "REC",
                 "WALL(ms)",
@@ -222,13 +283,14 @@ void print_hotspots(const inspector::TraceData& data,
                 "UNOBS(ms)",
                 "OBS_SELF(ms)",
                 "SELF%",
+                "NET_MEM",
+                "SELF_MEM",
                 "SYMBOL");
 
-    const size_t count = (limit == 0) ? analysis.hotspots.size()
-                                      : std::min(limit, analysis.hotspots.size());
+    const size_t count = (limit == 0) ? rows.size() : std::min(limit, rows.size());
 
     for (size_t i = 0; i < count; ++i) {
-        const inspector::FunctionSummary& hs = analysis.hotspots[i];
+        const inspector::FunctionSummary& hs = *rows[i];
         const inspector::Symbol* sym = find_symbol(data, hs.symbol_id);
         const char* name = (sym != nullptr) ? sym->name.c_str() : "<unknown>";
 
@@ -238,8 +300,13 @@ void print_hotspots(const inspector::TraceData& data,
         const double unobs_ms = static_cast<double>(hs.unobserved_ns) / 1'000'000.0;
         const double self_ms = static_cast<double>(hs.observed_self_ns) / 1'000'000.0;
         const double self_pct = (static_cast<double>(hs.observed_self_ns) * 100.0) / total_ns;
+        const std::string net_mem_s =
+            analysis.has_memory ? format_signed_bytes(hs.net_memory_bytes) : std::string("N/A");
+        const std::string self_mem_s =
+            analysis.has_memory ? format_signed_bytes(hs.self_memory_bytes) : std::string("N/A");
 
-        std::printf("%-8" PRIu64 " %-6" PRIu64 " %-11.3f %-11.3f %-11.3f %-11.3f %-12.3f %-6.1f%% %s%s\n",
+        std::printf("%-8" PRIu64 " %-6" PRIu64
+                    " %-11.3f %-11.3f %-11.3f %-11.3f %-12.3f %-6.1f%% %-11s %-11s %s%s\n",
                     hs.call_count,
                     hs.recursive_calls,
                     wall_ms,
@@ -248,12 +315,17 @@ void print_hotspots(const inspector::TraceData& data,
                     unobs_ms,
                     self_ms,
                     self_pct,
+                    net_mem_s.c_str(),
+                    self_mem_s.c_str(),
                     name,
                     hs.incomplete ? " [incomplete]" : "");
     }
 
     if (data.header.mode == 0 && count > 0) {
         std::printf("\nNote: always_on mode filters internal and vendor calls; OBS_SELF includes filtered callees.\n");
+    }
+    if (analysis.has_memory && count > 0) {
+        std::printf("Note: NET_MEM/SELF_MEM are signed Zend memory deltas at observer FuncEnd (before local variable cleanup), not total allocated bytes.\n");
     }
 }
 
@@ -284,6 +356,11 @@ void print_tree_node(const inspector::TraceData& data,
     } else {
         std::printf("%s  wall=%.3fms self=%.3fms", name, wall_ms, self_ms);
     }
+    if (analysis.has_memory) {
+        const std::string net_m = format_signed_bytes(node.net_memory_bytes);
+        const std::string self_m = format_signed_bytes(node.self_memory_bytes);
+        std::printf(" net_mem=%s self_mem=%s", net_m.c_str(), self_m.c_str());
+    }
     if (node.fiber_id > 0) {
         std::printf(" [fiber=%" PRIu32 "]", node.fiber_id);
     }
@@ -305,26 +382,59 @@ void print_tree_node(const inspector::TraceData& data,
 }
 
 void print_events(const inspector::TraceData& data) {
-    std::printf("\n%-12s %-10s %-6s %-6s %s\n", "TIME(us)", "EVENT", "DEPTH", "FLAGS", "SYMBOL");
-    for (const inspector::Event& ev : data.events) {
+    const bool has_mem =
+        !data.memory_samples.empty() && data.memory_samples.size() == data.events.size();
+    if (has_mem) {
+        std::printf("\n%-12s %-10s %-6s %-6s %-14s %s\n",
+                    "TIME(us)",
+                    "EVENT",
+                    "DEPTH",
+                    "FLAGS",
+                    "MEM(B)",
+                    "SYMBOL");
+    } else {
+        std::printf("\n%-12s %-10s %-6s %-6s %s\n", "TIME(us)", "EVENT", "DEPTH", "FLAGS", "SYMBOL");
+    }
+    for (size_t i = 0; i < data.events.size(); ++i) {
+        const inspector::Event& ev = data.events[i];
         const double ts_us = static_cast<double>(ev.timestamp_ns) / 1'000.0;
         if (ev.type == inspector::EventType::FiberSwitch) {
-            std::printf("%-12.2f %-10s %-6u 0x%02x   fiber=%" PRIu32 "\n",
-                        ts_us,
-                        event_type_str(ev.type),
-                        static_cast<unsigned>(ev.depth),
-                        static_cast<unsigned>(ev.flags),
-                        ev.symbol_id);
+            if (has_mem) {
+                std::printf("%-12.2f %-10s %-6u 0x%02x   %-14" PRId64 " fiber=%" PRIu32 "\n",
+                            ts_us,
+                            event_type_str(ev.type),
+                            static_cast<unsigned>(ev.depth),
+                            static_cast<unsigned>(ev.flags),
+                            data.memory_samples[i],
+                            ev.symbol_id);
+            } else {
+                std::printf("%-12.2f %-10s %-6u 0x%02x   fiber=%" PRIu32 "\n",
+                            ts_us,
+                            event_type_str(ev.type),
+                            static_cast<unsigned>(ev.depth),
+                            static_cast<unsigned>(ev.flags),
+                            ev.symbol_id);
+            }
             continue;
         }
         const inspector::Symbol* sym = find_symbol(data, ev.symbol_id);
         const char* name = (sym != nullptr) ? sym->name.c_str() : "-";
-        std::printf("%-12.2f %-10s %-6u 0x%02x   %s\n",
-                    ts_us,
-                    event_type_str(ev.type),
-                    static_cast<unsigned>(ev.depth),
-                    static_cast<unsigned>(ev.flags),
-                    name);
+        if (has_mem) {
+            std::printf("%-12.2f %-10s %-6u 0x%02x   %-14" PRId64 " %s\n",
+                        ts_us,
+                        event_type_str(ev.type),
+                        static_cast<unsigned>(ev.depth),
+                        static_cast<unsigned>(ev.flags),
+                        data.memory_samples[i],
+                        name);
+        } else {
+            std::printf("%-12.2f %-10s %-6u 0x%02x   %s\n",
+                        ts_us,
+                        event_type_str(ev.type),
+                        static_cast<unsigned>(ev.depth),
+                        static_cast<unsigned>(ev.flags),
+                        name);
+        }
     }
 }
 
@@ -388,7 +498,7 @@ bool write_chrome_trace(const char* out_path,
                      "  {\"name\":\"%s\",\"cat\":\"php\",\"ph\":\"X\",\"ts\":%.3f,\"dur\":%.3f,"
                      "\"pid\":%" PRIu32 ",\"tid\":%" PRIu32
                      ",\"args\":{\"file\":\"%s\",\"line\":%" PRIu32
-                     ",\"active_us\":%.3f,\"suspended_us\":%.3f,\"self_us\":%.3f}}",
+                     ",\"active_us\":%.3f,\"suspended_us\":%.3f,\"self_us\":%.3f",
                      name.c_str(),
                      ts_us,
                      dur_us,
@@ -399,6 +509,13 @@ bool write_chrome_trace(const char* out_path,
                      static_cast<double>(node.active_ns) / 1'000.0,
                      static_cast<double>(node.suspended_ns) / 1'000.0,
                      static_cast<double>(node.observed_self_ns) / 1'000.0);
+        if (analysis.has_memory) {
+            std::fprintf(fp,
+                         ",\"net_mem_b\":%" PRId64 ",\"self_mem_b\":%" PRId64,
+                         node.net_memory_bytes,
+                         node.self_memory_bytes);
+        }
+        std::fprintf(fp, "}}");
     }
 
     if (!data.queries.empty()) {
@@ -534,10 +651,13 @@ void print_compare(const inspector::TraceData& base_data,
                     mode_str(cmp.target_mode));
     }
     std::printf("Duration: %.3f ms -> %.3f ms (%+.3f ms)\n", base_ms, target_ms, d_ms);
-    std::printf("Memory:   %+.2f MiB | Calls: %+" PRId64 " | SQL: %+" PRId64
+    std::printf("Memory:   %+.2f MiB (peak) | Net mem: %s | Calls: %+" PRId64 " | SQL: %+" PRId64
                 " (%+.3f ms) | Dup: %+" PRId64 " | Errors: %+" PRId64 " | N+1: %+" PRId64
                 " (fixed=%" PRIu32 ", new=%" PRIu32 ")\n",
                 d_mem_mb,
+                cmp.total_net_memory_comparable
+                    ? format_signed_bytes(cmp.delta_net_memory_bytes).c_str()
+                    : "N/A",
                 cmp.delta_total_calls,
                 cmp.delta_total_queries,
                 d_sql_ms,
@@ -561,33 +681,44 @@ void print_compare(const inspector::TraceData& base_data,
 
     if (!cmp.functions.empty()) {
         std::printf("\nFunction Diff (top 20 by |delta self|):\n");
-        std::printf("%-10s %11s %11s %12s %11s  %s\n",
+        std::printf("%-10s %11s %11s %12s %11s %11s %11s  %s\n",
                     "STATUS",
                     "BASE_SELF",
                     "TARG_SELF",
                     "DELTA_SELF",
                     "DELTA_CALLS",
+                    "D_SELF_MEM",
+                    "D_NET_MEM",
                     "SYMBOL");
         const size_t lim = std::min<size_t>(20, cmp.functions.size());
         for (size_t i = 0; i < lim; ++i) {
             const auto& f = cmp.functions[i];
+            const std::string d_smem =
+                f.has_memory ? format_signed_bytes(f.delta_self_memory_bytes) : std::string("N/A");
+            const std::string d_nmem =
+                f.has_memory ? format_signed_bytes(f.delta_net_memory_bytes) : std::string("N/A");
             if (!f.filename.empty()) {
-                std::printf("%-10s %9.3fms %9.3fms %+10.3fms %+11" PRId64 "  %s (%s:%" PRIu32 ")\n",
+                std::printf("%-10s %9.3fms %9.3fms %+10.3fms %+11" PRId64
+                            " %11s %11s  %s (%s:%" PRIu32 ")\n",
                             inspector::diff_status_str(f.status),
                             static_cast<double>(f.base_self_ns) / 1'000'000.0,
                             static_cast<double>(f.target_self_ns) / 1'000'000.0,
                             static_cast<double>(f.delta_self_ns) / 1'000'000.0,
                             f.delta_calls,
+                            d_smem.c_str(),
+                            d_nmem.c_str(),
                             f.name.c_str(),
                             f.filename.c_str(),
                             f.line);
             } else {
-                std::printf("%-10s %9.3fms %9.3fms %+10.3fms %+11" PRId64 "  %s\n",
+                std::printf("%-10s %9.3fms %9.3fms %+10.3fms %+11" PRId64 " %11s %11s  %s\n",
                             inspector::diff_status_str(f.status),
                             static_cast<double>(f.base_self_ns) / 1'000'000.0,
                             static_cast<double>(f.target_self_ns) / 1'000'000.0,
                             static_cast<double>(f.delta_self_ns) / 1'000'000.0,
                             f.delta_calls,
+                            d_smem.c_str(),
+                            d_nmem.c_str(),
                             f.name.c_str());
             }
         }
@@ -664,7 +795,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(
             stderr,
-            "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--queries] [--http] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
+            "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
             argv[0]);
         return 1;
     }
@@ -673,6 +804,7 @@ int main(int argc, char** argv) {
     bool show_summary = false;
     bool show_tree = false;
     bool show_hotspots = false;
+    bool sort_mem = false;
     bool show_queries = false;
     bool show_http = false;
     bool show_events = false;
@@ -686,6 +818,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--tree") {
             show_tree = true;
         } else if (arg == "--hotspots") {
+            show_hotspots = true;
+        } else if (arg == "--sort-mem") {
+            sort_mem = true;
             show_hotspots = true;
         } else if (arg == "--queries") {
             show_queries = true;
@@ -731,11 +866,11 @@ int main(int argc, char** argv) {
     if (show_summary) {
         print_summary(data, analysis);
         if (!show_hotspots && !analysis.hotspots.empty()) {
-            print_hotspots(data, analysis, 10);
+            print_hotspots(data, analysis, 10, sort_mem);
         }
     }
     if (show_hotspots) {
-        print_hotspots(data, analysis, 0);
+        print_hotspots(data, analysis, 0, sort_mem);
     }
     if (show_queries) {
         print_queries(data, analysis);

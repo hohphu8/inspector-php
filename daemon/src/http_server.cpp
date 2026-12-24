@@ -92,6 +92,14 @@ void append_json_double(std::string& out, double v) {
     }
 }
 
+void append_json_i64_or_null(std::string& out, bool present, int64_t v) {
+    if (!present) {
+        out.append("null");
+        return;
+    }
+    out.append(std::to_string(v));
+}
+
 std::string summary_to_json(const StoredTraceSummary& t) {
     std::string out;
     out.reserve(256 + t.method.size() + t.uri.size() + t.top_symbol.size());
@@ -103,6 +111,9 @@ std::string summary_to_json(const StoredTraceSummary& t) {
     append_json_string(out, mode_str(t.mode));
     out.append(",\"flags\":");
     out.append(std::to_string(static_cast<unsigned>(t.flags)));
+    out.append(",\"has_memory\":");
+    out.append((t.flags & static_cast<uint8_t>(inspector::TraceFlags::HasMemory)) != 0 ? "true"
+                                                                                       : "false");
     out.append(",\"method\":");
     append_json_string(out, t.method);
     out.append(",\"uri\":");
@@ -279,11 +290,11 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
 
     out.append(",\"analysis\":{");
     {
-        char buf[768];
+        char buf[1024];
         std::snprintf(buf,
                       sizeof(buf),
                       "\"balanced\":%s,\"incomplete\":%s,\"queries_truncated\":%s"
-                      ",\"http_truncated\":%s"
+                      ",\"http_truncated\":%s,\"has_memory\":%s,\"has_total_net_memory\":%s"
                       ",\"unclosed_frames\":%" PRIu32 ",\"mismatched_ends\":%" PRIu32
                       ",\"fiber_switches\":%" PRIu32 ",\"total_calls\":%" PRIu64
                       ",\"last_observed_ns\":%" PRIu64 ",\"unobserved_tail_ns\":%" PRIu64
@@ -299,6 +310,8 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       analysis.incomplete ? "true" : "false",
                       analysis.queries_truncated ? "true" : "false",
                       analysis.http_truncated ? "true" : "false",
+                      analysis.has_memory ? "true" : "false",
+                      analysis.has_total_net_memory ? "true" : "false",
                       analysis.unclosed_frames,
                       analysis.mismatched_ends,
                       analysis.fiber_switches,
@@ -319,6 +332,8 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       analysis.http_analysis.error_count,
                       analysis.http_analysis.repeated_groups);
         out.append(buf);
+        out.append(",\"total_net_memory_bytes\":");
+        append_json_i64_or_null(out, analysis.has_total_net_memory, analysis.total_net_memory_bytes);
     }
     out.append("},\"symbols\":{");
 
@@ -375,6 +390,14 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         out.append(std::to_string(hs.observed_self_ns));
         out.append(",\"max_wall_ns\":");
         out.append(std::to_string(hs.max_wall_ns));
+        out.append(",\"net_memory_bytes\":");
+        append_json_i64_or_null(out, analysis.has_memory, hs.net_memory_bytes);
+        out.append(",\"self_memory_bytes\":");
+        append_json_i64_or_null(out, analysis.has_memory, hs.self_memory_bytes);
+        out.append(",\"max_net_memory_bytes\":");
+        append_json_i64_or_null(out, analysis.has_memory, hs.max_net_memory_bytes);
+        out.append(",\"min_net_memory_bytes\":");
+        append_json_i64_or_null(out, analysis.has_memory, hs.min_net_memory_bytes);
         out.append(",\"incomplete\":");
         out.append(hs.incomplete ? "true" : "false");
         out.push_back('}');
@@ -394,7 +417,7 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         if (i > 0) {
             out.push_back(',');
         }
-        char buf[384];
+        char buf[512];
         std::snprintf(
             buf,
             sizeof(buf),
@@ -402,7 +425,7 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
             ",\"fiber_id\":%" PRIu32 ",\"depth\":%u,\"flags\":%u,\"recursive\":%s"
             ",\"unclosed\":%s,\"start_ns\":%" PRIu64 ",\"end_ns\":%" PRIu64
             ",\"wall_ns\":%" PRIu64 ",\"active_ns\":%" PRIu64 ",\"suspended_ns\":%" PRIu64
-            ",\"unobserved_ns\":%" PRIu64 ",\"observed_self_ns\":%" PRIu64 ",\"children\":[",
+            ",\"unobserved_ns\":%" PRIu64 ",\"observed_self_ns\":%" PRIu64,
             node.node_id,
             node.parent_id == inspector::kNoParent ? int64_t{-1}
                                                    : static_cast<int64_t>(node.parent_id),
@@ -420,6 +443,11 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
             node.unobserved_ns,
             node.observed_self_ns);
         out.append(buf);
+        out.append(",\"net_memory_bytes\":");
+        append_json_i64_or_null(out, analysis.has_memory, node.net_memory_bytes);
+        out.append(",\"self_memory_bytes\":");
+        append_json_i64_or_null(out, analysis.has_memory, node.self_memory_bytes);
+        out.append(",\"children\":[");
         for (size_t c = 0; c < node.children.size(); ++c) {
             if (c > 0) {
                 out.push_back(',');
@@ -641,6 +669,12 @@ std::string build_chrome_trace_json(const inspector::TraceData& trace,
         append_json_double(out, static_cast<double>(node.unobserved_ns) / 1'000.0);
         out.append(",\"self_us\":");
         append_json_double(out, static_cast<double>(node.observed_self_ns) / 1'000.0);
+        if (analysis.has_memory) {
+            out.append(",\"net_mem_b\":");
+            out.append(std::to_string(node.net_memory_bytes));
+            out.append(",\"self_mem_b\":");
+            out.append(std::to_string(node.self_memory_bytes));
+        }
         out.append("}}");
     }
 
@@ -775,6 +809,22 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(cmp.base_http_truncated ? "true" : "false");
     out.append(",\"target_http_truncated\":");
     out.append(cmp.target_http_truncated ? "true" : "false");
+    out.append(",\"base_has_memory\":");
+    out.append(cmp.base_has_memory ? "true" : "false");
+    out.append(",\"target_has_memory\":");
+    out.append(cmp.target_has_memory ? "true" : "false");
+    out.append(",\"memory_comparable\":");
+    out.append(cmp.memory_comparable ? "true" : "false");
+    out.append(",\"base_has_total_net_memory\":");
+    out.append(cmp.base_has_total_net_memory ? "true" : "false");
+    out.append(",\"target_has_total_net_memory\":");
+    out.append(cmp.target_has_total_net_memory ? "true" : "false");
+    out.append(",\"total_net_memory_comparable\":");
+    out.append(cmp.total_net_memory_comparable ? "true" : "false");
+    out.append(",\"base_net_memory_bytes\":");
+    append_json_i64_or_null(out, cmp.base_has_total_net_memory, cmp.base_net_memory_bytes);
+    out.append(",\"target_net_memory_bytes\":");
+    append_json_i64_or_null(out, cmp.target_has_total_net_memory, cmp.target_net_memory_bytes);
     out.append(",\"mode_mismatch\":");
     out.append(cmp.mode_mismatch ? "true" : "false");
     out.append(",\"base_mode\":");
@@ -786,6 +836,8 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(std::to_string(cmp.delta_duration_ns));
     out.append(",\"peak_memory_bytes\":");
     out.append(std::to_string(cmp.delta_peak_memory_bytes));
+    out.append(",\"net_memory_bytes\":");
+    append_json_i64_or_null(out, cmp.total_net_memory_comparable, cmp.delta_net_memory_bytes);
     out.append(",\"total_calls\":");
     out.append(std::to_string(cmp.delta_total_calls));
     out.append(",\"total_queries\":");
@@ -862,6 +914,20 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
         out.append(std::to_string(fn.target_self_ns));
         out.append(",\"delta_self_ns\":");
         out.append(std::to_string(fn.delta_self_ns));
+        out.append(",\"has_memory\":");
+        out.append(fn.has_memory ? "true" : "false");
+        out.append(",\"base_net_memory_bytes\":");
+        append_json_i64_or_null(out, fn.has_memory, fn.base_net_memory_bytes);
+        out.append(",\"target_net_memory_bytes\":");
+        append_json_i64_or_null(out, fn.has_memory, fn.target_net_memory_bytes);
+        out.append(",\"delta_net_memory_bytes\":");
+        append_json_i64_or_null(out, fn.has_memory, fn.delta_net_memory_bytes);
+        out.append(",\"base_self_memory_bytes\":");
+        append_json_i64_or_null(out, fn.has_memory, fn.base_self_memory_bytes);
+        out.append(",\"target_self_memory_bytes\":");
+        append_json_i64_or_null(out, fn.has_memory, fn.target_self_memory_bytes);
+        out.append(",\"delta_self_memory_bytes\":");
+        append_json_i64_or_null(out, fn.has_memory, fn.delta_self_memory_bytes);
         out.append(",\"base_incomplete\":");
         out.append(fn.base_incomplete ? "true" : "false");
         out.append(",\"target_incomplete\":");

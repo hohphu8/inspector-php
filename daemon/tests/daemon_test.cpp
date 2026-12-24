@@ -1073,6 +1073,209 @@ void test_http_outbound_storage_api_and_compare() {
     remove_db_files(db_path);
 }
 
+void test_memory_v4_api_chrome_trace_and_compare() {
+    const std::string db_path =
+        "/tmp/inspectord_mem_v4_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    auto make_trace = [](const char* uri, int64_t alloc_b, int64_t free_b, bool with_mem) {
+        inspector::Runtime rt;
+        CHECK(rt.init(32, with_mem));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn, 1'000'000);
+        const uint32_t s_alloc = rt.intern_symbol(0x901, "App\\Mem", "allocFn", "/app/Mem.php", 10, 0);
+        const uint32_t s_free = rt.intern_symbol(0x902, "App\\Mem", "freeFn", "/app/Mem.php", 20, 0);
+
+        rt.on_func_begin(0xF1, s_alloc, 0, 1'000'000);
+        rt.on_func_end(0xF1, 0, 1'000'000 + alloc_b);
+        rt.on_func_begin(0xF2, s_free, 0, 1'000'000 + alloc_b);
+        rt.on_func_end(0xF2, 0, 1'000'000 + alloc_b - free_b);
+
+        inspector::RequestMeta meta{};
+        meta.end_memory_bytes = 1'000'000 + alloc_b - free_b;
+        rt.on_request_end(meta);
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.pid = 7100;
+        hdr.duration_ns = 5'000'000ULL;
+        hdr.peak_memory_bytes = static_cast<uint64_t>(1'000'000 + alloc_b);
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(hdr,
+                                         "GET",
+                                         uri,
+                                         rt.symbols(),
+                                         rt.buffer().view(),
+                                         raw,
+                                         {},
+                                         {},
+                                         rt.buffer().memory_view()));
+        rt.shutdown();
+        return raw;
+    };
+
+    inspectord::Storage writer;
+    CHECK(writer.open(db_path));
+
+    auto ingest = [&](const std::vector<uint8_t>& raw) -> int64_t {
+        inspector::TraceData tr;
+        CHECK(inspector::deserialize_trace(raw, tr));
+        return writer.insert_trace(tr, inspector::analyze_trace(tr), raw);
+    };
+
+    const int64_t id_base = ingest(make_trace("/mem-base", 262'144, 65'536, true));
+    const int64_t id_opt = ingest(make_trace("/mem-opt", 65'536, 65'536, true));
+    const auto raw_nomem = make_trace("/mem-off", 65'536, 0, false);
+    const int64_t id_nomem = ingest(raw_nomem);
+    CHECK(id_base == 1 && id_opt == 2 && id_nomem == 3);
+
+    // #4: Truncated trace missing RequestEnd (capacity=3 -> RequestBegin + allocFn Begin/End only).
+    int64_t id_no_end = 0;
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(3, true));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn, 1'000'000);
+        const uint32_t s_alloc = rt.intern_symbol(0x901, "App\\Mem", "allocFn", "/app/Mem.php", 10, 0);
+        rt.on_func_begin(0xF1, s_alloc, 0, 1'000'000);
+        rt.on_func_end(0xF1, 0, 1'065'536);
+        inspector::RequestMeta meta{};
+        meta.end_memory_bytes = 2'000'000;
+        rt.on_request_end(meta);  // RequestEnd dropped by capacity=3!
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.flags = static_cast<uint8_t>(inspector::TraceFlags::Truncated);
+        hdr.pid = 7101;
+        hdr.duration_ns = 5'000'000ULL;
+        hdr.dropped_events = rt.buffer().dropped();
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(hdr,
+                                         "GET",
+                                         "/mem-no-end",
+                                         rt.symbols(),
+                                         rt.buffer().view(),
+                                         raw,
+                                         {},
+                                         {},
+                                         rt.buffer().memory_view()));
+        rt.shutdown();
+        id_no_end = ingest(raw);
+        CHECK(id_no_end == 4);
+    }
+
+    // #5: Legacy v3 payload with reserved bit 4 set -> list/detail/compare all report has_memory=false,
+    // while raw_trace BLOB remains byte-for-byte identical.
+    int64_t id_v3_bit4 = 0;
+    std::vector<uint8_t> raw_v3_bit4 = raw_nomem;
+    {
+        inspector::TraceHeader h3{};
+        std::memcpy(&h3, raw_v3_bit4.data(), sizeof(h3));
+        h3.version = inspector::kTraceFormatVersionV3;
+        h3.flags = static_cast<uint8_t>(h3.flags | static_cast<uint8_t>(inspector::TraceFlags::HasMemory));
+        std::memcpy(raw_v3_bit4.data(), &h3, sizeof(h3));
+        id_v3_bit4 = ingest(raw_v3_bit4);
+        CHECK(id_v3_bit4 == 5);
+
+        std::vector<uint8_t> stored_blob;
+        CHECK(writer.get_trace_blob(id_v3_bit4, stored_blob));
+        CHECK(stored_blob == raw_v3_bit4);
+    }
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    const std::string list =
+        http_request_local(port, "GET /api/traces HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(list.find("\"has_memory\":true") != std::string::npos);
+    CHECK(list.find("\"has_memory\":false") != std::string::npos);
+    // Trace #5 is newest (first in list) and MUST report has_memory:false despite v3 reserved bit 4.
+    const size_t pos_id5 = list.find("\"id\":5");
+    CHECK(pos_id5 != std::string::npos);
+    CHECK(list.find("\"has_memory\":false", pos_id5) < list.find("\"id\":4", pos_id5));
+
+    const std::string det_mem =
+        http_request_local(port, "GET /api/traces/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(det_mem.find("\"has_memory\":true") != std::string::npos);
+    CHECK(det_mem.find("\"has_total_net_memory\":true") != std::string::npos);
+    CHECK(det_mem.find("\"total_net_memory_bytes\":196608") != std::string::npos);
+    CHECK(det_mem.find("\"net_memory_bytes\":262144") != std::string::npos);
+    CHECK(det_mem.find("\"net_memory_bytes\":-65536") != std::string::npos);
+    CHECK(det_mem.find("\"self_memory_bytes\":-65536") != std::string::npos);
+    CHECK(det_mem.find("\"max_net_memory_bytes\":-65536") != std::string::npos);
+    CHECK(det_mem.find("\"min_net_memory_bytes\":-65536") != std::string::npos);
+
+    const std::string det_nomem =
+        http_request_local(port, "GET /api/traces/3 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(det_nomem.find("\"has_memory\":false") != std::string::npos);
+    CHECK(det_nomem.find("\"has_total_net_memory\":false") != std::string::npos);
+    CHECK(det_nomem.find("\"total_net_memory_bytes\":null") != std::string::npos);
+    CHECK(det_nomem.find("\"net_memory_bytes\":null") != std::string::npos);
+    CHECK(det_nomem.find("\"self_memory_bytes\":null") != std::string::npos);
+
+    const std::string det_no_end =
+        http_request_local(port, "GET /api/traces/4 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(det_no_end.find("\"has_memory\":true") != std::string::npos);
+    CHECK(det_no_end.find("\"has_total_net_memory\":false") != std::string::npos);
+    CHECK(det_no_end.find("\"total_net_memory_bytes\":null") != std::string::npos);
+    CHECK(det_no_end.find("\"net_memory_bytes\":65536") != std::string::npos);
+
+    const std::string det_v3_bit4 =
+        http_request_local(port, "GET /api/traces/5 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(det_v3_bit4.find("\"has_memory\":false") != std::string::npos);
+
+    const std::string chrome_mem =
+        http_request_local(port, "GET /api/traces/1/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(chrome_mem.find("\"net_mem_b\":262144") != std::string::npos);
+    CHECK(chrome_mem.find("\"net_mem_b\":-65536") != std::string::npos);
+
+    const std::string chrome_nomem =
+        http_request_local(port, "GET /api/traces/3/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(chrome_nomem.find("net_mem_b") == std::string::npos);
+
+    const std::string cmp_mem = http_request_local(
+        port, "GET /api/compare?base=1&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_mem.find("200 OK") != std::string::npos);
+    CHECK(cmp_mem.find("\"memory_comparable\":true") != std::string::npos);
+    CHECK(cmp_mem.find("\"total_net_memory_comparable\":true") != std::string::npos);
+    CHECK(cmp_mem.find("\"net_memory_bytes\":-196608") != std::string::npos);
+    CHECK(cmp_mem.find("\"delta_self_memory_bytes\":-196608") != std::string::npos);
+    CHECK(cmp_mem.find("\"delta_net_memory_bytes\":-196608") != std::string::npos);
+
+    const std::string cmp_no_end = http_request_local(
+        port, "GET /api/compare?base=1&target=4 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_no_end.find("200 OK") != std::string::npos);
+    CHECK(cmp_no_end.find("\"memory_comparable\":true") != std::string::npos);
+    CHECK(cmp_no_end.find("\"total_net_memory_comparable\":false") != std::string::npos);
+    CHECK(cmp_no_end.find("\"net_memory_bytes\":null") != std::string::npos);
+    CHECK(cmp_no_end.find("\"delta_self_memory_bytes\":-196608") != std::string::npos);
+
+    const std::string cmp_v3_bit4 = http_request_local(
+        port, "GET /api/compare?base=5&target=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_v3_bit4.find("200 OK") != std::string::npos);
+    CHECK(cmp_v3_bit4.find("\"base_has_memory\":false") != std::string::npos);
+    CHECK(cmp_v3_bit4.find("\"memory_comparable\":false") != std::string::npos);
+    CHECK(cmp_v3_bit4.find("\"total_net_memory_comparable\":false") != std::string::npos);
+
+    const std::string cmp_mixed = http_request_local(
+        port, "GET /api/compare?base=1&target=3 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_mixed.find("200 OK") != std::string::npos);
+    CHECK(cmp_mixed.find("\"base_has_memory\":true") != std::string::npos);
+    CHECK(cmp_mixed.find("\"target_has_memory\":false") != std::string::npos);
+    CHECK(cmp_mixed.find("\"memory_comparable\":false") != std::string::npos);
+    CHECK(cmp_mixed.find("\"total_net_memory_comparable\":false") != std::string::npos);
+    CHECK(cmp_mixed.find("\"net_memory_bytes\":null") != std::string::npos);
+    CHECK(cmp_mixed.find("\"delta_self_memory_bytes\":null") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    writer.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -1087,6 +1290,7 @@ int main() {
     test_clear_synchronizes_with_background_ingest();
     test_failed_clear_preserves_queue_and_header_only_eof_counts_invalid();
     test_http_outbound_storage_api_and_compare();
+    test_memory_v4_api_chrome_trace_and_compare();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

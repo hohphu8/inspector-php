@@ -385,11 +385,19 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
             }
         }
 
+        uint8_t stored_flags = static_cast<uint8_t>(
+            trace.header.flags &
+            static_cast<uint8_t>(~static_cast<uint8_t>(inspector::TraceFlags::HasMemory)));
+        if (analysis.has_memory) {
+            stored_flags = static_cast<uint8_t>(
+                stored_flags | static_cast<uint8_t>(inspector::TraceFlags::HasMemory));
+        }
+
         sqlite3_reset(s);
         sqlite3_clear_bindings(s);
         sqlite3_bind_int64(s, 1, static_cast<sqlite3_int64>(trace.header.pid));
         sqlite3_bind_int(s, 2, static_cast<int>(trace.header.mode));
-        sqlite3_bind_int(s, 3, static_cast<int>(trace.header.flags));
+        sqlite3_bind_int(s, 3, static_cast<int>(stored_flags));
         sqlite3_bind_text(s, 4, trace.method.data(), static_cast<int>(trace.method.size()), SQLITE_TRANSIENT);
         sqlite3_bind_text(s, 5, trace.uri.data(), static_cast<int>(trace.uri.size()), SQLITE_TRANSIENT);
         sqlite3_bind_int64(s, 6, static_cast<sqlite3_int64>(trace.header.wall_start_ns));
