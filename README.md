@@ -129,13 +129,21 @@ Inspect offline `.itrace` files (v1-v4 compatible) or run CI/scripted diagnosis:
 | Endpoint | Description |
 |---|---|
 | `GET /api/health` | Daemon health check and stored trace count |
-| `GET /api/traces?limit=50&uri=...` | List recent trace summaries |
+| `GET /api/storage` | Storage usage, retention policy, and auto-cleanup stats |
+| `POST /api/storage/cleanup` | Run retention cleanup, incremental vacuum, and WAL checkpoint |
+| `GET /api/traces?limit=50&uri=...&pinned=1` | List recent trace summaries (optional URI and pinned filters) |
 | `GET /api/traces/{id}` | Full trace detail (symbols, nodes, hotspots, SQL, HTTP) |
+| `POST /api/traces/{id}/pin` | Pin a trace so auto-cleanup and default Clear preserve it |
+| `DELETE /api/traces/{id}/pin` | Unpin a trace |
 | `GET /api/traces/{id}/diagnosis` | On-demand 17-rule bottleneck diagnosis JSON |
 | `GET /api/traces/{id}/chrome-trace` | Perfetto / Chrome Trace JSON export |
 | `GET /api/compare?base=A&target=B` | Structured diff of functions, SQL, HTTP, and Insights |
-| `GET /api/events` | Server-Sent Events stream for realtime incoming traces |
-| `DELETE /api/traces` | Clear all stored traces (synchronized with ingest worker) |
+| `GET /api/events` | Server-Sent Events stream for live trace and storage updates |
+| `DELETE /api/traces[?include_pinned=1]` | Clear unpinned traces by default (pass `?include_pinned=1` to delete pinned traces too) |
+
+### Storage retention defaults
+
+Starting with CK19, `inspectord` automatically cleans up unpinned traces using `--max-traces 10000`, `--max-db-size 1G`, `--retention 24h`, and `--cleanup-interval 30s`. If you are upgrading from `v0.1.0` and want unbounded storage, pass `0` for any limit you want to disable (for example, `--max-traces 0 --max-db-size 0 --retention 0`) or pin important traces. See [docs/ck19.md](docs/ck19.md) for details.
 
 ## INI directives
 
@@ -177,7 +185,7 @@ make clean             # Remove build artifacts
 - `cli/`: C++20 `inspector-dump` CLI tool.
 - `ui/`: Zero-dependency HTML/CSS/JS DevTools frontend.
 - `benchmarks/`: Core microbenchmarks, PHP/FPM overhead suites, and Laravel/MySQLi verification harnesses.
-- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck18.md`).
+- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck19.md`).
 
 ## Documentation, contributing, and security
 

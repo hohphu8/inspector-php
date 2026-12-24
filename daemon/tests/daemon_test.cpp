@@ -1663,6 +1663,586 @@ void test_diagnosis_api_and_cli_parity() {
     remove_db_files(db_path);
 }
 
+void test_retention_pin_vacuum_and_migration() {
+    const std::string db_path =
+        "/tmp/inspectord_ck19_retention_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    auto make_large_payload = [](uint32_t pid, const std::string& uri, size_t extra_events) {
+        inspector::Runtime rt;
+        CHECK(rt.init(extra_events * 2 + 16));
+        rt.on_request_begin(true, inspector::Mode::Deep);
+        const uint32_t s_main = rt.intern_symbol(0x101, "App\\Heavy", "run", "/app/Heavy.php", 10, 0);
+        const uint32_t s_work =
+            rt.intern_symbol(0x102, "App\\Heavy", "step", "/app/Heavy.php", 20, 0);
+        rt.on_func_begin(0xA1, s_main, 0);
+        for (size_t i = 0; i < extra_events; ++i) {
+            rt.on_func_begin(0xB1, s_work, 0);
+            rt.on_func_end(0xB1, 0);
+        }
+        rt.on_func_end(0xA1, 0);
+        rt.on_request_end();
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::Deep);
+        hdr.pid = pid;
+        hdr.duration_ns = 12'000'000ULL;
+        hdr.peak_memory_bytes = 8 * 1024 * 1024;
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(hdr, "GET", uri, rt.symbols(), rt.buffer().view(), raw));
+        rt.shutdown();
+        return raw;
+    };
+
+    // 1. Fresh DB enables PRAGMA auto_vacuum = INCREMENTAL.
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+    {
+        const auto m0 = storage.get_metrics();
+        CHECK(m0.auto_vacuum_mode == 2);
+        CHECK(m0.trace_count == 0);
+        CHECK(m0.pinned_count == 0);
+    }
+
+    // Insert 10 large traces (~256 KiB each => >2.5 MiB total).
+    for (int i = 1; i <= 10; ++i) {
+        const auto raw = make_large_payload(static_cast<uint32_t>(8000 + i),
+                                            "/heavy/" + std::to_string(i),
+                                            8000);
+        inspector::TraceData tr;
+        CHECK(inspector::deserialize_trace(raw, tr));
+        const int64_t id = storage.insert_trace(tr, inspector::analyze_trace(tr), raw);
+        CHECK(id == i);
+    }
+    CHECK(storage.count_traces() == 10);
+
+    // Pin traces #2 and #5; verify missing ID reports found=false.
+    bool found = false;
+    CHECK(storage.set_trace_pinned(2, true, &found) && found);
+    CHECK(storage.set_trace_pinned(5, true, &found) && found);
+    CHECK(storage.set_trace_pinned(99999, true, &found) && !found);
+    CHECK(storage.count_pinned_traces() == 2);
+
+    // Backdate #1, #2 (pinned), #3 to 2 hours ago.
+    const int64_t now_ts = 1'750'000'000;
+    {
+        sqlite3* raw_db = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK);
+        const std::string sql =
+            "UPDATE traces SET created_at = " + std::to_string(now_ts) + ";"
+            "UPDATE traces SET created_at = " + std::to_string(now_ts - 7200) +
+            " WHERE id IN (1, 2, 3);";
+        CHECK(sqlite3_exec(raw_db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw_db);
+    }
+
+    const auto m_before = storage.get_metrics();
+    CHECK(m_before.disk_bytes > 2'000'000ULL);
+    CHECK(m_before.trace_count == 10);
+    CHECK(m_before.pinned_count == 2);
+    CHECK(m_before.unpinned_count == 8);
+
+    // 2. Age retention (1h): deletes #1 and #3, keeps pinned #2.
+    {
+        inspectord::RetentionPolicy pol{};
+        pol.max_traces = 0;
+        pol.max_db_size_bytes = 0;
+        pol.retention_seconds = 3600;
+        pol.cleanup_batch_size = 50;
+        std::vector<int64_t> deleted;
+        const auto st = storage.enforce_retention(pol, now_ts, &deleted);
+        CHECK(st.deleted_by_age == 2);
+        CHECK(st.deleted_total == 2);
+        CHECK(!st.pinned_blocked);
+        CHECK(storage.count_traces() == 8);
+
+        inspectord::StoredTraceSummary sum;
+        CHECK(!storage.get_trace_summary(1, sum));
+        CHECK(storage.get_trace_summary(2, sum) && sum.pinned);
+        CHECK(!storage.get_trace_summary(3, sum));
+    }
+
+    // 3. Count retention (max_traces=4): currently 8 traces (2 pinned + 6 unpinned) -> deletes 4 oldest unpinned (#4, #6, #7, #8).
+    {
+        inspectord::RetentionPolicy pol{};
+        pol.max_traces = 4;
+        pol.max_db_size_bytes = 0;
+        pol.retention_seconds = 0;
+        pol.cleanup_batch_size = 50;
+        const auto st = storage.enforce_retention(pol, now_ts);
+        CHECK(st.deleted_by_count == 4);
+        CHECK(st.deleted_total == 4);
+        CHECK(!st.pinned_blocked);
+        CHECK(storage.count_traces() == 4);
+
+        inspectord::StoredTraceSummary sum;
+        CHECK(storage.get_trace_summary(2, sum) && sum.pinned);
+        CHECK(storage.get_trace_summary(5, sum) && sum.pinned);
+        CHECK(!storage.get_trace_summary(4, sum));
+        CHECK(storage.get_trace_summary(9, sum));
+        CHECK(storage.get_trace_summary(10, sum));
+    }
+
+    // 4. Size retention (max_db_size_bytes=700 KiB): evicts remaining unpinned (#9, #10),
+    //    reclaims space via incremental_vacuum + WAL checkpoint, and preserves pinned #2 and #5.
+    {
+        inspectord::RetentionPolicy pol{};
+        pol.max_traces = 0;
+        pol.max_db_size_bytes = 700ULL * 1024;
+        pol.retention_seconds = 0;
+        pol.cleanup_batch_size = 50;
+        pol.vacuum_pages_per_sweep = 4096;
+        const auto st = storage.enforce_retention(pol, now_ts);
+        CHECK(st.deleted_by_size == 2);
+        CHECK(st.wal_checkpoints >= 1);
+        CHECK(st.vacuum_steps >= 1);
+        CHECK(storage.count_traces() == 2);
+        CHECK(storage.count_pinned_traces() == 2);
+
+        const auto m_after = storage.get_metrics();
+        CHECK(m_after.disk_bytes < m_before.disk_bytes / 2);
+    }
+
+    // 5. Pinned-blocked detection when limits are smaller than pinned set.
+    {
+        inspectord::RetentionPolicy pol{};
+        pol.max_traces = 1;
+        pol.max_db_size_bytes = 1024;
+        pol.retention_seconds = 0;
+        const auto st = storage.enforce_retention(pol, now_ts);
+        CHECK(st.deleted_total == 0);
+        CHECK(st.pinned_blocked);
+        CHECK(storage.count_traces() == 2);
+    }
+
+    // 6. Clear preserves pinned by default; include_pinned=true deletes everything.
+    {
+        const auto raw = build_sample_payload(8999, "/unpinned-extra");
+        inspector::TraceData tr;
+        CHECK(inspector::deserialize_trace(raw, tr));
+        CHECK(storage.insert_trace(tr, inspector::analyze_trace(tr), raw) > 0);
+        CHECK(storage.count_traces() == 3);
+
+        CHECK(storage.clear_traces(false));
+        CHECK(storage.count_traces() == 2);
+        CHECK(storage.count_pinned_traces() == 2);
+
+        CHECK(storage.clear_traces(true));
+        CHECK(storage.count_traces() == 0);
+        CHECK(storage.count_pinned_traces() == 0);
+
+        // 6b. Empty DB with tiny max_db_size_bytes must NOT report pinned_blocked.
+        inspectord::RetentionPolicy tiny_pol{};
+        tiny_pol.max_traces = 0;
+        tiny_pol.max_db_size_bytes = 16384;
+        tiny_pol.retention_seconds = 0;
+        const auto empty_st = storage.enforce_retention(tiny_pol, now_ts);
+        CHECK(empty_st.ok);
+        CHECK(!empty_st.pinned_blocked);
+        CHECK(empty_st.deleted_total == 0);
+    }
+
+    // 6c. Huge uint64_t retention limits never overflow signed comparisons,
+    //     list_traces(pinned_only=true) finds old pinned rows beyond limit,
+    //     mixed-size eviction only deletes what is needed, and SQLite DELETE failures propagate.
+    {
+        const auto big_raw = make_large_payload(8200, "/mixed-big", 8000);
+        const auto tiny_raw = build_sample_payload(8201, "/mixed-tiny");
+        inspector::TraceData t_big;
+        inspector::TraceData t_tiny;
+        CHECK(inspector::deserialize_trace(big_raw, t_big));
+        CHECK(inspector::deserialize_trace(tiny_raw, t_tiny));
+        const int64_t big_id = storage.insert_trace(t_big, inspector::analyze_trace(t_big), big_raw);
+        CHECK(big_id > 0);
+        for (int i = 0; i < 20; ++i) {
+            CHECK(storage.insert_trace(t_tiny, inspector::analyze_trace(t_tiny), tiny_raw) > 0);
+        }
+
+        // Huge unsigned limits delete 0 traces.
+        inspectord::RetentionPolicy huge_pol{};
+        huge_pol.max_traces = UINT64_MAX;
+        huge_pol.max_db_size_bytes = 0;
+        huge_pol.retention_seconds = UINT64_MAX;
+        const auto huge_st = storage.enforce_retention(huge_pol, now_ts);
+        CHECK(huge_st.ok);
+        CHECK(huge_st.deleted_total == 0);
+        CHECK(storage.count_traces() == 21);
+
+        // Pin oldest trace and verify pinned_only=true finds it even with limit=5.
+        bool pfound = false;
+        CHECK(storage.set_trace_pinned(big_id, true, &pfound) && pfound);
+        const auto pinned_list = storage.list_traces(5, {}, 0, true);
+        CHECK(pinned_list.size() == 1 && pinned_list[0].id == big_id);
+        CHECK(storage.set_trace_pinned(big_id, false, &pfound) && pfound);
+
+        // Mixed-size eviction: cap just 4 KiB below active_bytes -> deleting only the 1 big trace suffices.
+        CHECK(storage.checkpoint_wal(true));
+        const auto m_mixed = storage.get_metrics();
+        CHECK(m_mixed.active_bytes > 65536);
+        inspectord::RetentionPolicy mixed_pol{};
+        mixed_pol.max_traces = 0;
+        mixed_pol.max_db_size_bytes = m_mixed.active_bytes - 4096;
+        mixed_pol.retention_seconds = 0;
+        mixed_pol.vacuum_pages_per_sweep = 4096;
+        const auto mixed_st = storage.enforce_retention(mixed_pol, now_ts);
+        CHECK(mixed_st.ok);
+        CHECK(mixed_st.deleted_by_size == 1);
+        CHECK(storage.count_traces() == 20);
+
+        // SQLite DELETE failure propagates ok=false.
+        sqlite3* raw_db = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK);
+        CHECK(sqlite3_exec(raw_db,
+                           "CREATE TRIGGER block_ret BEFORE DELETE ON traces "
+                           "BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+                           nullptr,
+                           nullptr,
+                           nullptr) == SQLITE_OK);
+        inspectord::RetentionPolicy fail_pol{};
+        fail_pol.max_traces = 1;
+        fail_pol.max_db_size_bytes = 0;
+        fail_pol.retention_seconds = 0;
+        const auto fail_st = storage.enforce_retention(fail_pol, now_ts);
+        CHECK(!fail_st.ok);
+        CHECK(storage.count_traces() == 20);
+        CHECK(sqlite3_exec(raw_db, "DROP TRIGGER block_ret;", nullptr, nullptr, nullptr) ==
+              SQLITE_OK);
+        sqlite3_close(raw_db);
+
+        // 6d. Incremental vacuum generating WAL frames must be checkpointed and must never
+        //     cause eviction of live traces that fit within max_db_size_bytes.
+        CHECK(storage.clear_traces(true));
+        for (int i = 0; i < 40; ++i) {
+            CHECK(storage.insert_trace(t_big, inspector::analyze_trace(t_big), big_raw) > 0);
+        }
+        CHECK(storage.clear_traces(true));  // leaves freelist pages ready for incremental_vacuum
+        for (int i = 0; i < 3; ++i) {
+            CHECK(storage.insert_trace(t_big, inspector::analyze_trace(t_big), big_raw) > 0);
+        }
+        CHECK(storage.checkpoint_wal(true));
+        const auto m_vac = storage.get_metrics();
+        const uint64_t live_vac =
+            (m_vac.active_bytes >= m_vac.wal_file_bytes)
+                ? (m_vac.active_bytes - m_vac.wal_file_bytes)
+                : 0;
+        inspectord::RetentionPolicy vac_pol{};
+        vac_pol.max_traces = 0;
+        vac_pol.max_db_size_bytes = live_vac + 16384;
+        vac_pol.retention_seconds = 0;
+        vac_pol.vacuum_pages_per_sweep = 512;
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto vst = storage.enforce_retention(vac_pol, now_ts);
+            CHECK(vst.ok);
+            CHECK(vst.deleted_total == 0);
+            CHECK(storage.count_traces() == 3);
+        }
+    }
+    storage.close();
+    remove_db_files(db_path);
+
+    // 7. Legacy v4 DB migration to v5 adds pinned column + index without losing data.
+    const std::string v4_db =
+        "/tmp/inspectord_ck19_v4_mig_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(v4_db);
+    {
+        const auto raw = build_sample_payload(8111, "/legacy-v4");
+        sqlite3* db = nullptr;
+        CHECK(sqlite3_open(v4_db.c_str(), &db) == SQLITE_OK);
+        const char* v4_schema = R"SQL(
+            CREATE TABLE traces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pid INTEGER NOT NULL,
+                mode INTEGER NOT NULL,
+                flags INTEGER NOT NULL,
+                method TEXT NOT NULL,
+                uri TEXT NOT NULL,
+                wall_start_ns INTEGER NOT NULL,
+                duration_ns INTEGER NOT NULL,
+                peak_memory_bytes INTEGER NOT NULL,
+                symbol_count INTEGER NOT NULL,
+                event_count INTEGER NOT NULL,
+                dropped_events INTEGER NOT NULL,
+                total_calls INTEGER NOT NULL,
+                balanced INTEGER NOT NULL,
+                incomplete INTEGER NOT NULL,
+                fiber_switches INTEGER NOT NULL,
+                query_count INTEGER NOT NULL DEFAULT 0,
+                query_time_ns INTEGER NOT NULL DEFAULT 0,
+                n_plus_one_count INTEGER NOT NULL DEFAULT 0,
+                query_errors INTEGER NOT NULL DEFAULT 0,
+                http_count INTEGER NOT NULL DEFAULT 0,
+                http_time_ns INTEGER NOT NULL DEFAULT 0,
+                http_errors INTEGER NOT NULL DEFAULT 0,
+                http_repeated_count INTEGER NOT NULL DEFAULT 0,
+                top_symbol TEXT NOT NULL DEFAULT '',
+                top_self_ns INTEGER NOT NULL DEFAULT 0,
+                raw_trace BLOB NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER))
+            );
+            PRAGMA user_version = 4;
+        )SQL";
+        CHECK(sqlite3_exec(db, v4_schema, nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_stmt* ins = nullptr;
+        CHECK(sqlite3_prepare_v2(
+                  db,
+                  "INSERT INTO traces (pid,mode,flags,method,uri,wall_start_ns,duration_ns,"
+                  "peak_memory_bytes,symbol_count,event_count,dropped_events,total_calls,"
+                  "balanced,incomplete,fiber_switches,raw_trace) "
+                  "VALUES (8111,0,0,'GET','/legacy-v4',100,200,1024,1,2,0,1,1,0,0,?1);",
+                  -1,
+                  &ins,
+                  nullptr) == SQLITE_OK);
+        CHECK(sqlite3_bind_blob(ins, 1, raw.data(), static_cast<int>(raw.size()), SQLITE_TRANSIENT) ==
+              SQLITE_OK);
+        CHECK(sqlite3_step(ins) == SQLITE_DONE);
+        sqlite3_finalize(ins);
+        sqlite3_close(db);
+
+        inspectord::Storage migrated;
+        CHECK(migrated.open(v4_db));
+        inspectord::StoredTraceSummary sum;
+        CHECK(migrated.get_trace_summary(1, sum));
+        CHECK(sum.uri == "/legacy-v4");
+        CHECK(!sum.pinned);
+        bool mig_found = false;
+        CHECK(migrated.set_trace_pinned(1, true, &mig_found) && mig_found);
+        CHECK(migrated.get_trace_summary(1, sum) && sum.pinned);
+        migrated.close();
+
+        sqlite3* chk = nullptr;
+        CHECK(sqlite3_open(v4_db.c_str(), &chk) == SQLITE_OK);
+        sqlite3_stmt* vs = nullptr;
+        CHECK(sqlite3_prepare_v2(chk, "PRAGMA user_version;", -1, &vs, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(vs) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(vs, 0) == 5);
+        sqlite3_finalize(vs);
+        sqlite3_close(chk);
+    }
+    remove_db_files(v4_db);
+}
+
+void test_concurrent_ingest_cleanup_compare_and_sse() {
+    const std::string sock_path =
+        "/tmp/inspectord_ck19_conc_" + std::to_string(::getpid()) + ".sock";
+    const std::string db_path =
+        "/tmp/inspectord_ck19_conc_" + std::to_string(::getpid()) + ".db";
+    ::unlink(sock_path.c_str());
+    remove_db_files(db_path);
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+
+    inspectord::RetentionPolicy policy{};
+    policy.max_traces = 8;
+    policy.max_db_size_bytes = 0;
+    policy.retention_seconds = 0;
+    policy.cleanup_batch_size = 50;
+    policy.cleanup_interval_seconds = 1;
+
+    inspectord::Server server(storage);
+    server.set_retention_policy(policy);
+    inspectord::HttpServer http;
+    http.set_retention_policy(policy);
+    http.set_cleanup_stats_provider([&]() { return server.cleanup_stats(); });
+    server.set_clear_callback([&]() { http.clear_pending_sse(); });
+    server.set_storage_callback([&](const inspectord::StorageMetrics& m,
+                                    const inspectord::CleanupStats& c,
+                                    uint64_t just_deleted) {
+        http.notify_storage(m, c, just_deleted);
+    });
+    http.set_clear_handler([&](bool inc) { return server.clear_and_wait(inc); });
+    http.set_cleanup_handler(
+        [&](inspectord::CleanupStats* out) { return server.run_cleanup_and_wait(out); });
+    server.set_ingest_callback([&](int64_t trace_id,
+                                   const inspector::TraceData& trace,
+                                   const inspector::AnalysisResult& analysis) {
+        inspectord::StoredTraceSummary summary;
+        summary.id = trace_id;
+        summary.pid = trace.header.pid;
+        summary.mode = trace.header.mode;
+        summary.flags = trace.header.flags;
+        summary.method = trace.method;
+        summary.uri = trace.uri;
+        summary.duration_ns = trace.header.duration_ns;
+        summary.peak_memory_bytes = trace.header.peak_memory_bytes;
+        summary.total_calls = analysis.total_calls;
+        summary.balanced = analysis.balanced;
+        summary.incomplete = analysis.incomplete;
+        http.notify_trace(summary);
+    });
+
+    CHECK(server.start(sock_path));
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+
+    std::atomic<bool> stop_flag{false};
+    std::thread server_thread([&]() { server.run(stop_flag); });
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    // Open a live SSE client to observe both event: trace and event: storage.
+    const int sse_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(sse_fd >= 0);
+    struct sockaddr_in saddr {};
+    saddr.sin_family = AF_INET;
+    saddr.sin_port = htons(port);
+    CHECK(::inet_pton(AF_INET, "127.0.0.1", &saddr.sin_addr) == 1);
+    CHECK(::connect(sse_fd, reinterpret_cast<struct sockaddr*>(&saddr), sizeof(saddr)) == 0);
+    const char sse_req[] = "GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    CHECK(::send(sse_fd, sse_req, sizeof(sse_req) - 1, MSG_NOSIGNAL) ==
+          static_cast<ssize_t>(sizeof(sse_req) - 1));
+
+    std::atomic<bool> stop_sse_reader{false};
+    std::string sse_buf;
+    std::mutex sse_buf_mu;
+    std::thread sse_reader([&]() {
+        struct timeval tv {};
+        tv.tv_sec = 0;
+        tv.tv_usec = 100000;
+        (void)::setsockopt(sse_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        char tmp[2048];
+        while (!stop_sse_reader.load(std::memory_order_relaxed)) {
+            const ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), 0);
+            if (n > 0) {
+                std::lock_guard<std::mutex> lk(sse_buf_mu);
+                sse_buf.append(tmp, static_cast<size_t>(n));
+            } else if (n == 0) {
+                break;
+            }
+        }
+    });
+
+    // Seed 2 traces and pin both via HTTP API.
+    CHECK(inspector::send_frame_unix_socket(sock_path, build_sample_payload(9201, "/pin-a"), 100));
+    CHECK(inspector::send_frame_unix_socket(sock_path, build_sample_payload(9202, "/pin-b"), 100));
+    for (int i = 0; i < 100 && storage.count_traces() < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(storage.count_traces() == 2);
+
+    const std::string pin1 =
+        http_request_local(port, "POST /api/traces/1/pin HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(pin1.find("200 OK") != std::string::npos);
+    CHECK(pin1.find("\"pinned\":true") != std::string::npos);
+
+    const std::string pin2 =
+        http_request_local(port, "POST /api/traces/2/pin HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(pin2.find("200 OK") != std::string::npos);
+
+    const std::string pin_missing =
+        http_request_local(port, "POST /api/traces/999/pin HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(pin_missing.find("404 Not Found") != std::string::npos);
+
+    const std::string pin_bad =
+        http_request_local(port, "POST /api/traces/abc/pin HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(pin_bad.find("400 Bad Request") != std::string::npos);
+
+    // Concurrently ingest 40 traces across 2 producers while an HTTP worker queries Compare + Storage + Cleanup.
+    std::atomic<bool> producers_done{false};
+    std::atomic<int> compare_ok{0};
+    std::atomic<int> storage_ok{0};
+
+    std::thread http_worker([&]() {
+        while (!producers_done.load(std::memory_order_relaxed)) {
+            const std::string c = http_request_local(
+                port, "GET /api/compare?base=1&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            if (c.find("200 OK") != std::string::npos) {
+                compare_ok.fetch_add(1, std::memory_order_relaxed);
+            }
+            const std::string s = http_request_local(
+                port, "GET /api/storage HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            if (s.find("200 OK") != std::string::npos &&
+                s.find("\"pinned_count\":2") != std::string::npos) {
+                storage_ok.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
+    auto produce = [&](int start_idx, int count) {
+        for (int i = 0; i < count; ++i) {
+            const auto p = build_sample_payload(
+                static_cast<uint32_t>(9300 + start_idx + i),
+                "/burst/" + std::to_string(start_idx + i));
+            CHECK(inspector::send_frame_unix_socket(sock_path, p, 200));
+        }
+    };
+    std::thread p1(produce, 0, 20);
+    std::thread p2(produce, 20, 20);
+    p1.join();
+    p2.join();
+
+    for (int i = 0; i < 200 && server.stats().ingested_traces < 42; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    producers_done.store(true, std::memory_order_relaxed);
+    http_worker.join();
+
+    CHECK(server.stats().ingested_traces == 42);
+    CHECK(compare_ok.load() > 0);
+    CHECK(storage_ok.load() > 0);
+
+    // Trigger manual cleanup pass via HTTP API and verify retention limits + pinned survival.
+    const std::string cleanup_resp =
+        http_request_local(port, "POST /api/storage/cleanup HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cleanup_resp.find("200 OK") != std::string::npos);
+    CHECK(cleanup_resp.find("\"trace_count\":8") != std::string::npos);
+    CHECK(cleanup_resp.find("\"pinned_count\":2") != std::string::npos);
+    CHECK(cleanup_resp.find("\"deleted_by_count\":34") != std::string::npos);
+    CHECK(cleanup_resp.find("\"just_deleted\":") != std::string::npos);
+
+    // Pinned traces #1 and #2 must still compare cleanly after retention evicted 34 older unpinned traces.
+    const std::string cmp_after = http_request_local(
+        port, "GET /api/compare?base=1&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp_after.find("200 OK") != std::string::npos);
+
+    // Default DELETE /api/traces keeps pinned traces #1 and #2.
+    const std::string clear_def =
+        http_request_local(port, "DELETE /api/traces HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(clear_def.find("200 OK") != std::string::npos);
+    CHECK(clear_def.find("\"remaining_traces\":2") != std::string::npos);
+    CHECK(clear_def.find("\"pinned_traces\":2") != std::string::npos);
+
+    // Unpin trace #2 via DELETE /api/traces/2/pin, then default Clear leaves only #1.
+    const std::string unpin2 =
+        http_request_local(port, "DELETE /api/traces/2/pin HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(unpin2.find("200 OK") != std::string::npos);
+    CHECK(unpin2.find("\"pinned\":false") != std::string::npos);
+
+    const std::string clear_after_unpin =
+        http_request_local(port, "DELETE /api/traces HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(clear_after_unpin.find("\"remaining_traces\":1") != std::string::npos);
+
+    // DELETE /api/traces?include_pinned=1 removes the remaining pinned trace too.
+    const std::string clear_all = http_request_local(
+        port, "DELETE /api/traces?include_pinned=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(clear_all.find("200 OK") != std::string::npos);
+    CHECK(clear_all.find("\"include_pinned\":true") != std::string::npos);
+    CHECK(clear_all.find("\"remaining_traces\":0") != std::string::npos);
+
+    // Wait briefly so final SSE storage event is flushed to client.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    stop_sse_reader.store(true, std::memory_order_relaxed);
+    ::shutdown(sse_fd, SHUT_RDWR);
+    sse_reader.join();
+    ::close(sse_fd);
+
+    {
+        std::lock_guard<std::mutex> lk(sse_buf_mu);
+        CHECK(sse_buf.find("event: trace\n") != std::string::npos);
+        CHECK(sse_buf.find("event: storage\n") != std::string::npos);
+    }
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    server_thread.join();
+    http.stop();
+    server.stop();
+    storage.close();
+    ::unlink(sock_path.c_str());
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -1680,6 +2260,8 @@ int main() {
     test_memory_v4_api_chrome_trace_and_compare();
     test_mysqli_driver_api_chrome_trace_and_compare();
     test_diagnosis_api_and_cli_parity();
+    test_retention_pin_vacuum_and_migration();
+    test_concurrent_ingest_cleanup_compare_and_sse();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }
