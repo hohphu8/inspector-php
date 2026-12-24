@@ -116,6 +116,426 @@ const char* diff_status_str(DiffStatus status) noexcept {
     return "unchanged";
 }
 
+const char* insight_diff_status_str(InsightDiffStatus status) noexcept {
+    switch (status) {
+        case InsightDiffStatus::Unchanged:
+            return "unchanged";
+        case InsightDiffStatus::Improved:
+            return "improved";
+        case InsightDiffStatus::Regressed:
+            return "regressed";
+        case InsightDiffStatus::Fixed:
+            return "fixed";
+        case InsightDiffStatus::New:
+            return "new";
+        case InsightDiffStatus::Incomplete:
+            return "incomplete";
+    }
+    return "unchanged";
+}
+
+InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
+                                        const AnalysisResult& base_analysis,
+                                        const DiagnosisResult& base_diag,
+                                        const TraceData& target_trace,
+                                        const AnalysisResult& target_analysis,
+                                        const DiagnosisResult& target_diag) {
+    InsightCompareSummary out;
+    out.base_primary_bottleneck = base_diag.summary.primary_bottleneck;
+    out.target_primary_bottleneck = target_diag.summary.primary_bottleneck;
+    out.base_headline = base_diag.summary.headline;
+    out.target_headline = target_diag.summary.headline;
+    out.base_total = base_diag.summary.total_diagnostics;
+    out.target_total = target_diag.summary.total_diagnostics;
+    out.base_critical = base_diag.summary.critical_count;
+    out.target_critical = target_diag.summary.critical_count;
+    out.base_warning = base_diag.summary.warning_count;
+    out.target_warning = target_diag.summary.warning_count;
+
+    const bool base_events_trunc =
+        (base_trace.header.flags & (static_cast<uint8_t>(TraceFlags::Truncated) |
+                                    static_cast<uint8_t>(TraceFlags::Incomplete))) != 0 ||
+        base_trace.header.dropped_events > 0 || !base_analysis.balanced ||
+        base_analysis.unclosed_frames > 0;
+    const bool target_events_trunc =
+        (target_trace.header.flags & (static_cast<uint8_t>(TraceFlags::Truncated) |
+                                      static_cast<uint8_t>(TraceFlags::Incomplete))) != 0 ||
+        target_trace.header.dropped_events > 0 || !target_analysis.balanced ||
+        target_analysis.unclosed_frames > 0;
+    const bool base_db_trunc = base_analysis.queries_truncated;
+    const bool target_db_trunc = target_analysis.queries_truncated;
+    const bool base_http_trunc = base_analysis.http_truncated;
+    const bool target_http_trunc = target_analysis.http_truncated;
+    // Real .itrace v1 lacked SQL/HTTP capture; real .itrace v2 lacked HTTP capture.
+    // Version 0 is used by in-memory synthetic TraceData fixtures.
+    const bool base_has_db_capture =
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersionV2);
+    const bool target_has_db_capture =
+        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV2);
+    const bool base_has_http_capture =
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersionV3);
+    const bool target_has_http_capture =
+        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV3);
+    const bool mode_mismatch = base_trace.header.mode != target_trace.header.mode;
+    const bool mem_comparable = base_analysis.has_memory && target_analysis.has_memory;
+    const DiagnosisConfig default_cfg{};
+
+    auto normalize_closure_name = [](std::string_view name) -> std::string {
+        // PHP 8.4 may prefix closures with a class and embed an enclosing
+        // closure's line as well, e.g. C::{closure:{closure:C::f():10}:11}.
+        const size_t first = name.find("{closure:");
+        if (first == std::string_view::npos || !name.ends_with('}')) {
+            return std::string(name);
+        }
+        std::string key;
+        key.reserve(name.size());
+        size_t start = 0;
+        for (size_t end = name.find('}', first); end != std::string_view::npos;
+             end = name.find('}', end + 1)) {
+            size_t pos = end;
+            while (pos > start && name[pos - 1] >= '0' && name[pos - 1] <= '9') --pos;
+            if (pos < end && pos > start && name[pos - 1] == ':') {
+                key.append(name.substr(start, pos - 1 - start));
+                start = end;
+            }
+        }
+        key.append(name.substr(start));
+        return key;
+    };
+
+    // Line-independent alignment bucket key:
+    // - DB/HTTP per-call-site keys "<rule>:<subject>\x1F<file>\x1F<line>" strip trailing line
+    //   and include origin_func so line shifts align via order-preserving DP.
+    // - PHP and Memory per-symbol keys "<rule>:<sym>@<file>:<line>" strip declaration line
+    //   (and PHP 8.4 closure line numbers) so adding comments/lines never causes false diffs.
+    auto make_bucket_key = [&](const Diagnostic& d) -> std::string {
+        const size_t sep1 = d.group_key.find('\x1F');
+        if (sep1 != std::string::npos) {
+            const size_t sep2 = d.group_key.find('\x1F', sep1 + 1);
+            if (sep2 != std::string::npos) {
+                std::string k = d.group_key.substr(0, sep2 + 1);
+                k.append(normalize_closure_name(d.origin_func));
+                return k;
+            }
+        }
+        if (d.category == DiagnosticCategory::Php || d.rule_id == "mem.hotspot" ||
+            d.rule_id == "mem.churn") {
+            if (!d.origin_func.empty() || !d.origin_file.empty()) {
+                const std::string sym_key = normalize_closure_name(d.origin_func);
+                std::string k;
+                k.reserve(d.rule_id.size() + sym_key.size() + d.origin_file.size() + 2);
+                k.append(d.rule_id);
+                k.push_back('\x1F');
+                k.append(sym_key);
+                k.push_back('\x1F');
+                k.append(d.origin_file);
+                return k;
+            }
+            const size_t at = d.group_key.rfind('@');
+            if (at != std::string::npos) {
+                const size_t colon = d.group_key.rfind(':');
+                if (colon != std::string::npos && colon > at) {
+                    return d.group_key.substr(0, colon);
+                }
+            }
+        }
+        return d.group_key;
+    };
+
+    struct Bucket {
+        std::vector<const Diagnostic*> base;
+        std::vector<const Diagnostic*> target;
+    };
+    std::unordered_map<std::string, Bucket> buckets;
+    buckets.reserve(base_diag.diagnostics.size() + target_diag.diagnostics.size());
+
+    for (const auto& d : base_diag.diagnostics) {
+        buckets[make_bucket_key(d)].base.push_back(&d);
+    }
+    for (const auto& d : target_diag.diagnostics) {
+        buckets[make_bucket_key(d)].target.push_back(&d);
+    }
+
+    auto missing_side_unreliable = [&](const Diagnostic& present, bool missing_is_target) -> bool {
+        if (present.rule_id == "req.truncated_trace") {
+            return false;
+        }
+        if (present.category == DiagnosticCategory::Database) {
+            return missing_is_target ? (target_db_trunc || !target_has_db_capture)
+                                     : (base_db_trunc || !base_has_db_capture);
+        }
+        if (present.category == DiagnosticCategory::Network) {
+            return missing_is_target ? (target_http_trunc || !target_has_http_capture)
+                                     : (base_http_trunc || !base_has_http_capture);
+        }
+        if (present.category == DiagnosticCategory::Php) {
+            return mode_mismatch || (missing_is_target ? target_events_trunc : base_events_trunc);
+        }
+        if (present.category == DiagnosticCategory::Memory) {
+            if (present.rule_id == "mem.hotspot" || present.rule_id == "mem.churn") {
+                return mode_mismatch || !mem_comparable ||
+                       (missing_is_target ? target_events_trunc : base_events_trunc);
+            }
+            if (present.rule_id == "mem.excessive_growth") {
+                const bool missing_has_net =
+                    missing_is_target ? target_analysis.has_total_net_memory
+                                      : base_analysis.has_total_net_memory;
+                const uint64_t present_peak = missing_is_target
+                                                  ? base_trace.header.peak_memory_bytes
+                                                  : target_trace.header.peak_memory_bytes;
+                // Peak memory is always exact in TraceHeader on both sides; only net-only growth
+                // is non-comparable when the missing side lacks total net memory.
+                if (present_peak < default_cfg.mem_peak_warn_bytes && !missing_has_net) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto emit_pair = [&](const Diagnostic* bd, const Diagnostic* td) {
+        const Diagnostic* ref = (td != nullptr) ? td : bd;
+        if (ref == nullptr) {
+            return;
+        }
+        InsightDiffRow row;
+        row.rule_id = ref->rule_id;
+        row.category = ref->category;
+        row.in_base = (bd != nullptr);
+        row.in_target = (td != nullptr);
+        if (bd != nullptr) {
+            row.base_severity = bd->severity;
+            row.base_confidence = bd->confidence;
+            row.base_impact_score = bd->impact_score;
+            row.base_truncated = bd->truncated_evidence;
+        }
+        if (td != nullptr) {
+            row.target_severity = td->severity;
+            row.target_confidence = td->confidence;
+            row.target_impact_score = td->impact_score;
+            row.target_truncated = td->truncated_evidence;
+            row.target_related_nodes = td->related_nodes;
+            row.target_related_queries = td->related_queries;
+            row.target_related_http = td->related_http;
+            row.target_related_symbols = td->related_symbols;
+        }
+        row.delta_impact_score = static_cast<int32_t>(row.target_impact_score) -
+                                 static_cast<int32_t>(row.base_impact_score);
+        row.title = ref->title;
+        row.description = ref->description;
+        row.recommendation = ref->recommendation;
+        row.origin_file = ref->origin_file;
+        row.origin_func = ref->origin_func;
+        row.origin_line = (td != nullptr && td->origin_line != 0)
+                              ? td->origin_line
+                              : (bd != nullptr ? bd->origin_line : 0);
+
+        if (bd != nullptr && td == nullptr) {
+            if (missing_side_unreliable(*bd, /*missing_is_target=*/true)) {
+                row.status = InsightDiffStatus::Incomplete;
+            } else {
+                row.status = InsightDiffStatus::Fixed;
+            }
+        } else if (bd == nullptr && td != nullptr) {
+            if (missing_side_unreliable(*td, /*missing_is_target=*/false)) {
+                row.status = InsightDiffStatus::Incomplete;
+            } else {
+                row.status = InsightDiffStatus::New;
+            }
+        } else {
+            const int sev_delta =
+                static_cast<int>(td->severity) - static_cast<int>(bd->severity);
+            constexpr int32_t kImpactNoise = 5;
+            const bool mode_sensitive_fn =
+                mode_mismatch &&
+                (ref->category == DiagnosticCategory::Php || ref->rule_id == "mem.hotspot" ||
+                 ref->rule_id == "mem.churn");
+            if (sev_delta > 0 || row.delta_impact_score >= kImpactNoise) {
+                row.status = (bd->truncated_evidence || mode_sensitive_fn)
+                                 ? InsightDiffStatus::Incomplete
+                                 : InsightDiffStatus::Regressed;
+            } else if (sev_delta < 0 || row.delta_impact_score <= -kImpactNoise) {
+                row.status = (td->truncated_evidence || mode_sensitive_fn)
+                                 ? InsightDiffStatus::Incomplete
+                                 : InsightDiffStatus::Improved;
+            } else {
+                row.status = InsightDiffStatus::Unchanged;
+            }
+        }
+
+        switch (row.status) {
+            case InsightDiffStatus::Fixed:
+                ++out.fixed_count;
+                break;
+            case InsightDiffStatus::New:
+                ++out.new_count;
+                break;
+            case InsightDiffStatus::Regressed:
+                ++out.regressed_count;
+                break;
+            case InsightDiffStatus::Improved:
+                ++out.improved_count;
+                break;
+            case InsightDiffStatus::Incomplete:
+                ++out.incomplete_count;
+                break;
+            case InsightDiffStatus::Unchanged:
+                ++out.unchanged_count;
+                break;
+        }
+        out.items.push_back(std::move(row));
+    };
+
+    for (auto& [bkey, bucket] : buckets) {
+        (void)bkey;
+        auto by_line = [](const Diagnostic* a, const Diagnostic* b) {
+            if (a->origin_line != b->origin_line) {
+                return a->origin_line < b->origin_line;
+            }
+            return a->group_key < b->group_key;
+        };
+        std::sort(bucket.base.begin(), bucket.base.end(), by_line);
+        std::sort(bucket.target.begin(), bucket.target.end(), by_line);
+
+        const size_t full_m = bucket.base.size();
+        const size_t full_n = bucket.target.size();
+        if (full_m == full_n) {
+            for (size_t k = 0; k < full_m; ++k) {
+                emit_pair(bucket.base[k], bucket.target[k]);
+            }
+            continue;
+        }
+
+        const bool swapped = (full_m > full_n);
+        const auto& small_vec = swapped ? bucket.target : bucket.base;
+        const auto& large_vec = swapped ? bucket.base : bucket.target;
+        const size_t s_len = small_vec.size();
+        const size_t l_len = large_vec.size();
+        const size_t diff = l_len - s_len;
+
+        auto emit_oriented = [&](const Diagnostic* small_item, const Diagnostic* large_item) {
+            if (swapped) {
+                emit_pair(large_item, small_item);
+            } else {
+                emit_pair(small_item, large_item);
+            }
+        };
+
+        if (s_len == 0) {
+            for (const auto* item : large_vec) {
+                emit_oriented(nullptr, item);
+            }
+            continue;
+        }
+
+        constexpr size_t limit = Runtime::kMaxQueriesPerRequest;
+        constexpr size_t kMaxChoiceBytes = (limit / 2 + 1) * (limit - limit / 2 + 1);
+        const size_t cols = diff + 1;
+        if ((s_len + 1) <= kMaxChoiceBytes / cols) {
+            constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max() / 4;
+            std::vector<uint64_t> prev_dp(cols, 0);
+            std::vector<uint64_t> curr_dp(cols, kInf);
+            std::vector<uint8_t> choice((s_len + 1) * cols, 0);
+
+            for (size_t k = 1; k <= diff; ++k) {
+                choice[k] = 1;
+            }
+            for (size_t i = 1; i <= s_len; ++i) {
+                const uint32_t sl = small_vec[i - 1]->origin_line;
+                for (size_t k = 0; k <= diff; ++k) {
+                    const uint32_t ll = large_vec[i + k - 1]->origin_line;
+                    const uint64_t dist = (sl >= ll) ? static_cast<uint64_t>(sl - ll)
+                                                     : static_cast<uint64_t>(ll - sl);
+                    uint64_t best = prev_dp[k] + dist;
+                    uint8_t ch = 0;
+                    if (k > 0 && curr_dp[k - 1] < best) {
+                        best = curr_dp[k - 1];
+                        ch = 1;
+                    }
+                    curr_dp[k] = best;
+                    choice[i * cols + k] = ch;
+                }
+                prev_dp.swap(curr_dp);
+                std::fill(curr_dp.begin(), curr_dp.end(), kInf);
+            }
+
+            std::vector<std::pair<const Diagnostic*, const Diagnostic*>> aligned;
+            aligned.reserve(l_len);
+            size_t i = s_len;
+            size_t k = diff;
+            while (i > 0 || k > 0) {
+                if (choice[i * cols + k] == 1 && k > 0) {
+                    aligned.emplace_back(nullptr, large_vec[i + k - 1]);
+                    --k;
+                } else {
+                    aligned.emplace_back(small_vec[i - 1], large_vec[i + k - 1]);
+                    --i;
+                }
+            }
+            std::reverse(aligned.begin(), aligned.end());
+            for (const auto& [si, li] : aligned) {
+                emit_oriented(si, li);
+            }
+        } else {
+            for (size_t k = 0; k < s_len; ++k) {
+                emit_oriented(small_vec[k], large_vec[k]);
+            }
+            for (size_t k = s_len; k < l_len; ++k) {
+                emit_oriented(nullptr, large_vec[k]);
+            }
+        }
+    }
+
+    auto status_rank = [](InsightDiffStatus st) noexcept -> int {
+        switch (st) {
+            case InsightDiffStatus::New:
+                return 0;
+            case InsightDiffStatus::Regressed:
+                return 1;
+            case InsightDiffStatus::Fixed:
+                return 2;
+            case InsightDiffStatus::Improved:
+                return 3;
+            case InsightDiffStatus::Incomplete:
+                return 4;
+            case InsightDiffStatus::Unchanged:
+                return 5;
+        }
+        return 6;
+    };
+
+    std::sort(out.items.begin(),
+              out.items.end(),
+              [&](const InsightDiffRow& a, const InsightDiffRow& b) {
+                  const int ra = status_rank(a.status);
+                  const int rb = status_rank(b.status);
+                  if (ra != rb) return ra < rb;
+                  const uint8_t sa = std::max(
+                      a.in_base ? static_cast<uint8_t>(a.base_severity) : uint8_t{0},
+                      a.in_target ? static_cast<uint8_t>(a.target_severity) : uint8_t{0});
+                  const uint8_t sb = std::max(
+                      b.in_base ? static_cast<uint8_t>(b.base_severity) : uint8_t{0},
+                      b.in_target ? static_cast<uint8_t>(b.target_severity) : uint8_t{0});
+                  if (sa != sb) return sa > sb;
+                  const uint32_t da =
+                      static_cast<uint32_t>(a.delta_impact_score < 0 ? -a.delta_impact_score
+                                                                     : a.delta_impact_score);
+                  const uint32_t db =
+                      static_cast<uint32_t>(b.delta_impact_score < 0 ? -b.delta_impact_score
+                                                                     : b.delta_impact_score);
+                  if (da != db) return da > db;
+                  const uint32_t ma = std::max(a.base_impact_score, a.target_impact_score);
+                  const uint32_t mb = std::max(b.base_impact_score, b.target_impact_score);
+                  if (ma != mb) return ma > mb;
+                  if (a.rule_id != b.rule_id) return a.rule_id < b.rule_id;
+                  if (a.origin_file != b.origin_file) return a.origin_file < b.origin_file;
+                  if (a.origin_line != b.origin_line) return a.origin_line < b.origin_line;
+                  return a.title < b.title;
+              });
+
+    return out;
+}
+
 CompareResult compare_traces(const TraceData& base_trace,
                              const AnalysisResult& base_analysis,
                              const TraceData& target_trace,
@@ -375,8 +795,12 @@ CompareResult compare_traces(const TraceData& base_trace,
         row.delta_total_ns = signed_diff(row.target_total_ns, row.base_total_ns);
         row.delta_errors = signed_diff(row.target_errors, row.base_errors);
 
-        const bool base_sql_inc = res.base_queries_truncated;
-        const bool target_sql_inc = res.target_queries_truncated;
+        const bool base_sql_inc = res.base_queries_truncated ||
+                                  (base_trace.header.version != 0 &&
+                                   base_trace.header.version < kTraceFormatVersionV2);
+        const bool target_sql_inc = res.target_queries_truncated ||
+                                    (target_trace.header.version != 0 &&
+                                     target_trace.header.version < kTraceFormatVersionV2);
 
         row.n_plus_one_fixed = (row.base_n_plus_one && !row.target_n_plus_one && !target_sql_inc);
         row.n_plus_one_new = (!row.base_n_plus_one && row.target_n_plus_one && !base_sql_inc);
@@ -579,8 +1003,13 @@ CompareResult compare_traces(const TraceData& base_trace,
               });
 
     // 3. Outbound HTTP diff bucketed by (method, host, endpoint, origin_file, origin_func)
-    // with line-ordered call-site matching and HTTP truncation awareness.
-    const bool http_truncated_either = res.base_http_truncated || res.target_http_truncated;
+    // with line-ordered call-site matching and HTTP truncation / v1-v2 compatibility awareness.
+    const bool base_has_http_cap =
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersionV3);
+    const bool target_has_http_cap =
+        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV3);
+    const bool http_truncated_either = res.base_http_truncated || res.target_http_truncated ||
+                                       !base_has_http_cap || !target_has_http_cap;
     auto make_http_bucket_key = [](const HttpGroupSummary& g) -> std::string {
         std::string k;
         k.reserve(g.method.size() + g.host.size() + g.endpoint.size() + g.origin_file.size() +
@@ -791,6 +1220,17 @@ CompareResult compare_traces(const TraceData& base_trace,
                   if (a.host != b.host) return a.host < b.host;
                   return a.endpoint < b.endpoint;
               });
+
+    // 4. Compare automated insights across base and target traces (reusing AnalysisResult).
+    // Lift display-only top-N hotspot caps so an unchanged hotspot falling from rank 5 to 6
+    // is never falsely reported as fixed or new.
+    DiagnosisConfig cmp_diag_cfg{};
+    cmp_diag_cfg.max_php_hotspots = std::numeric_limits<size_t>::max();
+    cmp_diag_cfg.max_mem_hotspots = std::numeric_limits<size_t>::max();
+    const DiagnosisResult base_diag = diagnose_trace(base_trace, base_analysis, cmp_diag_cfg);
+    const DiagnosisResult target_diag = diagnose_trace(target_trace, target_analysis, cmp_diag_cfg);
+    res.insights = compare_diagnoses(
+        base_trace, base_analysis, base_diag, target_trace, target_analysis, target_diag);
 
     return res;
 }

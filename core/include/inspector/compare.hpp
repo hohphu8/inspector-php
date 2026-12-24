@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "inspector/analyzer.hpp"
+#include "inspector/diagnosis.hpp"
 #include "inspector/trace_format.hpp"
 
 namespace inspector {
@@ -15,6 +16,15 @@ enum class DiffStatus : uint8_t {
     Regressed  = 2,
     Added      = 3,
     Removed    = 4,
+    Incomplete = 5,
+};
+
+enum class InsightDiffStatus : uint8_t {
+    Unchanged  = 0,
+    Improved   = 1,
+    Regressed  = 2,
+    Fixed      = 3,
+    New        = 4,
     Incomplete = 5,
 };
 
@@ -100,6 +110,62 @@ struct HttpDiffRow {
     DiffStatus status = DiffStatus::Unchanged;
 };
 
+struct InsightDiffRow {
+    std::string rule_id;
+    DiagnosticCategory category = DiagnosticCategory::Request;
+    InsightDiffStatus status = InsightDiffStatus::Unchanged;
+
+    bool in_base = false;
+    bool in_target = false;
+
+    DiagnosticSeverity base_severity = DiagnosticSeverity::Info;
+    DiagnosticSeverity target_severity = DiagnosticSeverity::Info;
+    DiagnosticConfidence base_confidence = DiagnosticConfidence::Low;
+    DiagnosticConfidence target_confidence = DiagnosticConfidence::Low;
+
+    uint32_t base_impact_score = 0;
+    uint32_t target_impact_score = 0;
+    int32_t delta_impact_score = 0;
+
+    std::string title;
+    std::string description;
+    std::string recommendation;
+    std::string origin_file;
+    std::string origin_func;
+    uint32_t origin_line = 0;
+
+    bool base_truncated = false;
+    bool target_truncated = false;
+
+    std::vector<uint32_t> target_related_nodes;
+    std::vector<uint32_t> target_related_queries;
+    std::vector<uint32_t> target_related_http;
+    std::vector<uint32_t> target_related_symbols;
+};
+
+struct InsightCompareSummary {
+    BottleneckKind base_primary_bottleneck = BottleneckKind::None;
+    BottleneckKind target_primary_bottleneck = BottleneckKind::None;
+    std::string base_headline;
+    std::string target_headline;
+
+    uint32_t base_total = 0;
+    uint32_t target_total = 0;
+    uint32_t base_critical = 0;
+    uint32_t target_critical = 0;
+    uint32_t base_warning = 0;
+    uint32_t target_warning = 0;
+
+    uint32_t fixed_count = 0;
+    uint32_t new_count = 0;
+    uint32_t regressed_count = 0;
+    uint32_t improved_count = 0;
+    uint32_t unchanged_count = 0;
+    uint32_t incomplete_count = 0;
+
+    std::vector<InsightDiffRow> items;
+};
+
 struct CompareResult {
     bool base_incomplete = false;
     bool target_incomplete = false;
@@ -151,9 +217,18 @@ struct CompareResult {
     std::vector<FunctionDiffRow> functions;
     std::vector<QueryDiffRow> queries;
     std::vector<HttpDiffRow> http_requests;
+    InsightCompareSummary insights;
 };
 
 [[nodiscard]] const char* diff_status_str(DiffStatus status) noexcept;
+[[nodiscard]] const char* insight_diff_status_str(InsightDiffStatus status) noexcept;
+
+[[nodiscard]] InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
+                                                      const AnalysisResult& base_analysis,
+                                                      const DiagnosisResult& base_diag,
+                                                      const TraceData& target_trace,
+                                                      const AnalysisResult& target_analysis,
+                                                      const DiagnosisResult& target_diag);
 
 [[nodiscard]] CompareResult compare_traces(const TraceData& base_trace,
                                            const AnalysisResult& base_analysis,
