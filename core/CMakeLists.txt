@@ -1,6 +1,7 @@
 add_library(inspector_core STATIC
     src/analyzer.cpp
     src/compare.cpp
+    src/diagnosis.cpp
     src/http_analyzer.cpp
     src/runtime.cpp
     src/socket_transport.cpp
