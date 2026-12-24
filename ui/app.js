@@ -88,6 +88,7 @@
     compareLoading: false,
     compareError: "",
     compareFnFilter: "all",
+    compareInsightFilter: "all",
     compareFnSearch: "",
     compareSortKey: "delta_self_ns",
     compareSortDesc: true,
@@ -1178,6 +1179,7 @@
     state.diagnosisLoading = false;
     state.insightsCategoryFilter = "all";
     state.insightsSeverityFilter = "all";
+    state.compareInsightFilter = "all";
     state.highlightedQueryIndices.clear();
     state.highlightedHttpIndices.clear();
     state.highlightedHotspotSymbolIds.clear();
@@ -3751,6 +3753,140 @@
       )
       .join("");
 
+    const ins = cmp.insights || null;
+    const insItems = (ins && ins.items) || [];
+    const insCounts = {
+      all: insItems.length,
+      new: ins ? ins.new_count || 0 : 0,
+      regressed: ins ? ins.regressed_count || 0 : 0,
+      fixed: ins ? ins.fixed_count || 0 : 0,
+      improved: ins ? ins.improved_count || 0 : 0,
+      incomplete: ins ? ins.incomplete_count || 0 : 0,
+      unchanged: ins ? ins.unchanged_count || 0 : 0,
+    };
+    if (state.compareInsightFilter !== "all" && (insCounts[state.compareInsightFilter] || 0) === 0) {
+      state.compareInsightFilter = "all";
+    }
+
+    const insStatusBadge = (st) => {
+      if (st === "fixed") return '<span class="badge badge-ok">FIXED</span>';
+      if (st === "improved") return '<span class="badge badge-ok">IMPROVED</span>';
+      if (st === "new") return '<span class="badge badge-err">NEW</span>';
+      if (st === "regressed") return '<span class="badge badge-err">REGRESSED</span>';
+      if (st === "incomplete") return '<span class="badge badge-warn">INCOMPLETE</span>';
+      return '<span class="badge badge-muted">UNCHANGED</span>';
+    };
+
+    const insVisible = [];
+    for (let i = 0; i < insItems.length; i++) {
+      if (state.compareInsightFilter !== "all" && insItems[i].status !== state.compareInsightFilter) continue;
+      insVisible.push({ item: insItems[i], origIdx: i });
+    }
+
+    const insChipDefs = [
+      ["all", `All (${insCounts.all})`],
+      ["new", `New (${insCounts.new})`],
+      ["regressed", `Regressed (${insCounts.regressed})`],
+      ["fixed", `Fixed (${insCounts.fixed})`],
+      ["improved", `Improved (${insCounts.improved})`],
+      ["incomplete", `Incomplete (${insCounts.incomplete})`],
+      ["unchanged", `Unchanged (${insCounts.unchanged})`],
+    ].filter(([k]) => k === "all" || insCounts[k] > 0);
+
+    const insChipsHtml = insChipDefs
+      .map(
+        ([k, lbl]) =>
+          `<button class="chip${state.compareInsightFilter === k ? " active" : ""}" data-cmp-ins-filter="${k}">${lbl}</button>`
+      )
+      .join("");
+
+    const canInspectCmpInsight = (item) => {
+      if (!item.in_target) return false;
+      const queries = (state.detail && state.detail.queries) || [];
+      const httpReqs = (state.detail && state.detail.http_requests) || [];
+      const symbols = (state.detail && state.detail.symbols) || {};
+      const hasNodes = (item.target_related_nodes || []).some((id) => state.nodesById.has(id));
+      const hasQueries = (item.target_related_queries || []).some((q) => q >= 0 && q < queries.length);
+      const hasHttp = (item.target_related_http || []).some((h) => h >= 0 && h < httpReqs.length);
+      const hasSyms = (item.target_related_symbols || []).some((id) => Boolean(symbols[String(id)]));
+      if (item.category === "database") return hasQueries || queries.length > 0;
+      if (item.category === "network") return hasHttp || httpReqs.length > 0;
+      if (item.category === "memory") return detailHasMemory() || hasNodes || hasSyms;
+      if (item.category === "php") return hasNodes || hasSyms;
+      return hasNodes;
+    };
+
+    const cmpPrimaryLabel = (kind, isIncomplete) =>
+      isIncomplete && kind === "none" ? "Partial data" : insightPrimaryLabel(kind);
+
+    const insightsSection = ins
+      ? `
+        <div class="compare-section-head">
+          <h3>Insights Diff (${insItems.length})</h3>
+          <div class="compare-controls">
+            <span class="muted">${esc(cmpPrimaryLabel(ins.base_primary_bottleneck, Boolean(meta.base_incomplete)))} &rarr; ${esc(cmpPrimaryLabel(ins.target_primary_bottleneck, Boolean(meta.target_incomplete)))}</span>
+            ${insItems.length > 0 ? `<div class="quick-filters">${insChipsHtml}</div>` : ""}
+          </div>
+        </div>
+        ${
+          insItems.length === 0
+            ? '<div class="insights-clean-card">No bottlenecks detected in either Base or Target trace.</div>'
+            : `<div class="compare-insights-list">${insVisible
+                .map(({ item, origIdx }) => {
+                  const origin = item.origin_file
+                    ? `${item.origin_file}${item.origin_line > 0 ? `:${item.origin_line}` : ""}${item.origin_func ? ` (${item.origin_func})` : ""}`
+                    : item.origin_func || "";
+                  let impactStr;
+                  if (item.status === "incomplete" && !item.in_target) {
+                    impactStr = `${item.base_impact_score} &rarr; N/A`;
+                  } else if (item.status === "incomplete" && !item.in_base) {
+                    impactStr = `N/A &rarr; ${item.target_impact_score}`;
+                  } else if (item.status === "incomplete") {
+                    impactStr = `${item.base_impact_score} &rarr; ${item.target_impact_score} (partial)`;
+                  } else {
+                    impactStr = `${item.base_impact_score} &rarr; ${item.target_impact_score} (${fmtSignedInt(item.delta_impact_score)})`;
+                  }
+                  const impactCls =
+                    item.status === "fixed" || item.status === "improved"
+                      ? "delta-better"
+                      : item.status === "new" || item.status === "regressed"
+                        ? "delta-worse"
+                        : "delta-neutral";
+                  const inspectBtn = canInspectCmpInsight(item)
+                    ? `<button class="btn btn-sm" data-cmp-ins-jump="${origIdx}">Inspect in Target</button>`
+                    : "";
+                  return `
+                    <div class="compare-insight-row st-${esc(item.status)}">
+                      <div class="compare-insight-head">
+                        <div class="insight-title-row">
+                          ${insStatusBadge(item.status)}
+                          <span class="badge badge-muted">${esc(item.category)}</span>
+                          <span class="insight-title">${esc(item.title)}</span>
+                          <span class="insight-rule-id">${esc(item.rule_id)}</span>
+                        </div>
+                        <div class="compare-insight-right">
+                          <span class="mono ${impactCls}" title="Impact score delta (Base -> Target)">impact ${impactStr}</span>
+                          ${inspectBtn}
+                        </div>
+                      </div>
+                      ${origin ? `<div class="insight-origin">${esc(origin)}</div>` : ""}
+                      ${item.description ? `<div class="insight-desc">${esc(item.description)}</div>` : ""}
+                    </div>`;
+                })
+                .join("")}</div>`
+        }`
+      : "";
+
+    const insNetBad = ins ? (ins.new_count || 0) + (ins.regressed_count || 0) : 0;
+    const insNetGood = ins ? (ins.fixed_count || 0) + (ins.improved_count || 0) : 0;
+    const insKpiCls = insNetBad > 0 ? "delta-worse" : insNetGood > 0 ? "delta-better" : "delta-neutral";
+    const insKpiVal = ins
+      ? `${ins.fixed_count || 0} fixed · ${ins.new_count || 0} new`
+      : "N/A";
+    const insKpiSub = ins
+      ? `reg=${ins.regressed_count || 0} · imp=${ins.improved_count || 0}${ins.incomplete_count > 0 ? ` · inc=${ins.incomplete_count}` : ""}`
+      : "";
+
     root.innerHTML = `
       <div class="compare-banner">
         <div class="compare-endpoints">
@@ -3824,8 +3960,14 @@
           <div class="kpi-value ${deltaClass(del.http_wall_ns !== undefined ? del.http_wall_ns : del.total_http_ns || 0)}">${fmtSignedInt(del.total_http_requests || 0)} (${fmtSignedDur(del.http_wall_ns !== undefined ? del.http_wall_ns : del.total_http_ns || 0)} wall)</div>
           <div class="kpi-delta neutral">${cmp.base.http_count || 0} &rarr; ${cmp.target.http_count || 0} req · sum ${fmtSignedDur(del.total_http_ns || 0)} · err ${fmtSignedInt(del.http_errors || 0)}</div>
         </div>
+        <div class="kpi">
+          <div class="kpi-label">Insights Diff</div>
+          <div class="kpi-value ${insKpiCls}">${insKpiVal}</div>
+          <div class="kpi-delta neutral">${insKpiSub}</div>
+        </div>
       </div>
 
+      ${insightsSection}
       ${sqlSection}
       ${httpSection}
 
@@ -4635,6 +4777,90 @@
       return;
     }
 
+    const insChip = e.target.closest("[data-cmp-ins-filter]");
+    if (insChip) {
+      state.compareInsightFilter = insChip.dataset.cmpInsFilter || "all";
+      renderCompare();
+      return;
+    }
+
+    const insJump = e.target.closest("[data-cmp-ins-jump]");
+    if (insJump && state.compareData && state.compareData.insights && state.detail) {
+      const item = (state.compareData.insights.items || [])[Number(insJump.dataset.cmpInsJump)];
+      if (item && item.in_target) {
+        const syntheticDiag = {
+          rule_id: item.rule_id,
+          category: item.category,
+          related_nodes: item.target_related_nodes || [],
+          related_queries: item.target_related_queries || [],
+          related_http: item.target_related_http || [],
+          related_symbols: item.target_related_symbols || [],
+        };
+        const { relNodes, relQueries, relHttp, relSymbols } = validRelatedForDiagnostic(syntheticDiag);
+        if (item.category === "database") {
+          if (relQueries.length > 0) {
+            state.highlightedQueryIndices = new Set(relQueries);
+            state.dirtyTabs.database = true;
+            activateTab("database");
+            const r = els.dbQueriesBody.querySelector("tr.row-highlight");
+            if (r) r.scrollIntoView({ block: "center" });
+          } else {
+            activateTab("database");
+          }
+        } else if (item.category === "network") {
+          if (relHttp.length > 0) {
+            state.highlightedHttpIndices = new Set(relHttp);
+            state.dirtyTabs.network = true;
+            activateTab("network");
+            const r = els.netWaterfallBody.querySelector("tr.row-highlight");
+            if (r) r.scrollIntoView({ block: "center" });
+          } else {
+            activateTab("network");
+          }
+        } else if (item.category === "memory" && detailHasMemory()) {
+          setViewMode("flame");
+          setFlameMetric("mem_growth");
+          state.dirtyTabs.flame = true;
+          activateTab("flame");
+          if (relSymbols.length > 0) {
+            const sym = state.detail.symbols[String(relSymbols[0])];
+            if (sym) {
+              els.flameSearch.value = sym.name;
+              state.searchQuery = sym.name;
+              state.searchExactTarget = { name: sym.name, filename: sym.filename || "" };
+              recomputeFlameSearch();
+              renderFlameGraph();
+              if (state.searchMatches.length > 0) jumpToSearchMatch(1);
+            }
+          } else {
+            els.flameSearch.value = "";
+            state.searchQuery = "";
+            state.searchExactTarget = null;
+            recomputeFlameSearch();
+            resetZoom(false);
+          }
+        } else if (relNodes.length > 0) {
+          const bestId = pickBestNodeId(relNodes, syntheticDiag);
+          const n = state.nodesById.get(bestId);
+          if (n) {
+            if (state.viewMode !== "timeline") setViewMode("timeline");
+            state.selectedSpan = { type: "php", nodeId: bestId };
+            state.rangeSelect = null;
+            state.dirtyTabs.flame = true;
+            activateTab("flame");
+            const dur = Math.max(1, n.end_ns - n.start_ns);
+            const pad = Math.max(dur * 0.2, 10_000);
+            renderSpanInspector();
+            zoomToSelectedSpan(Math.max(0, n.start_ns - pad), Math.min(activeTotalDurNs(), n.end_ns + pad));
+          }
+        } else if (relSymbols.length > 0) {
+          const sym = state.detail.symbols[String(relSymbols[0])];
+          if (sym) jumpToSymbolInTimeline(sym.name, sym.filename || "");
+        }
+      }
+      return;
+    }
+
     const fnRow = e.target.closest("tr[data-cmp-fn]");
     if (fnRow && state.detail) {
       jumpToSymbolInTimeline(fnRow.dataset.cmpFn, fnRow.dataset.cmpFile || "");
@@ -4758,6 +4984,7 @@
     state.diagnosisLoading = false;
     state.insightsCategoryFilter = "all";
     state.insightsSeverityFilter = "all";
+    state.compareInsightFilter = "all";
     state.highlightedQueryIndices.clear();
     state.highlightedHttpIndices.clear();
     state.highlightedHotspotSymbolIds.clear();

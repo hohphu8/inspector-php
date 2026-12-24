@@ -646,6 +646,25 @@ void print_compare(const inspector::TraceData& base_data,
                     cmp.fixed_repeated_http,
                     cmp.new_repeated_http);
     }
+    const auto& ins = cmp.insights;
+    const char* base_bn = (cmp.base_incomplete &&
+                           ins.base_primary_bottleneck == inspector::BottleneckKind::None)
+                              ? "partial"
+                              : inspector::bottleneck_kind_str(ins.base_primary_bottleneck);
+    const char* target_bn = (cmp.target_incomplete &&
+                             ins.target_primary_bottleneck == inspector::BottleneckKind::None)
+                                ? "partial"
+                                : inspector::bottleneck_kind_str(ins.target_primary_bottleneck);
+    std::printf("Insights: %s -> %s | fixed=%" PRIu32 " new=%" PRIu32 " regressed=%" PRIu32
+                " improved=%" PRIu32 " unchanged=%" PRIu32 " incomplete=%" PRIu32 "\n",
+                base_bn,
+                target_bn,
+                ins.fixed_count,
+                ins.new_count,
+                ins.regressed_count,
+                ins.improved_count,
+                ins.unchanged_count,
+                ins.incomplete_count);
 
     if (!cmp.functions.empty()) {
         std::printf("\nFunction Diff (top 20 by |delta self|):\n");
@@ -752,6 +771,48 @@ void print_compare(const inspector::TraceData& base_data,
                 if (!h.origin_func.empty()) {
                     std::printf(" (%s)", h.origin_func.c_str());
                 }
+            }
+            std::printf("\n");
+        }
+    }
+
+    if (!ins.items.empty()) {
+        std::printf("\nInsights Diff:\n");
+        for (const auto& item : ins.items) {
+            std::printf("  [%-10s %-8s] %-24s ",
+                        inspector::insight_diff_status_str(item.status),
+                        inspector::diagnostic_category_str(item.category),
+                        item.rule_id.c_str());
+            if (item.status == inspector::InsightDiffStatus::Incomplete && !item.in_target) {
+                std::printf("impact %" PRIu32 "->N/A  %s",
+                            item.base_impact_score,
+                            item.title.c_str());
+            } else if (item.status == inspector::InsightDiffStatus::Incomplete && !item.in_base) {
+                std::printf("impact N/A->%" PRIu32 "  %s",
+                            item.target_impact_score,
+                            item.title.c_str());
+            } else if (item.status == inspector::InsightDiffStatus::Incomplete) {
+                std::printf("impact %" PRIu32 "->%" PRIu32 " (partial)  %s",
+                            item.base_impact_score,
+                            item.target_impact_score,
+                            item.title.c_str());
+            } else {
+                std::printf("impact %" PRIu32 "->%" PRIu32 " (%+" PRId32 ")  %s",
+                            item.base_impact_score,
+                            item.target_impact_score,
+                            item.delta_impact_score,
+                            item.title.c_str());
+            }
+            if (!item.origin_file.empty()) {
+                std::printf(" @ %s", item.origin_file.c_str());
+                if (item.origin_line > 0) {
+                    std::printf(":%" PRIu32, item.origin_line);
+                }
+                if (!item.origin_func.empty()) {
+                    std::printf(" (%s)", item.origin_func.c_str());
+                }
+            } else if (!item.origin_func.empty()) {
+                std::printf(" (%s)", item.origin_func.c_str());
             }
             std::printf("\n");
         }

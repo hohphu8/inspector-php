@@ -987,7 +987,125 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
         out.push_back('}');
     }
 
-    out.append("]}");
+    auto append_u32_vec = [&](const std::vector<uint32_t>& vec) {
+        out.push_back('[');
+        for (size_t k = 0; k < vec.size(); ++k) {
+            if (k > 0) {
+                out.push_back(',');
+            }
+            out.append(std::to_string(vec[k]));
+        }
+        out.push_back(']');
+    };
+
+    const auto& ins = cmp.insights;
+    out.append("],\"insights\":{\"base_primary_bottleneck\":");
+    append_json_string(out, inspector::bottleneck_kind_str(ins.base_primary_bottleneck));
+    out.append(",\"target_primary_bottleneck\":");
+    append_json_string(out, inspector::bottleneck_kind_str(ins.target_primary_bottleneck));
+    out.append(",\"base_headline\":");
+    append_json_string(out, ins.base_headline);
+    out.append(",\"target_headline\":");
+    append_json_string(out, ins.target_headline);
+    out.append(",\"base_total\":");
+    out.append(std::to_string(ins.base_total));
+    out.append(",\"target_total\":");
+    out.append(std::to_string(ins.target_total));
+    out.append(",\"base_critical\":");
+    out.append(std::to_string(ins.base_critical));
+    out.append(",\"target_critical\":");
+    out.append(std::to_string(ins.target_critical));
+    out.append(",\"base_warning\":");
+    out.append(std::to_string(ins.base_warning));
+    out.append(",\"target_warning\":");
+    out.append(std::to_string(ins.target_warning));
+    out.append(",\"fixed_count\":");
+    out.append(std::to_string(ins.fixed_count));
+    out.append(",\"new_count\":");
+    out.append(std::to_string(ins.new_count));
+    out.append(",\"regressed_count\":");
+    out.append(std::to_string(ins.regressed_count));
+    out.append(",\"improved_count\":");
+    out.append(std::to_string(ins.improved_count));
+    out.append(",\"unchanged_count\":");
+    out.append(std::to_string(ins.unchanged_count));
+    out.append(",\"incomplete_count\":");
+    out.append(std::to_string(ins.incomplete_count));
+    out.append(",\"items\":[");
+
+    for (size_t i = 0; i < ins.items.size(); ++i) {
+        const auto& item = ins.items[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"rule_id\":");
+        append_json_string(out, item.rule_id);
+        out.append(",\"category\":");
+        append_json_string(out, inspector::diagnostic_category_str(item.category));
+        out.append(",\"status\":");
+        append_json_string(out, inspector::insight_diff_status_str(item.status));
+        out.append(",\"in_base\":");
+        out.append(item.in_base ? "true" : "false");
+        out.append(",\"in_target\":");
+        out.append(item.in_target ? "true" : "false");
+        out.append(",\"base_severity\":");
+        if (item.in_base) {
+            append_json_string(out, inspector::diagnostic_severity_str(item.base_severity));
+        } else {
+            out.append("null");
+        }
+        out.append(",\"target_severity\":");
+        if (item.in_target) {
+            append_json_string(out, inspector::diagnostic_severity_str(item.target_severity));
+        } else {
+            out.append("null");
+        }
+        out.append(",\"base_confidence\":");
+        if (item.in_base) {
+            append_json_string(out, inspector::diagnostic_confidence_str(item.base_confidence));
+        } else {
+            out.append("null");
+        }
+        out.append(",\"target_confidence\":");
+        if (item.in_target) {
+            append_json_string(out, inspector::diagnostic_confidence_str(item.target_confidence));
+        } else {
+            out.append("null");
+        }
+        out.append(",\"base_impact_score\":");
+        out.append(std::to_string(item.base_impact_score));
+        out.append(",\"target_impact_score\":");
+        out.append(std::to_string(item.target_impact_score));
+        out.append(",\"delta_impact_score\":");
+        out.append(std::to_string(item.delta_impact_score));
+        out.append(",\"title\":");
+        append_json_string(out, item.title);
+        out.append(",\"description\":");
+        append_json_string(out, item.description);
+        out.append(",\"recommendation\":");
+        append_json_string(out, item.recommendation);
+        out.append(",\"origin_file\":");
+        append_json_string(out, item.origin_file);
+        out.append(",\"origin_func\":");
+        append_json_string(out, item.origin_func);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(item.origin_line));
+        out.append(",\"base_truncated\":");
+        out.append(item.base_truncated ? "true" : "false");
+        out.append(",\"target_truncated\":");
+        out.append(item.target_truncated ? "true" : "false");
+        out.append(",\"target_related_nodes\":");
+        append_u32_vec(item.target_related_nodes);
+        out.append(",\"target_related_queries\":");
+        append_u32_vec(item.target_related_queries);
+        out.append(",\"target_related_http\":");
+        append_u32_vec(item.target_related_http);
+        out.append(",\"target_related_symbols\":");
+        append_u32_vec(item.target_related_symbols);
+        out.push_back('}');
+    }
+
+    out.append("]}}");
     return out;
 }
 

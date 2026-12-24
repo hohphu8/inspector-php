@@ -1797,3 +1797,57 @@ input[type="search"]:focus {
     gap: 8px;
   }
 }
+
+/* ---- Compare Insights Diff (CK18.4) ---- */
+
+.compare-insights-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.compare-insight-row {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.compare-insight-row.st-fixed,
+.compare-insight-row.st-improved {
+  border-left-color: var(--ok);
+}
+
+.compare-insight-row.st-new,
+.compare-insight-row.st-regressed {
+  border-left-color: var(--err);
+}
+
+.compare-insight-row.st-incomplete {
+  border-left-color: var(--warn);
+}
+
+.compare-insight-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.compare-insight-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-size: 12px;
+}
