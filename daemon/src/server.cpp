@@ -8,7 +8,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -299,7 +301,7 @@ void Server::evict_idle_clients(uint64_t now_ns) noexcept {
     }
 }
 
-bool Server::clear_and_wait() {
+bool Server::clear_and_wait(bool include_pinned) {
     std::unique_lock<std::mutex> lock(queue_mu_);
     if (!worker_active_) {
         return false;
@@ -308,12 +310,77 @@ bool Server::clear_and_wait() {
     const uint64_t my_gen = current_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     // Tag new arrivals now, but keep older queued frames until SQLite confirms the delete.
     pending_clear_gen_ = my_gen;
+    pending_clear_include_pinned_ = pending_clear_include_pinned_ || include_pinned;
     queue_cv_.notify_one();
 
     clear_cv_.wait(lock, [&]() {
         return completed_clear_gen_ >= my_gen || !worker_active_;
     });
     return completed_clear_gen_ >= my_gen && clear_ok_;
+}
+
+bool Server::run_cleanup_and_wait(CleanupStats* last_pass_out) {
+    std::unique_lock<std::mutex> lock(queue_mu_);
+    if (!worker_active_) {
+        return false;
+    }
+    const uint64_t seq = ++pending_cleanup_seq_;
+    queue_cv_.notify_one();
+    clear_cv_.wait(lock, [&]() {
+        return completed_cleanup_seq_ >= seq || !worker_active_;
+    });
+    if (completed_cleanup_seq_ < seq) {
+        return false;
+    }
+    if (last_pass_out != nullptr) {
+        *last_pass_out = last_manual_cleanup_;
+    }
+    return last_manual_cleanup_.ok;
+}
+
+void Server::set_retention_policy(const RetentionPolicy& policy) {
+    {
+        std::lock_guard<std::mutex> lock(retention_mu_);
+        retention_policy_ = policy;
+    }
+    queue_cv_.notify_one();
+}
+
+RetentionPolicy Server::retention_policy() const {
+    std::lock_guard<std::mutex> lock(retention_mu_);
+    return retention_policy_;
+}
+
+CleanupStats Server::cleanup_stats() const {
+    std::lock_guard<std::mutex> lock(retention_mu_);
+    return cumulative_cleanup_;
+}
+
+CleanupStats Server::execute_retention_pass(bool notify_even_if_zero) {
+    const RetentionPolicy pol = retention_policy();
+    const CleanupStats pass = storage_.enforce_retention(pol);
+    CleanupStats snap;
+    {
+        std::lock_guard<std::mutex> lock(retention_mu_);
+        cumulative_cleanup_.deleted_total += pass.deleted_total;
+        cumulative_cleanup_.deleted_by_age += pass.deleted_by_age;
+        cumulative_cleanup_.deleted_by_count += pass.deleted_by_count;
+        cumulative_cleanup_.deleted_by_size += pass.deleted_by_size;
+        cumulative_cleanup_.wal_checkpoints += pass.wal_checkpoints;
+        cumulative_cleanup_.vacuum_steps += pass.vacuum_steps;
+        cumulative_cleanup_.last_cleanup_ts = pass.last_cleanup_ts;
+        if (pass.ok) {
+            cumulative_cleanup_.pinned_blocked = pass.pinned_blocked;
+        }
+        snap = cumulative_cleanup_;
+    }
+    if (!pass.ok) {
+        storage_errors_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (on_storage_ && ((pass.ok && notify_even_if_zero) || pass.deleted_total > 0)) {
+        on_storage_(storage_.get_metrics(), snap, pass.deleted_total);
+    }
+    return pass;
 }
 
 void Server::enqueue_raw_frame(std::vector<uint8_t>&& payload, uint64_t frame_gen) {
@@ -365,19 +432,39 @@ void Server::ingest_worker() {
     std::vector<PendingTrace> decoded_batch;
     raw_batch.reserve(kMaxBatchSize);
     decoded_batch.reserve(kMaxBatchSize);
+    uint64_t ingested_since_cleanup = 0;
+    uint64_t last_cleanup_mono_ns = inspector::monotonic_now_ns();
 
     while (true) {
         uint64_t clear_target_gen = 0;
+        bool clear_include_pinned = false;
+        uint64_t cleanup_target_seq = 0;
+        bool periodic_due = false;
         raw_batch.clear();
         {
+            const RetentionPolicy pol = retention_policy();
+            const bool any_limit = (pol.max_traces > 0 || pol.max_db_size_bytes > 0 ||
+                                    pol.retention_seconds > 0);
+            const uint32_t interval_s = std::max<uint32_t>(1, pol.cleanup_interval_seconds);
+
             std::unique_lock<std::mutex> lock(queue_mu_);
-            queue_cv_.wait(lock, [&]() {
-                return pending_clear_gen_ > completed_clear_gen_ || !raw_queue_.empty() ||
+            auto wake_pred = [&]() {
+                return pending_clear_gen_ > completed_clear_gen_ ||
+                       pending_cleanup_seq_ > completed_cleanup_seq_ || !raw_queue_.empty() ||
                        queue_closed_;
-            });
+            };
+            if (any_limit && pol.cleanup_interval_seconds > 0) {
+                (void)queue_cv_.wait_for(lock, std::chrono::seconds(interval_s), wake_pred);
+            } else {
+                queue_cv_.wait(lock, wake_pred);
+            }
 
             if (pending_clear_gen_ > completed_clear_gen_) {
                 clear_target_gen = pending_clear_gen_;
+                clear_include_pinned = pending_clear_include_pinned_;
+                pending_clear_include_pinned_ = false;
+            } else if (pending_cleanup_seq_ > completed_cleanup_seq_) {
+                cleanup_target_seq = pending_cleanup_seq_;
             } else if (!raw_queue_.empty()) {
                 while (!raw_queue_.empty() && raw_batch.size() < kMaxBatchSize) {
                     queued_bytes_ -= raw_queue_.front().payload.size();
@@ -386,13 +473,26 @@ void Server::ingest_worker() {
                 }
             } else if (queue_closed_) {
                 break;
+            } else if (any_limit && pol.cleanup_interval_seconds > 0) {
+                const uint64_t now_mono = inspector::monotonic_now_ns();
+                if (now_mono - last_cleanup_mono_ns >=
+                    static_cast<uint64_t>(interval_s) * 1'000'000'000ULL) {
+                    periodic_due = true;
+                }
             }
         }
 
         if (clear_target_gen > 0) {
-            const bool ok = storage_.clear_traces();
+            const bool ok = storage_.clear_traces(clear_include_pinned);
+            if (ok && clear_include_pinned) {
+                std::lock_guard<std::mutex> rlock(retention_mu_);
+                cumulative_cleanup_.pinned_blocked = false;
+            }
             if (ok && on_clear_) {
                 on_clear_();
+            }
+            if (ok && on_storage_) {
+                on_storage_(storage_.get_metrics(), cleanup_stats(), 0);
             }
             {
                 std::lock_guard<std::mutex> lock(queue_mu_);
@@ -416,6 +516,28 @@ void Server::ingest_worker() {
             continue;
         }
 
+        if (cleanup_target_seq > 0) {
+            const CleanupStats pass = execute_retention_pass(true);
+            last_cleanup_mono_ns = inspector::monotonic_now_ns();
+            ingested_since_cleanup = 0;
+            {
+                std::lock_guard<std::mutex> lock(queue_mu_);
+                last_manual_cleanup_ = pass;
+                if (cleanup_target_seq > completed_cleanup_seq_) {
+                    completed_cleanup_seq_ = cleanup_target_seq;
+                }
+            }
+            clear_cv_.notify_all();
+            continue;
+        }
+
+        if (periodic_due) {
+            (void)execute_retention_pass(false);
+            last_cleanup_mono_ns = inspector::monotonic_now_ns();
+            ingested_since_cleanup = 0;
+            continue;
+        }
+
         decoded_batch.clear();
         for (auto& item : raw_batch) {
             inspector::TraceData trace;
@@ -430,7 +552,29 @@ void Server::ingest_worker() {
                 .raw_bytes = std::move(item.payload),
             });
         }
+        const size_t batch_n = decoded_batch.size();
         flush_batch(decoded_batch);
+        ingested_since_cleanup += batch_n;
+
+        const RetentionPolicy pol = retention_policy();
+        const bool any_limit = (pol.max_traces > 0 || pol.max_db_size_bytes > 0 ||
+                                pol.retention_seconds > 0);
+        if (any_limit) {
+            uint64_t trigger_n = 64;
+            if (pol.max_traces > 0) {
+                trigger_n = std::clamp<uint64_t>(pol.max_traces / 4, 1, 64);
+            }
+            const uint64_t now_mono = inspector::monotonic_now_ns();
+            const bool time_due =
+                pol.cleanup_interval_seconds > 0 &&
+                (now_mono - last_cleanup_mono_ns) >=
+                    static_cast<uint64_t>(pol.cleanup_interval_seconds) * 1'000'000'000ULL;
+            if (ingested_since_cleanup >= trigger_n || time_due) {
+                (void)execute_retention_pass(false);
+                last_cleanup_mono_ns = now_mono;
+                ingested_since_cleanup = 0;
+            }
+        }
     }
 
     {
