@@ -41,46 +41,73 @@ void bench_symbol_lookup() {
 
 void bench_event_buffer_push() {
     constexpr size_t kCap = 100'000;
-    inspector::EventBuffer buf;
-    buf.allocate(kCap);
-
     const inspector::Event ev{12345, 7, 2, inspector::EventType::FuncBegin, 0};
     constexpr size_t kRounds = 50;
-
-    const uint64_t t0 = inspector::monotonic_now_ns();
-    for (size_t r = 0; r < kRounds; ++r) {
-        buf.reset();
-        for (size_t i = 0; i < kCap; ++i) {
-            buf.push(ev);
-        }
-    }
-    const uint64_t dt = inspector::monotonic_now_ns() - t0;
-    g_sink = buf.size();
-
     const double total_ops = static_cast<double>(kCap) * static_cast<double>(kRounds);
-    std::printf("EventBuffer::push (5M events):          %.2f ns/event\n",
-                static_cast<double>(dt) / total_ops);
+
+    {
+        inspector::EventBuffer buf;
+        buf.allocate(kCap, false);
+        const uint64_t t0 = inspector::monotonic_now_ns();
+        for (size_t r = 0; r < kRounds; ++r) {
+            buf.reset();
+            for (size_t i = 0; i < kCap; ++i) {
+                buf.push(ev);
+            }
+        }
+        const uint64_t dt = inspector::monotonic_now_ns() - t0;
+        g_sink = buf.size();
+        std::printf("EventBuffer::push [mem=off] (5M ev):    %.2f ns/event\n",
+                    static_cast<double>(dt) / total_ops);
+    }
+
+    {
+        inspector::EventBuffer buf;
+        buf.allocate(kCap, true);
+        const uint64_t t0 = inspector::monotonic_now_ns();
+        for (size_t r = 0; r < kRounds; ++r) {
+            buf.reset();
+            for (size_t i = 0; i < kCap; ++i) {
+                buf.push_with_memory(ev, static_cast<int64_t>(1'048'576 + i * 64));
+            }
+        }
+        const uint64_t dt = inspector::monotonic_now_ns() - t0;
+        g_sink = buf.memory_view().size();
+        std::printf("EventBuffer::push [mem=on ] (5M ev):    %.2f ns/event\n",
+                    static_cast<double>(dt) / total_ops);
+    }
 }
 
 void bench_runtime_begin_end_pair() {
     constexpr uint32_t kCalls = 200'000;
-    inspector::Runtime rt;
-    rt.init(kCalls * 2 + 16);
-    rt.on_request_begin(true, inspector::Mode::AlwaysOn);
-    const uint32_t sym = rt.intern_symbol(0x1000, "App", "work", "/app/a.php", 1, 0);
+    for (const bool mem_on : {false, true}) {
+        inspector::Runtime rt;
+        rt.init(kCalls * 2 + 16, mem_on);
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn, 1'048'576);
+        const uint32_t sym = rt.intern_symbol(0x1000, "App", "work", "/app/a.php", 1, 0);
 
-    const uint64_t t0 = inspector::monotonic_now_ns();
-    for (uint32_t i = 0; i < kCalls; ++i) {
-        rt.on_func_begin(0xAAA0, sym, 0);
-        rt.on_func_end(0xAAA0, 0);
+        const uint64_t t0 = inspector::monotonic_now_ns();
+        if (mem_on) {
+            for (uint32_t i = 0; i < kCalls; ++i) {
+                rt.on_func_begin(0xAAA0, sym, 0, 1'048'576 + static_cast<int64_t>(i));
+                rt.on_func_end(0xAAA0, 0, 1'048'576 + static_cast<int64_t>(i) + 64);
+            }
+        } else {
+            for (uint32_t i = 0; i < kCalls; ++i) {
+                rt.on_func_begin(0xAAA0, sym, 0);
+                rt.on_func_end(0xAAA0, 0);
+            }
+        }
+        const uint64_t dt = inspector::monotonic_now_ns() - t0;
+        rt.on_request_end();
+        g_sink = rt.stats().event_count;
+
+        std::printf("Runtime begin+end [mem=%-3s] (200k):     %.2f ns/call (%.2f ns/event)\n",
+                    mem_on ? "on" : "off",
+                    static_cast<double>(dt) / static_cast<double>(kCalls),
+                    static_cast<double>(dt) / static_cast<double>(kCalls * 2));
+        rt.shutdown();
     }
-    const uint64_t dt = inspector::monotonic_now_ns() - t0;
-    rt.on_request_end();
-    g_sink = rt.stats().event_count;
-
-    std::printf("Runtime begin+end pair (200k calls):    %.2f ns/call (incl 2x clock_gettime)\n",
-                static_cast<double>(dt) / static_cast<double>(kCalls));
-    rt.shutdown();
 }
 
 void bench_fiber_churn() {

@@ -5,8 +5,9 @@
 // Usage:
 //   php8.4 benchmarks/laravel_run.php verify      [--app /tmp/inspector-laravel-lab]
 //   php8.4 benchmarks/laravel_run.php verify-http [--app /tmp/inspector-laravel-lab]
-//   php8.4 benchmarks/laravel_run.php bench       [--app /tmp/inspector-laravel-lab] [--rounds 5] [--workers 4]
-//   php8.4 benchmarks/laravel_run.php all         [--app /tmp/inspector-laravel-lab]
+//   php8.4 benchmarks/laravel_run.php bench        [--app /tmp/inspector-laravel-lab] [--rounds 5] [--workers 4]
+//   php8.4 benchmarks/laravel_run.php bench-memory [--app /tmp/inspector-laravel-lab] [--rounds 5] [--workers 4]
+//   php8.4 benchmarks/laravel_run.php all          [--app /tmp/inspector-laravel-lab]
 
 declare(strict_types=1);
 
@@ -25,7 +26,7 @@ $warmupRequests = 40;
 
 for ($i = 1; $i < $argc; $i++) {
     $arg = $argv[$i];
-    if ($i === 1 && in_array($arg, ['verify', 'verify-http', 'bench', 'all'], true)) {
+    if ($i === 1 && in_array($arg, ['verify', 'verify-http', 'bench', 'bench-memory', 'all'], true)) {
         $mode = $arg;
     } elseif ($arg === '--app' && $i + 1 < $argc) {
         $appDir = $argv[++$i];
@@ -779,6 +780,186 @@ function runBenchmarks(
     }
 }
 
+function runMemoryBenchmarks(
+    string $workDir,
+    string $fpmBin,
+    string $extPath,
+    string $daemonBin,
+    string $loadBin,
+    string $scriptPath,
+    int $workers,
+    int $rounds,
+    int $requestsPerRound,
+    int $warmupRequests
+): void {
+    echo "\n=== CK16.1 Laravel 13 + PHP-FPM + OPcache Memory Capture Benchmark ===\n";
+    echo "Workers: {$workers}, Rounds: {$rounds} (alternating order), Requests/round: {$requestsPerRound}, Warmup: {$warmupRequests}\n";
+
+    $routes = [
+        ['/ping', '"route":"ping"'],
+        ['/posts-eager', '"mode":"eager"'],
+        ['/posts-blade', 'Inspector Lab Posts'],
+    ];
+
+    $configs = [
+        'vanilla' => ['use_daemon' => false, 'base_pair' => 'vanilla', 'mem' => false, 'ini' => []],
+        'always_on' => ['use_daemon' => true, 'base_pair' => 'vanilla', 'mem' => false, 'ini' => [
+            '-d', "extension={$extPath}",
+            '-d', 'inspector.enabled=1',
+            '-d', 'inspector.mode=always_on',
+            '-d', 'inspector.memory_enabled=0',
+        ]],
+        'always_mem' => ['use_daemon' => true, 'base_pair' => 'always_on', 'mem' => true, 'ini' => [
+            '-d', "extension={$extPath}",
+            '-d', 'inspector.enabled=1',
+            '-d', 'inspector.mode=always_on',
+            '-d', 'inspector.memory_enabled=1',
+        ]],
+        'deep_64k' => ['use_daemon' => true, 'base_pair' => 'vanilla', 'mem' => false, 'ini' => [
+            '-d', "extension={$extPath}",
+            '-d', 'inspector.enabled=1',
+            '-d', 'inspector.mode=deep',
+            '-d', 'inspector.memory_enabled=0',
+        ]],
+        'deep_mem' => ['use_daemon' => true, 'base_pair' => 'deep_64k', 'mem' => true, 'ini' => [
+            '-d', "extension={$extPath}",
+            '-d', 'inspector.enabled=1',
+            '-d', 'inspector.mode=deep',
+            '-d', 'inspector.memory_enabled=1',
+        ]],
+    ];
+
+    $configNames = array_keys($configs);
+
+    foreach ($routes as [$uri, $expect]) {
+        echo "\n--- Route: {$uri} ---\n";
+        $samples = [];
+        foreach ($configNames as $name) {
+            $samples[$name] = [
+                'rps' => [],
+                'med_ms' => [],
+                'p95_ms' => [],
+                'rss_kb' => [],
+                'events' => [],
+                'stored_counts' => [],
+                'expected_counts' => [],
+                'blob_kb' => [],
+            ];
+        }
+
+        for ($r = 0; $r < $rounds; $r++) {
+            $order = ($r % 2 === 0) ? $configNames : array_reverse($configNames);
+            foreach ($order as $name) {
+                $cfg = $configs[$name];
+                $tag = preg_replace('/[^a-z0-9]/i', '_', "mem_{$uri}_{$name}_r{$r}");
+                $daemon = null;
+                $db = "{$workDir}/bench_{$tag}.sqlite";
+                $sock = "{$workDir}/bench_{$tag}.sock";
+                @unlink($db);
+                @unlink($sock);
+
+                $ini = $cfg['ini'];
+                if ($cfg['use_daemon']) {
+                    $daemon = startDaemon($daemonBin, $sock, $db, null);
+                    $ini[] = '-d';
+                    $ini[] = "inspector.socket={$sock}";
+                }
+
+                $fpm = startLaravelFpm($fpmBin, $workDir, $tag, $workers, $ini);
+                $res = runExactRoute(
+                    $loadBin,
+                    $fpm['sock'],
+                    $scriptPath,
+                    $uri,
+                    $expect,
+                    $requestsPerRound,
+                    $workers,
+                    $warmupRequests
+                );
+                $rssKb = fpmWorkersPeakRssKb($fpm['pid']);
+                stopProcess($fpm);
+
+                $samples[$name]['rps'][] = $res['rps'];
+                $samples[$name]['med_ms'][] = $res['med_ms'];
+                $samples[$name]['p95_ms'][] = $res['p95_ms'];
+                $samples[$name]['rss_kb'][] = $rssKb;
+
+                if ($cfg['use_daemon']) {
+                    $expectedTraces = $requestsPerRound + $warmupRequests;
+                    if (str_starts_with($name, 'always')) {
+                        $stored = waitForTraceCount($db, $expectedTraces, 5000);
+                        if ($stored !== $expectedTraces) {
+                            throw new RuntimeException(
+                                "Trace count mismatch for {$uri} {$name} round {$r}: {$stored}/{$expectedTraces}"
+                            );
+                        }
+                        stopProcess($daemon, 15, 5000);
+                    } else {
+                        usleep(100000);
+                        stopProcess($daemon, 15, 25000);
+                        $stored = (int) sqliteScalar($db, 'SELECT COUNT(*) FROM traces;');
+                    }
+                    $avgEvents = (float) sqliteScalar($db, 'SELECT AVG(event_count) FROM traces;');
+                    $avgBlobKb = (float) sqliteScalar($db, 'SELECT AVG(length(raw_trace)) / 1024.0 FROM traces;');
+                    $samples[$name]['events'][] = $avgEvents;
+                    $samples[$name]['stored_counts'][] = $stored;
+                    $samples[$name]['expected_counts'][] = $expectedTraces;
+                    $samples[$name]['blob_kb'][] = $avgBlobKb;
+                }
+            }
+        }
+
+        $baseRps = median($samples['vanilla']['rps']);
+        $medRpsByName = [];
+        foreach ($configNames as $name) {
+            $medRpsByName[$name] = median($samples[$name]['rps']);
+        }
+
+        printf(
+            "%-10s | %8s | %15s | %8s | %8s | %7s | %7s | %7s | %7s | %8s | %10s\n",
+            'Config', 'Med RPS', 'RPS Range', 'vs Van', 'vs Base', 'Med ms', 'p95 ms', 'SumRSS', 'Events', 'Blob KiB', 'Mem KiB'
+        );
+        echo str_repeat('-', 130) . "\n";
+
+        foreach ($configNames as $name) {
+            $cfg = $configs[$name];
+            $rpsList = $samples[$name]['rps'];
+            $rps = $medRpsByName[$name];
+            $rpsMin = min($rpsList);
+            $rpsMax = max($rpsList);
+            $med = median($samples[$name]['med_ms']);
+            $p95 = median($samples[$name]['p95_ms']);
+            $rssMb = median($samples[$name]['rss_kb']) / 1024.0;
+            $vsVan = $baseRps > 0 ? (($rps - $baseRps) / $baseRps) * 100.0 : 0.0;
+            $pairBase = $medRpsByName[$cfg['base_pair']] ?? $baseRps;
+            $vsPair = $pairBase > 0 ? (($rps - $pairBase) / $pairBase) * 100.0 : 0.0;
+            $evNum = empty($samples[$name]['events']) ? 0.0 : median($samples[$name]['events']);
+            $blobNum = empty($samples[$name]['blob_kb']) ? 0.0 : median($samples[$name]['blob_kb']);
+            $evStr = empty($samples[$name]['events']) ? '-' : sprintf('%.0f', $evNum);
+            $blobStr = empty($samples[$name]['blob_kb']) ? '-' : sprintf('%.1f', $blobNum);
+            // The measured v4 BLOB already includes the optional memory section.
+            $memKiB = empty($samples[$name]['blob_kb'])
+                ? '-'
+                : sprintf('%.1f', $cfg['mem'] ? ($evNum * 8.0) / 1024.0 : 0.0);
+            printf(
+                "%-10s | %8.1f | %6.1f - %6.1f | %+7.2f%% | %+7.2f%% | %7.2f | %7.2f | %6.1fM | %7s | %8s | %10s\n",
+                $name,
+                $rps,
+                $rpsMin,
+                $rpsMax,
+                $vsVan,
+                $vsPair,
+                $med,
+                $p95,
+                $rssMb,
+                $evStr,
+                $blobStr,
+                $memKiB
+            );
+        }
+    }
+}
+
 function startMockHttpServer(string $scriptPath): array {
     $proc = proc_open(
         ['python3', $scriptPath, '0'],
@@ -1059,6 +1240,20 @@ try {
     }
     if ($mode === 'bench' || $mode === 'all') {
         runBenchmarks(
+            $workDir,
+            $fpmBin,
+            $extPath,
+            $daemonBin,
+            $loadBin,
+            $scriptPath,
+            $workers,
+            $rounds,
+            $requestsPerRound,
+            $warmupRequests
+        );
+    }
+    if ($mode === 'bench-memory') {
+        runMemoryBenchmarks(
             $workDir,
             $fpmBin,
             $extPath,

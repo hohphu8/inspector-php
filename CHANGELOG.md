@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **CK16 (Opt-in Memory Delta Profiling and Memory Flame Graph)**:
+  - Opt-in `inspector.memory_enabled=0` backed by a separate pre-allocated `int64_t` side buffer in `EventBuffer` (keeping 16-byte `Event` and 64-byte `TraceHeader` unchanged), dedicated memory observer hooks, FPM pool override reconciliation + `USE_ZEND_ALLOC=0` handling, and compact `zend_string`-deduplicated `inspector_events()` export.
+  - `.itrace` v4 format (`TraceFlags::HasMemory = 1 << 4`, optional `event_count * 8` byte memory section after HTTP, full v1-v3 backward-compatible decode), Fiber-aware signed `net_memory_bytes` / `self_memory_bytes` / `max_net_memory_bytes` / `min_net_memory_bytes` analyzer, and strict `has_total_net_memory` / `total_net_memory_comparable` bounds checks on truncated traces.
+  - Daemon HTTP API (`/api/traces`, `/api/traces/{id}`, `/api/traces/{id}/chrome-trace`, `/api/compare`) with normalized SQLite `HasMemory` summary flag and JSON `null` fallback, plus `inspector-dump` CLI (`--sort-mem`, memory columns, `--tree`, `--events`, `--compare`).
+  - Web UI Memory Flame Graph (`Time` / `Memory Growth` / `Memory Released`) built bottom-up from signed `self_memory_bytes` without sibling cancellation or recursion double-counting, Hotspots `Net`/`Self`/`Growth`/`Released` sorting, Span Inspector Zend Observer `FuncEnd` timing note, Call Tree memory metrics, and Compare signed memory deltas distinguishing `partial (N/A)` from `unavailable (N/A)` (`docs/ck16.md`).
 - **CK15 (Async Outbound HTTP Instrumentation - `curl_multi_*`, Guzzle `CurlMultiHandler`, Laravel `Http::pool()`)**:
   - `HttpFlags::Async` (`1 << 3`) in `.itrace` v3 (zero format bump), sweep-line `http_wall_ns` / `max_concurrency` / `async_requests` in `analyze_http()`, and `delta_http_wall_ns` in `compare_traces()`.
   - Zend Observer hooks for `curl_multi_add_handle`, `curl_multi_exec`, `curl_multi_info_read`, `curl_multi_remove_handle`, and `curl_multi_close` with Zend weakref handle tracking (zero UAF, zero message stealing from `curl_multi_info_read`), callback exception detection, and `"async"` field in `inspector_http_requests()`.
