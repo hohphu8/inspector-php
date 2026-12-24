@@ -11,6 +11,7 @@
 #include "inspector/analyzer.hpp"
 #include "inspector/clock.hpp"
 #include "inspector/compare.hpp"
+#include "inspector/diagnosis.hpp"
 #include "inspector/event.hpp"
 #include "inspector/event_buffer.hpp"
 #include "inspector/query.hpp"
@@ -2445,6 +2446,743 @@ void test_mysqli_driver_flags_ops_v4_and_compare() {
     }
 }
 
+void test_diagnosis_engine_ck18_1() {
+    using namespace inspector;
+
+    auto count_rule = [](const DiagnosisResult& r, std::string_view id) -> size_t {
+        size_t n = 0;
+        for (const auto& d : r.diagnostics) {
+            if (d.rule_id == id) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    auto find_rule = [](const DiagnosisResult& r, std::string_view id) -> const Diagnostic* {
+        for (const auto& d : r.diagnostics) {
+            if (d.rule_id == id) {
+                return &d;
+            }
+        }
+        return nullptr;
+    };
+
+    // 1. Rule registry integrity
+    const auto& rules = registered_diagnosis_rules();
+    CHECK(rules.size() == 17);
+    for (size_t i = 0; i < rules.size(); ++i) {
+        CHECK(!rules[i].rule_id.empty());
+        CHECK(!rules[i].name.empty());
+        for (size_t j = i + 1; j < rules.size(); ++j) {
+            CHECK(rules[i].rule_id != rules[j].rule_id);
+        }
+    }
+
+    // 2. Healthy fast request: zero false positives
+    {
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t.header.duration_ns = 2'000'000ULL;
+        t.header.peak_memory_bytes = 2ULL * 1024 * 1024;
+        t.symbols.push_back(Symbol{.id = 1, .line = 10, .flags = 0, .name = "ping", .filename = "/app/Ping.php"});
+        t.events = {
+            Event{.timestamp_ns = 0, .symbol_id = 0, .depth = 0, .type = EventType::RequestBegin, .flags = 0},
+            Event{.timestamp_ns = 100'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            Event{.timestamp_ns = 500'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+            Event{.timestamp_ns = 2'000'000ULL, .symbol_id = 0, .depth = 0, .type = EventType::RequestEnd, .flags = 0},
+        };
+        const auto an = analyze_trace(t);
+        const auto diag = diagnose_trace(t, an);
+        CHECK(diag.diagnostics.empty());
+        CHECK(diag.summary.total_diagnostics == 0);
+        CHECK(diag.summary.primary_bottleneck == BottleneckKind::None);
+        CHECK(diag.summary.confidence == DiagnosticConfidence::High);
+        CHECK(!diag.summary.incomplete_trace);
+    }
+
+    // 3. Database N+1 deduplication: 15 slow queries (60ms each) -> 1 db.n_plus_one,
+    //    0 db.duplicate_queries, 0 db.slow_query; plus 1 consolidated db.sql_error.
+    {
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t.header.duration_ns = 1'000'000'000ULL;  // 1s
+        for (uint64_t i = 0; i < 15; ++i) {
+            t.queries.push_back(QueryRecord{
+                .start_ns = 10'000'000ULL + i * 62'000'000ULL,
+                .duration_ns = 60'000'000ULL,  // > 50ms slow_query_warn_ns!
+                .origin_line = 26,
+                .op = QueryOp::Execute,
+                .flags = static_cast<uint8_t>(QueryFlags::DriverMySQLi),
+                .sql = "SELECT * FROM comments WHERE post_id = " + std::to_string(i + 1),
+                .origin_file = "/app/InspectorLabController.php",
+                .origin_func = "InspectorLabController::posts",
+            });
+        }
+        // Add 2 failed queries at a separate call site -> 1 consolidated db.sql_error
+        for (uint64_t i = 0; i < 2; ++i) {
+            t.queries.push_back(QueryRecord{
+                .start_ns = 960'000'000ULL + i * 5'000'000ULL,
+                .duration_ns = 2'000'000ULL,
+                .origin_line = 80,
+                .op = QueryOp::Prepare,
+                .flags = static_cast<uint8_t>(QueryFlags::Error),
+                .sql = "SELECT * FROM missing_tbl",
+                .origin_file = "/app/InspectorLabController.php",
+                .origin_func = "InspectorLabController::broken",
+            });
+        }
+        const auto an = analyze_trace(t);
+        const auto diag = diagnose_trace(t, an);
+        CHECK(count_rule(diag, "db.n_plus_one") == 1);
+        CHECK(count_rule(diag, "db.slow_query") == 0);
+        CHECK(count_rule(diag, "db.sql_error") == 1);
+        const auto* n1 = find_rule(diag, "db.n_plus_one");
+        CHECK(n1 != nullptr);
+        CHECK(n1->severity == DiagnosticSeverity::Critical);
+        CHECK(n1->impact_score >= 70);
+        CHECK(n1->related_queries.size() == 15);
+        CHECK(n1->origin_line == 26);
+        CHECK(diag.summary.primary_bottleneck == BottleneckKind::Database);
+        CHECK(diag.summary.breakdown.database_pct >= 89.0 && diag.summary.breakdown.database_pct <= 92.0);
+
+        // Config override: raising n_plus_one_min_count above 15 falls back cleanly to duplicate + slow.
+        DiagnosisConfig custom;
+        custom.n_plus_one_min_count = 20;
+        const auto diag_custom = diagnose_trace(t, an, custom);
+        CHECK(count_rule(diag_custom, "db.n_plus_one") == 0);
+        CHECK(count_rule(diag_custom, "db.duplicate_queries") == 1);
+        CHECK(count_rule(diag_custom, "db.slow_query") == 1);
+    }
+
+    // 4. Principle #1: PHP self time subtracts SQL/HTTP I/O inside a function (no false positive),
+    //    while genuine non-I/O heavy PHP + thin-wrapper suppression + recursion + excessive calls fire.
+    {
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t.header.duration_ns = 200'000'000ULL;
+        t.symbols = {
+            Symbol{.id = 1, .line = 10, .flags = 0, .name = "getUsers", .filename = "/app/Repo.php"},
+        };
+        t.events = {
+            Event{.timestamp_ns = 0, .symbol_id = 0, .depth = 0, .type = EventType::RequestBegin, .flags = 0},
+            Event{.timestamp_ns = 5'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            Event{.timestamp_ns = 195'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+            Event{.timestamp_ns = 200'000'000ULL, .symbol_id = 0, .depth = 0, .type = EventType::RequestEnd, .flags = 0},
+        };
+        // 185ms SQL inside getUsers (190ms total -> only 5ms non-I/O self time!)
+        t.queries.push_back(QueryRecord{
+            .start_ns = 8'000'000ULL,
+            .duration_ns = 185'000'000ULL,
+            .origin_line = 12,
+            .op = QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT * FROM users ORDER BY created_at DESC",
+            .origin_file = "/app/Repo.php",
+            .origin_func = "getUsers",
+        });
+        const auto an = analyze_trace(t);
+        const auto diag = diagnose_trace(t, an);
+        CHECK(count_rule(diag, "db.slow_query") == 1);
+        CHECK(count_rule(diag, "php.high_self_time") == 0);
+        CHECK(count_rule(diag, "php.expensive_function") == 0);
+        CHECK(diag.summary.primary_bottleneck == BottleneckKind::Database);
+    }
+
+    // Genuine PHP hotspot + wrapper suppression + fan-out + recursion + excessive calls
+    {
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t.header.duration_ns = 300'000'000ULL;
+        t.symbols = {
+            Symbol{.id = 1, .line = 1, .flags = 0, .name = "thinWrapper", .filename = "/app/App.php"},
+            Symbol{.id = 2, .line = 10, .flags = 0, .name = "orchestrator", .filename = "/app/App.php"},
+            Symbol{.id = 3, .line = 20, .flags = 0, .name = "partA", .filename = "/app/App.php"},
+            Symbol{.id = 4, .line = 30, .flags = 0, .name = "partB", .filename = "/app/App.php"},
+            Symbol{.id = 5, .line = 40, .flags = 0, .name = "walkTree", .filename = "/app/App.php"},
+            Symbol{.id = 6, .line = 50, .flags = 0, .name = "tinyHelper", .filename = "/app/App.php"},
+        };
+        t.events.push_back(Event{.timestamp_ns = 0, .symbol_id = 0, .depth = 0, .type = EventType::RequestBegin, .flags = 0});
+        // Call thinWrapper -> orchestrator -> (partA 75ms + partB 75ms)
+        t.events.push_back(Event{.timestamp_ns = 1'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncBegin, .flags = 0});
+        t.events.push_back(Event{.timestamp_ns = 1'500'000ULL, .symbol_id = 2, .depth = 1, .type = EventType::FuncBegin, .flags = 0});
+        t.events.push_back(Event{.timestamp_ns = 2'000'000ULL, .symbol_id = 3, .depth = 2, .type = EventType::FuncBegin, .flags = 0});
+        t.events.push_back(Event{.timestamp_ns = 77'000'000ULL, .symbol_id = 3, .depth = 2, .type = EventType::FuncEnd, .flags = 0});
+        t.events.push_back(Event{.timestamp_ns = 78'000'000ULL, .symbol_id = 4, .depth = 2, .type = EventType::FuncBegin, .flags = 0});
+        t.events.push_back(Event{.timestamp_ns = 153'000'000ULL, .symbol_id = 4, .depth = 2, .type = EventType::FuncEnd, .flags = 0});
+        t.events.push_back(Event{.timestamp_ns = 154'000'000ULL, .symbol_id = 2, .depth = 1, .type = EventType::FuncEnd, .flags = 0});
+        t.events.push_back(Event{.timestamp_ns = 155'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncEnd, .flags = 0});
+
+        // Deep recursion of depth 25 on walkTree (symbol 5)
+        uint64_t ts = 160'000'000ULL;
+        for (uint16_t d = 0; d < 25; ++d) {
+            t.events.push_back(Event{.timestamp_ns = ts, .symbol_id = 5, .depth = d, .type = EventType::FuncBegin, .flags = 0});
+            ts += 50'000ULL;
+        }
+        for (int d = 24; d >= 0; --d) {
+            t.events.push_back(Event{.timestamp_ns = ts, .symbol_id = 5, .depth = static_cast<uint16_t>(d), .type = EventType::FuncEnd, .flags = 0});
+            ts += 50'000ULL;
+        }
+
+        // Excessive calls on tinyHelper (1200 calls, 10us each = 12ms total)
+        ts = 180'000'000ULL;
+        for (int i = 0; i < 1200; ++i) {
+            t.events.push_back(Event{.timestamp_ns = ts, .symbol_id = 6, .depth = 0, .type = EventType::FuncBegin, .flags = 0});
+            ts += 10'000ULL;
+            t.events.push_back(Event{.timestamp_ns = ts, .symbol_id = 6, .depth = 0, .type = EventType::FuncEnd, .flags = 0});
+            ts += 1'000ULL;
+        }
+        t.events.push_back(Event{.timestamp_ns = 300'000'000ULL, .symbol_id = 0, .depth = 0, .type = EventType::RequestEnd, .flags = 0});
+
+        const auto an = analyze_trace(t);
+        const auto diag = diagnose_trace(t, an);
+        CHECK(count_rule(diag, "php.high_self_time") == 2);     // partA and partB
+        CHECK(count_rule(diag, "php.expensive_function") == 1); // orchestrator only (thinWrapper suppressed!)
+        const auto* exp = find_rule(diag, "php.expensive_function");
+        CHECK(exp != nullptr && exp->origin_func == "orchestrator");
+        CHECK(exp->confidence == DiagnosticConfidence::Medium);  // always_on mode caps PHP confidence
+        CHECK(count_rule(diag, "php.deep_recursion") == 1);
+        CHECK(count_rule(diag, "php.excessive_calls") == 1);
+        CHECK(diag.summary.primary_bottleneck == BottleneckKind::Php);
+
+        // Determinism check
+        const auto diag2 = diagnose_trace(t, an);
+        CHECK(diag.diagnostics.size() == diag2.diagnostics.size());
+        for (size_t i = 0; i < diag.diagnostics.size(); ++i) {
+            CHECK(diag.diagnostics[i].rule_id == diag2.diagnostics[i].rule_id);
+            CHECK(diag.diagnostics[i].group_key == diag2.diagnostics[i].group_key);
+            CHECK(diag.diagnostics[i].impact_score == diag2.diagnostics[i].impact_score);
+        }
+    }
+
+    // 5. Principle #2: Parallel async HTTP (5 x 40ms concurrent in 50ms request) uses union wall
+    //    (40ms = 80%, NOT 200ms = 400%) and does NOT fire http.sequential; whereas 5 sequential
+    //    requests DO fire http.sequential. Also verify http.timeout dedupes http.error/slow/seq.
+    {
+        TraceData async_t;
+        async_t.header.version = kTraceFormatVersion;
+        async_t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        async_t.header.duration_ns = 50'000'000ULL;
+        for (uint64_t i = 0; i < 5; ++i) {
+            async_t.http_requests.push_back(HttpRecord{
+                .start_ns = 5'000'000ULL,
+                .duration_ns = 40'000'000ULL,
+                .ttfb_ns = 35'000'000ULL,
+                .origin_line = 20,
+                .status_code = 200,
+                .flags = static_cast<uint8_t>(HttpFlags::Async),
+                .method = "GET",
+                .host = "api.example.test",
+                .path = "/v1/service-" + std::to_string(i),
+                .origin_file = "/app/Pool.php",
+                .origin_func = "fetchParallel",
+            });
+        }
+        const auto an_async = analyze_trace(async_t);
+        const auto d_async = diagnose_trace(async_t, an_async);
+        CHECK(d_async.summary.breakdown.network_wall_ns == 40'000'000ULL);
+        CHECK(d_async.summary.breakdown.network_sum_ns == 200'000'000ULL);
+        CHECK(d_async.summary.breakdown.network_pct >= 79.9 && d_async.summary.breakdown.network_pct <= 80.1);
+        CHECK(count_rule(d_async, "http.sequential") == 0);
+        CHECK(count_rule(d_async, "http.slow_endpoint") == 0);
+
+        // Sequential 5 x 40ms = 200ms wall in 220ms request -> fires http.sequential!
+        TraceData seq_t;
+        seq_t.header.version = kTraceFormatVersion;
+        seq_t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        seq_t.header.duration_ns = 220'000'000ULL;
+        for (uint64_t i = 0; i < 5; ++i) {
+            seq_t.http_requests.push_back(HttpRecord{
+                .start_ns = 5'000'000ULL + i * 41'000'000ULL,
+                .duration_ns = 40'000'000ULL,
+                .ttfb_ns = 35'000'000ULL,
+                .origin_line = 20 + static_cast<uint32_t>(i),
+                .status_code = 200,
+                .flags = 0,
+                .method = "GET",
+                .host = "api.example.test",
+                .path = "/v1/service-" + std::to_string(i),
+                .origin_file = "/app/Serial.php",
+                .origin_func = "fetchSerial",
+            });
+        }
+        const auto an_seq = analyze_trace(seq_t);
+        const auto d_seq = diagnose_trace(seq_t, an_seq);
+        CHECK(count_rule(d_seq, "http.sequential") == 1);
+        const auto* seq_diag = find_rule(d_seq, "http.sequential");
+        CHECK(seq_diag != nullptr && seq_diag->related_http.size() == 5);
+        CHECK(d_seq.summary.primary_bottleneck == BottleneckKind::Network);
+
+        // 3 sequential timeouts (curl_errno=28) -> 1 http.timeout, 0 http.error, 0 http.slow_endpoint, 0 http.sequential!
+        TraceData to_t;
+        to_t.header.version = kTraceFormatVersion;
+        to_t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        to_t.header.duration_ns = 1'600'000'000ULL;
+        for (uint64_t i = 0; i < 3; ++i) {
+            to_t.http_requests.push_back(HttpRecord{
+                .start_ns = 10'000'000ULL + i * 510'000'000ULL,
+                .duration_ns = 500'000'000ULL,
+                .ttfb_ns = 490'000'000ULL,
+                .origin_line = 44,
+                .status_code = 0,
+                .curl_errno = 28,
+                .flags = static_cast<uint8_t>(HttpFlags::Error),
+                .method = "POST",
+                .host = "slow.vendor.test",
+                .path = "/v1/charge",
+                .origin_file = "/app/Pay.php",
+                .origin_func = "charge",
+            });
+        }
+        const auto an_to = analyze_trace(to_t);
+        const auto d_to = diagnose_trace(to_t, an_to);
+        CHECK(count_rule(d_to, "http.timeout") == 1);
+        CHECK(count_rule(d_to, "http.error") == 0);
+        CHECK(count_rule(d_to, "http.slow_endpoint") == 0);
+        CHECK(count_rule(d_to, "http.sequential") == 0);
+        CHECK(count_rule(d_to, "http.repeated") == 0);
+    }
+
+    // 6. Principle #3: Memory growth hotspot vs allocation churn vs observer semantics
+    {
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t.header.flags = static_cast<uint8_t>(TraceFlags::HasMemory);
+        t.header.duration_ns = 30'000'000ULL;
+        t.header.peak_memory_bytes = 40ULL * 1024 * 1024;
+        t.symbols = {
+            Symbol{.id = 1, .line = 10, .flags = 0, .name = "hydrateModels", .filename = "/app/Models.php"},
+            Symbol{.id = 2, .line = 30, .flags = 0, .name = "churnBuffers", .filename = "/app/Models.php"},
+        };
+        const int64_t kMiB = 1024LL * 1024LL;
+        t.events = {
+            Event{.timestamp_ns = 0, .symbol_id = 0, .depth = 0, .type = EventType::RequestBegin, .flags = 0},
+            // hydrateModels: +18 MiB retained
+            Event{.timestamp_ns = 1'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            Event{.timestamp_ns = 5'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+            // churnBuffers call 1: +12 MiB
+            Event{.timestamp_ns = 6'000'000ULL, .symbol_id = 2, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            Event{.timestamp_ns = 8'000'000ULL, .symbol_id = 2, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+            // churnBuffers call 2: -12 MiB (net = 0 B, high churn!)
+            Event{.timestamp_ns = 9'000'000ULL, .symbol_id = 2, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            Event{.timestamp_ns = 11'000'000ULL, .symbol_id = 2, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+            Event{.timestamp_ns = 30'000'000ULL, .symbol_id = 0, .depth = 0, .type = EventType::RequestEnd, .flags = 0},
+        };
+        t.memory_samples = {
+            2 * kMiB,
+            2 * kMiB,
+            20 * kMiB,
+            20 * kMiB,
+            32 * kMiB,
+            32 * kMiB,
+            20 * kMiB,
+            20 * kMiB,
+        };
+        const auto an = analyze_trace(t);
+        const auto diag = diagnose_trace(t, an);
+        CHECK(count_rule(diag, "mem.excessive_growth") == 1);
+        CHECK(count_rule(diag, "mem.hotspot") == 1);
+        CHECK(count_rule(diag, "mem.churn") == 1);
+        const auto* mh = find_rule(diag, "mem.hotspot");
+        CHECK(mh != nullptr && mh->origin_func == "hydrateModels");
+        CHECK(mh->related_symbols.size() == 1 && mh->related_symbols[0] == 1);
+        CHECK(mh->description.find("Zend Observer") != std::string::npos);
+        const auto* mc = find_rule(diag, "mem.churn");
+        CHECK(mc != nullptr && mc->origin_func == "churnBuffers");
+    }
+
+    // 7. Principle #4: Truncated trace emits req.truncated_trace, downgrades confidence,
+    //    preserves observed diagnostics, and does NOT use truncated total net memory.
+    {
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        t.header.mode = static_cast<uint8_t>(Mode::Deep);
+        t.header.flags = static_cast<uint8_t>(TraceFlags::Truncated) |
+                         static_cast<uint8_t>(TraceFlags::HasMemory);
+        t.header.duration_ns = 200'000'000ULL;
+        t.header.dropped_events = 250;
+        t.header.peak_memory_bytes = 30ULL * 1024 * 1024;  // Below 64 MiB peak warn
+        t.symbols = {
+            Symbol{.id = 1, .line = 12, .flags = 0, .name = "heavyLoop", .filename = "/app/Work.php"},
+        };
+        const int64_t kMiB = 1024LL * 1024LL;
+        // RequestEnd missing due to truncation!
+        t.events = {
+            Event{.timestamp_ns = 0, .symbol_id = 0, .depth = 0, .type = EventType::RequestBegin, .flags = 0},
+            Event{.timestamp_ns = 1'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            Event{.timestamp_ns = 121'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+        };
+        t.memory_samples = {2 * kMiB, 2 * kMiB, 24 * kMiB};
+
+        const auto an = analyze_trace(t);
+        CHECK(an.incomplete);
+        CHECK(!an.has_total_net_memory);
+        const auto diag = diagnose_trace(t, an);
+        CHECK(diag.summary.incomplete_trace);
+        CHECK(diag.summary.confidence == DiagnosticConfidence::Medium);
+        CHECK(count_rule(diag, "req.truncated_trace") == 1);
+        // Must NOT trigger mem.excessive_growth from truncated net memory when peak < 64 MiB!
+        CHECK(count_rule(diag, "mem.excessive_growth") == 0);
+        // Observed PHP hotspot & memory hotspot ARE still reported with downgraded confidence.
+        const auto* php_d = find_rule(diag, "php.high_self_time");
+        CHECK(php_d != nullptr);
+        CHECK(php_d->truncated_evidence);
+        CHECK(php_d->confidence == DiagnosticConfidence::Medium);  // Deep High -> Medium
+        const auto* mem_d = find_rule(diag, "mem.hotspot");
+        CHECK(mem_d != nullptr);
+        CHECK(mem_d->truncated_evidence);
+        CHECK(mem_d->confidence == DiagnosticConfidence::Low);     // Medium -> Low
+    }
+
+    // 8. Fiber-aware I/O subtraction: SQL running on main Fiber while Fiber 1 is suspended
+    //    must NOT be subtracted from Fiber 1's active self time.
+    {
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        t.header.mode = static_cast<uint8_t>(Mode::Deep);
+        t.header.duration_ns = 300'000'000ULL;
+        t.symbols = {
+            Symbol{.id = 1, .line = 5, .flags = 0, .name = "fiberCompute", .filename = "/app/Fib.php"},
+        };
+        t.events = {
+            Event{.timestamp_ns = 0, .symbol_id = 0, .depth = 0, .type = EventType::RequestBegin, .flags = 0},
+            Event{.timestamp_ns = 1'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FiberSwitch, .flags = 0},
+            Event{.timestamp_ns = 1'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            // Fiber 1 computes for 50ms, then suspends back to main (fiber 0)
+            Event{.timestamp_ns = 51'000'000ULL, .symbol_id = 0, .depth = 0, .type = EventType::FiberSwitch, .flags = 0},
+            // Main runs 150ms SQL query [60ms..210ms] while Fiber 1 is suspended!
+            // Resume Fiber 1 at 220ms, computes another 60ms -> 110ms total active self time
+            Event{.timestamp_ns = 220'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FiberSwitch, .flags = 0},
+            Event{.timestamp_ns = 280'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+            Event{.timestamp_ns = 280'000'000ULL, .symbol_id = 0, .depth = 0, .type = EventType::FiberSwitch, .flags = 0},
+            Event{.timestamp_ns = 300'000'000ULL, .symbol_id = 0, .depth = 0, .type = EventType::RequestEnd, .flags = 0},
+        };
+        t.queries.push_back(QueryRecord{
+            .start_ns = 60'000'000ULL,
+            .duration_ns = 150'000'000ULL,
+            .origin_line = 20,
+            .op = QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT * FROM big_table",
+            .origin_file = "/app/Fib.php",
+            .origin_func = "{main}",
+        });
+        const auto an = analyze_trace(t);
+        const auto diag = diagnose_trace(t, an);
+        CHECK(count_rule(diag, "db.slow_query") == 1);
+        CHECK(count_rule(diag, "php.high_self_time") == 1);
+        const auto* php_d = find_rule(diag, "php.high_self_time");
+        CHECK(php_d != nullptr && php_d->origin_func == "fiberCompute");
+        CHECK(php_d->confidence == DiagnosticConfidence::High);
+        CHECK(diag.summary.primary_bottleneck == BottleneckKind::Mixed);
+    }
+
+    // 9. HTTP 5xx vs 4xx, slow TLS phase recommendation, repeated HTTP deduping slow_endpoint,
+    //    and cross-origin duplicate SQL queries.
+    {
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t.header.duration_ns = 1'200'000'000ULL;
+        // Slow TLS endpoint (350ms, TLS = 280ms, no conn reuse)
+        t.http_requests.push_back(HttpRecord{
+            .start_ns = 10'000'000ULL,
+            .duration_ns = 350'000'000ULL,
+            .connect_ns = 20'000'000ULL,
+            .tls_ns = 280'000'000ULL,
+            .ttfb_ns = 40'000'000ULL,
+            .origin_line = 11,
+            .status_code = 200,
+            .flags = 0,
+            .method = "GET",
+            .host = "tls.vendor.test",
+            .path = "/v1/keys",
+            .origin_file = "/app/Auth.php",
+            .origin_func = "fetchKeys",
+        });
+        // 404 warning + 502 critical
+        t.http_requests.push_back(HttpRecord{
+            .start_ns = 370'000'000ULL,
+            .duration_ns = 20'000'000ULL,
+            .origin_line = 22,
+            .status_code = 404,
+            .flags = static_cast<uint8_t>(HttpFlags::Error),
+            .method = "GET",
+            .host = "api.test",
+            .path = "/v1/missing",
+            .origin_file = "/app/Api.php",
+            .origin_func = "getMissing",
+        });
+        t.http_requests.push_back(HttpRecord{
+            .start_ns = 400'000'000ULL,
+            .duration_ns = 20'000'000ULL,
+            .origin_line = 33,
+            .status_code = 502,
+            .flags = static_cast<uint8_t>(HttpFlags::Error),
+            .method = "POST",
+            .host = "api.test",
+            .path = "/v1/upstream",
+            .origin_file = "/app/Api.php",
+            .origin_func = "callUpstream",
+        });
+        // 3 repeated slow calls (220ms each, parallel -> 220ms union wall) -> 1 http.repeated, NOT http.slow_endpoint
+        for (int i = 0; i < 3; ++i) {
+            t.http_requests.push_back(HttpRecord{
+                .start_ns = 500'000'000ULL,
+                .duration_ns = 220'000'000ULL,
+                .ttfb_ns = 200'000'000ULL,
+                .origin_line = 44,
+                .status_code = 200,
+                .flags = static_cast<uint8_t>(HttpFlags::Async),
+                .method = "GET",
+                .host = "catalog.test",
+                .path = "/v1/items/" + std::to_string(i + 1),
+                .origin_file = "/app/Catalog.php",
+                .origin_func = "loadItems",
+            });
+        }
+        // Cross-origin duplicate SQL (same fingerprint at 2 different call sites, 10ms each)
+        t.queries.push_back(QueryRecord{
+            .start_ns = 800'000'000ULL,
+            .duration_ns = 10'000'000ULL,
+            .origin_line = 15,
+            .op = QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT * FROM settings WHERE tenant_id = 1",
+            .origin_file = "/app/Header.php",
+            .origin_func = "renderHeader",
+        });
+        t.queries.push_back(QueryRecord{
+            .start_ns = 820'000'000ULL,
+            .duration_ns = 10'000'000ULL,
+            .origin_line = 42,
+            .op = QueryOp::Query,
+            .flags = 0,
+            .sql = "SELECT * FROM settings WHERE tenant_id = 2",
+            .origin_file = "/app/Footer.php",
+            .origin_func = "renderFooter",
+        });
+
+        const auto an = analyze_trace(t);
+        const auto diag = diagnose_trace(t, an);
+        CHECK(count_rule(diag, "http.slow_endpoint") == 1);  // Only tls.vendor.test (catalog deduped by http.repeated!)
+        const auto* slow_tls = find_rule(diag, "http.slow_endpoint");
+        CHECK(slow_tls != nullptr && slow_tls->recommendation.find("keep-alive") != std::string::npos);
+        CHECK(count_rule(diag, "http.repeated") == 1);
+        CHECK(count_rule(diag, "http.error") == 2);
+        bool saw_502_crit = false;
+        bool saw_404_warn = false;
+        for (const auto& d : diag.diagnostics) {
+            if (d.rule_id == "http.error" && d.origin_func == "callUpstream") {
+                CHECK(d.severity == DiagnosticSeverity::Critical);
+                saw_502_crit = true;
+            }
+            if (d.rule_id == "http.error" && d.origin_func == "getMissing") {
+                CHECK(d.severity == DiagnosticSeverity::Warning);
+                saw_404_warn = true;
+            }
+        }
+        CHECK(saw_502_crit && saw_404_warn);
+        CHECK(count_rule(diag, "db.duplicate_queries") == 1);
+    }
+
+    // 10. Regression coverage for CK18.1 review items A-F + Minor 1-4:
+    //     write-safe recommendations, async HTTP not hiding PHP compute, failed prepare/500
+    //     dedup, SQL-only truncation leaving memory intact, Memory-only primary bottleneck,
+    //     asymmetric release != churn, adjusted excessive_calls, and int64 saturation.
+    {
+        // 10a. Async HTTP overlapping PHP compute keeps php.high_self_time visible
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t.header.duration_ns = 180'000'000ULL;
+        t.symbols.push_back(Symbol{.id = 1, .line = 10, .flags = 0, .name = "cpuOnly", .filename = "/app/Async.php"});
+        t.events = {
+            Event{.timestamp_ns = 0, .symbol_id = 0, .depth = 0, .type = EventType::RequestBegin, .flags = 0},
+            Event{.timestamp_ns = 10'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            Event{.timestamp_ns = 120'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+            Event{.timestamp_ns = 180'000'000ULL, .symbol_id = 0, .depth = 0, .type = EventType::RequestEnd, .flags = 0},
+        };
+        t.http_requests.push_back(HttpRecord{
+            .start_ns = 5'000'000ULL,
+            .duration_ns = 165'000'000ULL,
+            .origin_line = 5,
+            .status_code = 200,
+            .flags = static_cast<uint8_t>(HttpFlags::Async),
+            .method = "GET",
+            .host = "mock.local",
+            .path = "/slow",
+            .origin_file = "/app/Async.php",
+            .origin_func = "{main}",
+        });
+        const auto d_async_cpu = diagnose_trace(t, analyze_trace(t));
+        CHECK(count_rule(d_async_cpu, "php.high_self_time") == 1);
+
+        // 10b. 4 failed prepares -> db.sql_error only (NO db.n_plus_one)
+        TraceData t_fail;
+        t_fail.header.version = kTraceFormatVersion;
+        t_fail.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t_fail.header.duration_ns = 50'000'000ULL;
+        for (uint64_t i = 0; i < 4; ++i) {
+            t_fail.queries.push_back(QueryRecord{
+                .start_ns = i * 5'000'000ULL,
+                .duration_ns = 2'000'000ULL,
+                .origin_line = 30,
+                .op = QueryOp::Prepare,
+                .flags = static_cast<uint8_t>(QueryFlags::Error),
+                .sql = "SELECT * FROM no_such_table WHERE id = ?",
+                .origin_file = "/app/Fail.php",
+                .origin_func = "broken",
+            });
+        }
+        const auto d_fail = diagnose_trace(t_fail, analyze_trace(t_fail));
+        CHECK(count_rule(d_fail, "db.sql_error") == 1);
+        CHECK(count_rule(d_fail, "db.n_plus_one") == 0);
+
+        // 10c. SQL-only truncation does NOT taint complete Memory diagnostics
+        TraceData t_sqlt;
+        t_sqlt.header.version = kTraceFormatVersion;
+        t_sqlt.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t_sqlt.header.flags = static_cast<uint8_t>(TraceFlags::HasMemory) |
+                              static_cast<uint8_t>(TraceFlags::QueriesTruncated);
+        t_sqlt.header.duration_ns = 100'000'000ULL;
+        t_sqlt.header.peak_memory_bytes = 90ULL * 1024 * 1024;
+        t_sqlt.symbols.push_back(Symbol{.id = 1, .line = 5, .flags = 0, .name = "grow", .filename = "/app/M.php"});
+        const int64_t kMiB = 1024LL * 1024LL;
+        t_sqlt.events = {
+            Event{.timestamp_ns = 0, .symbol_id = 0, .depth = 0, .type = EventType::RequestBegin, .flags = 0},
+            Event{.timestamp_ns = 1'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            Event{.timestamp_ns = 5'000'000ULL, .symbol_id = 1, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+            Event{.timestamp_ns = 100'000'000ULL, .symbol_id = 0, .depth = 0, .type = EventType::RequestEnd, .flags = 0},
+        };
+        t_sqlt.memory_samples = {2 * kMiB, 2 * kMiB, 30 * kMiB, 30 * kMiB};
+        const auto d_sqlt = diagnose_trace(t_sqlt, analyze_trace(t_sqlt));
+        const auto* mg = find_rule(d_sqlt, "mem.excessive_growth");
+        const auto* mh = find_rule(d_sqlt, "mem.hotspot");
+        CHECK(mg != nullptr && !mg->truncated_evidence);
+        CHECK(mh != nullptr && !mh->truncated_evidence);
+        CHECK(d_sqlt.summary.primary_bottleneck == BottleneckKind::Memory);
+
+        // 10d. Saturating int64 arithmetic (UBSan safe at 2^62 + 2^62)
+        TraceData t_sat;
+        t_sat.header.version = kTraceFormatVersion;
+        t_sat.header.flags = static_cast<uint8_t>(TraceFlags::HasMemory);
+        t_sat.header.duration_ns = 10;
+        t_sat.symbols.push_back(Symbol{.id = 1, .line = 1, .flags = 0, .name = "satMem", .filename = "/app/Sat.php"});
+        t_sat.events = {
+            Event{.timestamp_ns = 0, .symbol_id = 0, .depth = 0, .type = EventType::RequestBegin, .flags = 0},
+            Event{.timestamp_ns = 1, .symbol_id = 1, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            Event{.timestamp_ns = 2, .symbol_id = 1, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+            Event{.timestamp_ns = 3, .symbol_id = 1, .depth = 0, .type = EventType::FuncBegin, .flags = 0},
+            Event{.timestamp_ns = 4, .symbol_id = 1, .depth = 0, .type = EventType::FuncEnd, .flags = 0},
+            Event{.timestamp_ns = 10, .symbol_id = 0, .depth = 0, .type = EventType::RequestEnd, .flags = 0},
+        };
+        constexpr int64_t kHuge = 1LL << 62;
+        t_sat.memory_samples = {0, 0, kHuge, 0, kHuge, 0};
+        const auto d_sat = diagnose_trace(t_sat, analyze_trace(t_sat));
+        CHECK(count_rule(d_sat, "mem.hotspot") == 1);
+
+        // 10e. CTE write (WITH ... INSERT) and multi-statement batch (SELECT; INSERT) must NOT
+        //      be classified as db.n_plus_one, while pure WITH ... SELECT still triggers N+1.
+        TraceData t_cte;
+        t_cte.header.version = kTraceFormatVersion;
+        t_cte.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t_cte.header.duration_ns = 100'000'000ULL;
+        for (uint64_t i = 0; i < 3; ++i) {
+            t_cte.queries.push_back(QueryRecord{
+                .start_ns = i * 5'000'000ULL,
+                .duration_ns = 2'000'000ULL,
+                .origin_line = 10,
+                .op = QueryOp::Query,
+                .flags = 0,
+                .sql = "WITH data(id) AS (VALUES (1)) INSERT INTO logs SELECT id FROM data",
+                .origin_file = "/app/Cte.php",
+                .origin_func = "writeCte",
+            });
+            t_cte.queries.push_back(QueryRecord{
+                .start_ns = 20'000'000ULL + i * 5'000'000ULL,
+                .duration_ns = 2'000'000ULL,
+                .origin_line = 20,
+                .op = QueryOp::MultiQuery,
+                .flags = static_cast<uint8_t>(QueryFlags::DriverMySQLi),
+                .sql = "SELECT 1; INSERT INTO logs VALUES (1)",
+                .origin_file = "/app/Cte.php",
+                .origin_func = "batchWrite",
+            });
+            t_cte.queries.push_back(QueryRecord{
+                .start_ns = 40'000'000ULL + i * 5'000'000ULL,
+                .duration_ns = 2'000'000ULL,
+                .origin_line = 30,
+                .op = QueryOp::Query,
+                .flags = 0,
+                .sql = "WITH active AS (SELECT id FROM users) SELECT * FROM active WHERE id = 1",
+                .origin_file = "/app/Cte.php",
+                .origin_func = "readCte",
+            });
+        }
+        const auto d_cte = diagnose_trace(t_cte, analyze_trace(t_cte));
+        CHECK(count_rule(d_cte, "db.n_plus_one") == 1);
+        const auto* cte_n1 = find_rule(d_cte, "db.n_plus_one");
+        CHECK(cte_n1 != nullptr && cte_n1->origin_func == "readCte");
+
+        // 10f. db.sql_error uses ONLY failed-query wall_ns and failed-query driver (not ok queries).
+        TraceData t_mixerr;
+        t_mixerr.header.version = kTraceFormatVersion;
+        t_mixerr.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t_mixerr.header.duration_ns = 250'000'000ULL;
+        for (uint64_t i = 0; i < 3; ++i) {
+            t_mixerr.queries.push_back(QueryRecord{
+                .start_ns = i * 72'000'000ULL,
+                .duration_ns = 70'000'000ULL,
+                .origin_line = 15,
+                .op = QueryOp::Execute,
+                .flags = 0,  // PDO ok
+                .sql = "SELECT * FROM items WHERE id = ?",
+                .origin_file = "/app/Mix.php",
+                .origin_func = "load",
+            });
+        }
+        t_mixerr.queries.push_back(QueryRecord{
+            .start_ns = 220'000'000ULL,
+            .duration_ns = 50'000ULL,  // 50 us error
+            .origin_line = 15,
+            .op = QueryOp::Execute,
+            .flags = static_cast<uint8_t>(QueryFlags::Error) |
+                     static_cast<uint8_t>(QueryFlags::DriverMySQLi),
+            .sql = "SELECT * FROM items WHERE id = ?",
+            .origin_file = "/app/Mix.php",
+            .origin_func = "load",
+        });
+        const auto d_mixerr = diagnose_trace(t_mixerr, analyze_trace(t_mixerr));
+        const auto* err_d = find_rule(d_mixerr, "db.sql_error");
+        const auto* n1_d = find_rule(d_mixerr, "db.n_plus_one");
+        CHECK(err_d != nullptr && n1_d != nullptr);
+        bool err_wall_ok = false;
+        bool err_drv_ok = false;
+        for (const auto& ev : err_d->evidence) {
+            if (ev.key == "wall_ns" && ev.has_numeric) err_wall_ok = (ev.numeric_value == 50'000LL);
+            if (ev.key == "driver") err_drv_ok = (ev.value == "mysqli");
+        }
+        CHECK(err_wall_ok && err_drv_ok);
+        bool n1_drv_ok = false;
+        for (const auto& ev : n1_d->evidence) {
+            if (ev.key == "driver") n1_drv_ok = (ev.value == "pdo");
+        }
+        CHECK(n1_drv_ok);
+
+        // 10g. always_on wait-only PHP overlapping async HTTP downgrades to Low/Warning.
+        CHECK(d_async_cpu.summary.primary_bottleneck == BottleneckKind::Php);
+        CHECK(d_async_cpu.summary.confidence == DiagnosticConfidence::Low);
+        const auto* async_php = find_rule(d_async_cpu, "php.high_self_time");
+        CHECK(async_php != nullptr && async_php->severity == DiagnosticSeverity::Warning &&
+              async_php->confidence == DiagnosticConfidence::Low);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2467,6 +3205,7 @@ int main() {
     test_trace_v4_memory_codec_and_compat();
     test_memory_analyzer_and_compare();
     test_mysqli_driver_flags_ops_v4_and_compare();
+    test_diagnosis_engine_ck18_1();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }
