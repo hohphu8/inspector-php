@@ -1276,6 +1276,115 @@ void test_memory_v4_api_chrome_trace_and_compare() {
     remove_db_files(db_path);
 }
 
+void test_mysqli_driver_api_chrome_trace_and_compare() {
+    const std::string db_path =
+        "/tmp/inspectord_mysqli_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    const uint8_t kMysqli = static_cast<uint8_t>(inspector::QueryFlags::DriverMySQLi);
+
+    auto make_trace = [&](const char* uri, bool with_n1) {
+        inspector::Runtime rt;
+        CHECK(rt.init(64, false));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t sym = rt.intern_symbol(0x950, "App\\Db", "run", "/app/Db.php", 10, 0);
+        rt.on_func_begin(0xF1, sym, 0);
+        // Mixed PDO + MySQLi ops in one trace.
+        rt.on_pdo_query_begin(0x1, inspector::QueryOp::Query, "SELECT 1", 0, "/app/Db.php", 12, "App\\Db::run", 0);
+        rt.on_pdo_query_end(0x1, false);
+        rt.on_pdo_query_begin(0x2, inspector::QueryOp::RealQuery, "SELECT 2", 0, "/app/Db.php", 14, "App\\Db::run", kMysqli);
+        rt.on_pdo_query_end(0x2, false);
+        rt.on_pdo_query_begin(0x3, inspector::QueryOp::MultiQuery, "SELECT 3; SELECT 4", 0, "/app/Db.php", 16, "App\\Db::run", kMysqli);
+        rt.on_pdo_query_end(0x3, false);
+        if (with_n1) {
+            rt.on_pdo_prepare_begin(0x4, "SELECT * FROM missing_tbl", kMysqli);
+            rt.on_pdo_prepare_end(0x4, 0, true, "/app/Db.php", 18, "App\\Db::run");
+            for (int i = 0; i < 4; ++i) {
+                rt.on_pdo_query_begin(0x10 + static_cast<uintptr_t>(i),
+                                      inspector::QueryOp::Execute,
+                                      "SELECT * FROM items WHERE user_id = ?",
+                                      0,
+                                      "/app/Db.php",
+                                      22,
+                                      "App\\Db::run",
+                                      kMysqli);
+                rt.on_pdo_query_end(0x10 + static_cast<uintptr_t>(i), false);
+            }
+        } else {
+            rt.on_pdo_query_begin(0x10,
+                                  inspector::QueryOp::ExecuteQuery,
+                                  "SELECT * FROM items WHERE user_id IN (?, ?, ?, ?)",
+                                  0,
+                                  "/app/Db.php",
+                                  22,
+                                  "App\\Db::run",
+                                  kMysqli);
+            rt.on_pdo_query_end(0x10, false);
+        }
+        rt.on_func_end(0xF1, 0);
+        rt.on_request_end(inspector::RequestMeta{});
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.pid = 7200;
+        hdr.duration_ns = 4'000'000ULL;
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(
+            hdr, "GET", uri, rt.symbols(), rt.buffer().view(), raw, rt.queries()));
+        rt.shutdown();
+        return raw;
+    };
+
+    inspectord::Storage writer;
+    CHECK(writer.open(db_path));
+
+    auto ingest = [&](const std::vector<uint8_t>& raw) -> int64_t {
+        inspector::TraceData tr;
+        CHECK(inspector::deserialize_trace(raw, tr));
+        return writer.insert_trace(tr, inspector::analyze_trace(tr), raw);
+    };
+    CHECK(ingest(make_trace("/mysqli-n1", true)) == 1);
+    CHECK(ingest(make_trace("/mysqli-opt", false)) == 2);
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    const std::string det1 =
+        http_request_local(port, "GET /api/traces/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(det1.find("\"driver\":\"pdo\"") != std::string::npos);
+    CHECK(det1.find("\"driver\":\"mysqli\"") != std::string::npos);
+    CHECK(det1.find("\"op\":\"real_query\"") != std::string::npos);
+    CHECK(det1.find("\"op\":\"multi_query\"") != std::string::npos);
+    CHECK(det1.find("\"op\":\"prepare\"") != std::string::npos);
+    CHECK(det1.find("\"is_n_plus_one\":true") != std::string::npos);
+
+    const std::string det2 =
+        http_request_local(port, "GET /api/traces/2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(det2.find("\"op\":\"execute_query\"") != std::string::npos);
+
+    const std::string chrome1 =
+        http_request_local(port, "GET /api/traces/1/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(chrome1.find("\"driver\":\"mysqli\"") != std::string::npos);
+    CHECK(chrome1.find("\"op\":\"multi_query\"") != std::string::npos);
+
+    const std::string cmp = http_request_local(
+        port, "GET /api/compare?base=1&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp.find("200 OK") != std::string::npos);
+    CHECK(cmp.find("\"driver\":\"mysqli\"") != std::string::npos);
+    CHECK(cmp.find("\"fixed_n_plus_one\":1") != std::string::npos);
+    CHECK(cmp.find("\"query_errors\":-1") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    writer.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -1291,6 +1400,7 @@ int main() {
     test_failed_clear_preserves_queue_and_header_only_eof_counts_invalid();
     test_http_outbound_storage_api_and_compare();
     test_memory_v4_api_chrome_trace_and_compare();
+    test_mysqli_driver_api_chrome_trace_and_compare();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

@@ -457,28 +457,16 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         out.append("]}");
     }
 
-    auto query_op_str = [](inspector::QueryOp op) -> const char* {
-        switch (op) {
-            case inspector::QueryOp::Query:
-                return "query";
-            case inspector::QueryOp::Exec:
-                return "exec";
-            case inspector::QueryOp::Execute:
-                return "execute";
-            case inspector::QueryOp::Prepare:
-                return "prepare";
-        }
-        return "query";
-    };
-
     out.append("],\"queries\":[");
     for (size_t i = 0; i < trace.queries.size(); ++i) {
         const auto& q = trace.queries[i];
         if (i > 0) {
             out.push_back(',');
         }
-        out.append("{\"op\":");
-        append_json_string(out, query_op_str(q.op));
+        out.append("{\"driver\":");
+        append_json_string(out, inspector::query_driver_str(q.flags));
+        out.append(",\"op\":");
+        append_json_string(out, inspector::query_op_str(q.op));
         out.append(",\"sql\":");
         append_json_string(out, q.sql);
         out.append(",\"fingerprint\":");
@@ -505,7 +493,9 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         if (i > 0) {
             out.push_back(',');
         }
-        out.append("{\"fingerprint\":");
+        out.append("{\"driver\":");
+        append_json_string(out, inspector::query_group_driver_str(g.has_pdo, g.has_mysqli));
+        out.append(",\"fingerprint\":");
         append_json_string(out, g.fingerprint);
         out.append(",\"sample_sql\":");
         append_json_string(out, g.sample_sql);
@@ -700,7 +690,11 @@ std::string build_chrome_trace_json(const inspector::TraceData& trace,
             out.append(std::to_string(trace.header.pid));
             out.append(",\"tid\":");
             out.append(std::to_string(kSqlTid));
-            out.append(",\"args\":{\"sql\":");
+            out.append(",\"args\":{\"driver\":");
+            append_json_string(out, inspector::query_driver_str(q.flags));
+            out.append(",\"op\":");
+            append_json_string(out, inspector::query_op_str(q.op));
+            out.append(",\"sql\":");
             append_json_string(out, q.sql);
             out.append(",\"origin_file\":");
             append_json_string(out, q.origin_file);
@@ -943,7 +937,9 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
         if (i > 0) {
             out.push_back(',');
         }
-        out.append("{\"fingerprint\":");
+        out.append("{\"driver\":");
+        append_json_string(out, q.driver.empty() ? std::string_view("pdo") : std::string_view(q.driver));
+        out.append(",\"fingerprint\":");
         append_json_string(out, q.fingerprint);
         out.append(",\"origin_file\":");
         append_json_string(out, q.origin_file);

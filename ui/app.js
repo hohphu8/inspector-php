@@ -278,6 +278,24 @@
     };
   }
 
+  function renderSqlDriverBadge(driver) {
+    const d = (driver || "pdo").toLowerCase();
+    if (d === "mysqli") {
+      return '<span class="badge badge-accent">MySQLi</span>';
+    }
+    if (d === "mixed") {
+      return '<span class="badge badge-warn">PDO+MySQLi</span>';
+    }
+    return '<span class="badge badge-muted">PDO</span>';
+  }
+
+  function sqlDriverLabel(driver) {
+    const d = (driver || "pdo").toLowerCase();
+    if (d === "mysqli") return "MySQLi";
+    if (d === "mixed") return "PDO+MySQLi";
+    return "PDO";
+  }
+
   function renderHttpStatusHtml(h) {
     const parts = [];
     if (h.status_code > 0) {
@@ -1476,7 +1494,7 @@
         const queries = d.queries || [];
         for (let i = 0; i < queries.length; i++) {
           const qr = queries[i];
-          const hay = `${qr.sql} ${qr.fingerprint || ""} ${qr.origin_file || ""} ${qr.origin_func || ""}`.toLowerCase();
+          const hay = `${qr.driver || "pdo"} ${qr.op || ""} ${qr.sql} ${qr.fingerprint || ""} ${qr.origin_file || ""} ${qr.origin_func || ""}`.toLowerCase();
           if (hay.includes(q)) {
             state.searchMatchQueries.add(i);
             const end = qr.start_ns + Math.max(1, qr.duration_ns);
@@ -2346,7 +2364,14 @@
         const dim = (hasSearch && !isMatch) || (!hasSearch && state.selectedSpan && !isSelected);
 
         ctx.globalAlpha = dim ? 0.34 : 1.0;
-        ctx.fillStyle = q.error ? "#991b1b" : isMatch ? "#d97706" : "#0f766e";
+        const isMysqli = (q.driver || "pdo") === "mysqli";
+        ctx.fillStyle = q.error
+          ? "#991b1b"
+          : isMatch
+            ? "#d97706"
+            : isMysqli
+              ? "#0e7490"
+              : "#0f766e";
         ctx.fillRect(x0, ySql, w, h);
         ctx.strokeStyle = isSelected
           ? "#f8fafc"
@@ -2362,7 +2387,7 @@
           ctx.rect(x0 + 4, ySql, w - 8, h);
           ctx.clip();
           ctx.fillStyle = "#f0fdfa";
-          ctx.fillText(`SQL: ${q.sql}`, x0 + 5, ySql + 16);
+          ctx.fillText(`${sqlDriverLabel(q.driver)}: ${q.sql}`, x0 + 5, ySql + 16);
           ctx.restore();
         }
 
@@ -2730,6 +2755,7 @@
         <div class="inspector-top">
           <div class="inspector-title">
             <span class="badge badge-ok">SQL #${state.selectedSpan.queryIdx + 1} · ${esc(q.op)}</span>
+            ${renderSqlDriverBadge(q.driver)}
             ${errBadge}
             <span class="muted">${esc(loc)}</span>
           </div>
@@ -3036,7 +3062,7 @@
         .map((g, gIdx) => {
           const isSevere = g.is_n_plus_one || g.error_count > 0;
           const cls = isSevere ? "db-alert-card n-plus-one" : "db-alert-card";
-          const tags = [];
+          const tags = [renderSqlDriverBadge(g.driver)];
           if (g.is_n_plus_one) {
             tags.push('<span class="badge badge-err">Potential N+1</span>');
           } else if (g.is_duplicate) {
@@ -3068,7 +3094,7 @@
 
     if (queries.length === 0) {
       els.dbQueriesBody.innerHTML =
-        '<tr><td colspan="7" class="muted">No PDO queries recorded for this request.</td></tr>';
+        '<tr><td colspan="8" class="muted">No SQL queries (PDO / MySQLi) recorded for this request.</td></tr>';
       return;
     }
 
@@ -3081,6 +3107,7 @@
             <td class="num">${idx + 1}</td>
             <td class="num">${fmtMs(q.start_ns)}</td>
             <td class="num"><strong>${fmtDur(q.duration_ns)}</strong></td>
+            <td>${renderSqlDriverBadge(q.driver)}</td>
             <td>${esc(q.op)}${errTag}</td>
             <td title="${esc(q.origin_func || "")}">${esc(origin)}</td>
             <td class="sql-cell" title="${esc(q.sql)}">${esc(q.sql)}</td>
@@ -3538,7 +3565,7 @@
                       : "-";
                     return `
                       <tr>
-                        <td>${diffStatusBadge(q.status)}${errTag}${n1Tag}</td>
+                        <td>${diffStatusBadge(q.status)} ${renderSqlDriverBadge(q.driver)}${errTag}${n1Tag}</td>
                         <td class="num">${q.base_count}</td>
                         <td class="num">${q.target_count}</td>
                         <td class="num ${deltaClass(q.delta_count)}">${fmtSignedInt(q.delta_count)}</td>
@@ -4500,7 +4527,7 @@
       const loc = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "(unknown origin)";
       const errBadge = q.error ? ' <span class="badge badge-err">error</span>' : "";
       els.tooltip.innerHTML =
-        `<strong>SQL (${esc(q.op)})</strong>${errBadge}<br>` +
+        `<strong>${esc(sqlDriverLabel(q.driver))} (${esc(q.op)})</strong>${errBadge}<br>` +
         `<span class="muted">${esc(loc)}</span><br>` +
         `duration: ${fmtDur(q.duration_ns)} · start: ${fmtMs(q.start_ns)} ms<br>` +
         `${esc(q.sql.slice(0, 220))}`;

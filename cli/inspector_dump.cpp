@@ -203,9 +203,11 @@ void print_queries(const inspector::TraceData& data, const inspector::AnalysisRe
                 qa.n_plus_one_groups);
     for (const auto& g : qa.groups) {
         const double total_ms = static_cast<double>(g.total_ns) / 1'000'000.0;
-        std::printf("  [x%" PRIu64 "  %.3fms%s%s] %s\n",
+        const char* drv = inspector::query_group_driver_str(g.has_pdo, g.has_mysqli);
+        std::printf("  [x%" PRIu64 "  %.3fms  %s%s%s] %s\n",
                     g.count,
                     total_ms,
+                    drv,
                     g.is_n_plus_one ? "  N+1" : "",
                     g.is_duplicate ? "  DUP" : "",
                     g.fingerprint.c_str());
@@ -218,28 +220,13 @@ void print_queries(const inspector::TraceData& data, const inspector::AnalysisRe
     }
     if (!data.queries.empty()) {
         std::printf("\nSQL Timeline:\n");
-        std::printf("%-10s %-10s %-8s %s\n", "START(ms)", "DUR(ms)", "OP", "SQL");
+        std::printf("%-10s %-10s %-7s %-14s %s\n", "START(ms)", "DUR(ms)", "DRIVER", "OP", "SQL");
         for (const auto& q : data.queries) {
-            const char* op_s = "query";
-            switch (q.op) {
-                case inspector::QueryOp::Exec:
-                    op_s = "exec";
-                    break;
-                case inspector::QueryOp::Execute:
-                    op_s = "execute";
-                    break;
-                case inspector::QueryOp::Prepare:
-                    op_s = "prepare";
-                    break;
-                case inspector::QueryOp::Query:
-                default:
-                    op_s = "query";
-                    break;
-            }
-            std::printf("%-10.3f %-10.3f %-8s %s\n",
+            std::printf("%-10.3f %-10.3f %-7s %-14s %s\n",
                         static_cast<double>(q.start_ns) / 1'000'000.0,
                         static_cast<double>(q.duration_ns) / 1'000'000.0,
-                        op_s,
+                        inspector::query_driver_str(q.flags),
+                        inspector::query_op_str(q.op),
                         q.sql.c_str());
         }
     }
@@ -537,13 +524,16 @@ bool write_chrome_trace(const char* out_path,
             std::fprintf(fp,
                          "  {\"name\":\"%s\",\"cat\":\"sql\",\"ph\":\"X\",\"ts\":%.3f,\"dur\":%.3f,"
                          "\"pid\":%" PRIu32 ",\"tid\":%" PRIu32
-                         ",\"args\":{\"sql\":\"%s\",\"origin_file\":\"%s\",\"origin_line\":%" PRIu32
+                         ",\"args\":{\"driver\":\"%s\",\"op\":\"%s\",\"sql\":\"%s\","
+                         "\"origin_file\":\"%s\",\"origin_line\":%" PRIu32
                          ",\"origin_func\":\"%s\",\"error\":%s}}",
                          qname.c_str(),
                          static_cast<double>(q.start_ns) / 1'000.0,
                          static_cast<double>(q.duration_ns) / 1'000.0,
                          data.header.pid,
                          kSqlTid,
+                         inspector::query_driver_str(q.flags),
+                         inspector::query_op_str(q.op),
                          qsql.c_str(),
                          qfile.c_str(),
                          q.origin_line,
@@ -735,9 +725,10 @@ void print_compare(const inspector::TraceData& base_data,
             } else if (q.target_n_plus_one && q.status != inspector::DiffStatus::Incomplete) {
                 n1_tag = " [N+1]";
             }
-            std::printf("  [%-10s x%" PRIu64 "->x%" PRIu64 " err=%" PRIu64 "->%" PRIu64
+            std::printf("  [%-10s %s x%" PRIu64 "->x%" PRIu64 " err=%" PRIu64 "->%" PRIu64
                         "  %+.3fms%s] %s",
                         inspector::diff_status_str(q.status),
+                        q.driver.empty() ? "pdo" : q.driver.c_str(),
                         q.base_count,
                         q.target_count,
                         q.base_errors,
