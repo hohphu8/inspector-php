@@ -1,4 +1,5 @@
 #include "inspector/diagnosis.hpp"
+#include "inspector/json.hpp"
 #include "inspector/runtime.hpp"
 
 #include <algorithm>
@@ -2597,6 +2598,350 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     }
 
     return result;
+}
+
+namespace {
+
+void append_json_escaped(std::string& out, std::string_view s) {
+    inspector::append_json_string(out, s);
+}
+
+void append_indent(std::string& out, bool pretty, size_t level) {
+    if (!pretty) {
+        return;
+    }
+    out.push_back('\n');
+    out.append(level * 2, ' ');
+}
+
+void append_u32_array(std::string& out, const std::vector<uint32_t>& items, bool pretty) {
+    out.push_back('[');
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) {
+            out.append(pretty ? ", " : ",");
+        }
+        out.append(std::to_string(items[i]));
+    }
+    out.push_back(']');
+}
+
+}  // namespace
+
+std::string diagnosis_to_json(const DiagnosisResult& result, bool pretty) {
+    const char* colon = pretty ? ": " : ":";
+    std::string out;
+    out.reserve(1024 + result.diagnostics.size() * 512);
+
+    const auto& s = result.summary;
+    const auto& bd = s.breakdown;
+
+    out.push_back('{');
+    append_indent(out, pretty, 1);
+    out.append("\"summary\"");
+    out.append(colon);
+    out.push_back('{');
+
+    append_indent(out, pretty, 2);
+    out.append("\"primary_bottleneck\"");
+    out.append(colon);
+    append_json_escaped(out, bottleneck_kind_str(s.primary_bottleneck));
+
+    out.push_back(',');
+    append_indent(out, pretty, 2);
+    out.append("\"confidence\"");
+    out.append(colon);
+    append_json_escaped(out, diagnostic_confidence_str(s.confidence));
+
+    out.push_back(',');
+    append_indent(out, pretty, 2);
+    out.append("\"total_diagnostics\"");
+    out.append(colon);
+    out.append(std::to_string(s.total_diagnostics));
+
+    out.push_back(',');
+    append_indent(out, pretty, 2);
+    out.append("\"critical_count\"");
+    out.append(colon);
+    out.append(std::to_string(s.critical_count));
+
+    out.push_back(',');
+    append_indent(out, pretty, 2);
+    out.append("\"warning_count\"");
+    out.append(colon);
+    out.append(std::to_string(s.warning_count));
+
+    out.push_back(',');
+    append_indent(out, pretty, 2);
+    out.append("\"info_count\"");
+    out.append(colon);
+    out.append(std::to_string(s.info_count));
+
+    out.push_back(',');
+    append_indent(out, pretty, 2);
+    out.append("\"max_impact_score\"");
+    out.append(colon);
+    out.append(std::to_string(s.max_impact_score));
+
+    out.push_back(',');
+    append_indent(out, pretty, 2);
+    out.append("\"headline\"");
+    out.append(colon);
+    append_json_escaped(out, s.headline);
+
+    out.push_back(',');
+    append_indent(out, pretty, 2);
+    out.append("\"incomplete_trace\"");
+    out.append(colon);
+    out.append(s.incomplete_trace ? "true" : "false");
+
+    out.push_back(',');
+    append_indent(out, pretty, 2);
+    out.append("\"breakdown\"");
+    out.append(colon);
+    out.push_back('{');
+
+    append_indent(out, pretty, 3);
+    out.append("\"request_wall_ns\"");
+    out.append(colon);
+    out.append(std::to_string(bd.request_wall_ns));
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"database_wall_ns\"");
+    out.append(colon);
+    out.append(std::to_string(bd.database_wall_ns));
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"database_sum_ns\"");
+    out.append(colon);
+    out.append(std::to_string(bd.database_sum_ns));
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"network_wall_ns\"");
+    out.append(colon);
+    out.append(std::to_string(bd.network_wall_ns));
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"network_sum_ns\"");
+    out.append(colon);
+    out.append(std::to_string(bd.network_sum_ns));
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"io_union_ns\"");
+    out.append(colon);
+    out.append(std::to_string(bd.io_union_ns));
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"io_overlap_ns\"");
+    out.append(colon);
+    out.append(std::to_string(bd.io_overlap_ns));
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"php_other_wall_ns\"");
+    out.append(colon);
+    out.append(std::to_string(bd.php_other_wall_ns));
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"database_pct\"");
+    out.append(colon);
+    append_json_double(out, bd.database_pct);
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"network_pct\"");
+    out.append(colon);
+    append_json_double(out, bd.network_pct);
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"io_overlap_pct\"");
+    out.append(colon);
+    append_json_double(out, bd.io_overlap_pct);
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"php_other_pct\"");
+    out.append(colon);
+    append_json_double(out, bd.php_other_pct);
+
+    append_indent(out, pretty, 2);
+    out.push_back('}');
+
+    append_indent(out, pretty, 1);
+    out.push_back('}');
+
+    out.push_back(',');
+    append_indent(out, pretty, 1);
+    out.append("\"diagnostics\"");
+    out.append(colon);
+    out.push_back('[');
+
+    for (size_t i = 0; i < result.diagnostics.size(); ++i) {
+        const auto& d = result.diagnostics[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        append_indent(out, pretty, 2);
+        out.push_back('{');
+
+        append_indent(out, pretty, 3);
+        out.append("\"rule_id\"");
+        out.append(colon);
+        append_json_escaped(out, d.rule_id);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"group_key\"");
+        out.append(colon);
+        append_json_escaped(out, d.group_key);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"severity\"");
+        out.append(colon);
+        append_json_escaped(out, diagnostic_severity_str(d.severity));
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"category\"");
+        out.append(colon);
+        append_json_escaped(out, diagnostic_category_str(d.category));
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"confidence\"");
+        out.append(colon);
+        append_json_escaped(out, diagnostic_confidence_str(d.confidence));
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"impact_score\"");
+        out.append(colon);
+        out.append(std::to_string(d.impact_score));
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"title\"");
+        out.append(colon);
+        append_json_escaped(out, d.title);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"description\"");
+        out.append(colon);
+        append_json_escaped(out, d.description);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"recommendation\"");
+        out.append(colon);
+        append_json_escaped(out, d.recommendation);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"origin_file\"");
+        out.append(colon);
+        append_json_escaped(out, d.origin_file);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"origin_func\"");
+        out.append(colon);
+        append_json_escaped(out, d.origin_func);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"origin_line\"");
+        out.append(colon);
+        out.append(std::to_string(d.origin_line));
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"truncated_evidence\"");
+        out.append(colon);
+        out.append(d.truncated_evidence ? "true" : "false");
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"evidence\"");
+        out.append(colon);
+        out.push_back('[');
+        for (size_t e = 0; e < d.evidence.size(); ++e) {
+            const auto& ev = d.evidence[e];
+            if (e > 0) {
+                out.push_back(',');
+            }
+            append_indent(out, pretty, 4);
+            out.push_back('{');
+            out.append("\"key\"");
+            out.append(colon);
+            append_json_escaped(out, ev.key);
+            out.append(pretty ? ", \"value\"" : ",\"value\"");
+            out.append(colon);
+            append_json_escaped(out, ev.value);
+            out.append(pretty ? ", \"numeric_value\"" : ",\"numeric_value\"");
+            out.append(colon);
+            if (ev.has_numeric) {
+                out.append(std::to_string(ev.numeric_value));
+            } else {
+                out.append("null");
+            }
+            out.append(pretty ? ", \"has_numeric\"" : ",\"has_numeric\"");
+            out.append(colon);
+            out.append(ev.has_numeric ? "true" : "false");
+            out.append(pretty ? ", \"unit\"" : ",\"unit\"");
+            out.append(colon);
+            append_json_escaped(out, ev.unit);
+            out.push_back('}');
+        }
+        if (!d.evidence.empty()) {
+            append_indent(out, pretty, 3);
+        }
+        out.push_back(']');
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"related_nodes\"");
+        out.append(colon);
+        append_u32_array(out, d.related_nodes, pretty);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"related_queries\"");
+        out.append(colon);
+        append_u32_array(out, d.related_queries, pretty);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"related_http\"");
+        out.append(colon);
+        append_u32_array(out, d.related_http, pretty);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"related_symbols\"");
+        out.append(colon);
+        append_u32_array(out, d.related_symbols, pretty);
+
+        append_indent(out, pretty, 2);
+        out.push_back('}');
+    }
+
+    if (!result.diagnostics.empty()) {
+        append_indent(out, pretty, 1);
+    }
+    out.push_back(']');
+
+    append_indent(out, pretty, 0);
+    out.push_back('}');
+    return out;
 }
 
 }  // namespace inspector

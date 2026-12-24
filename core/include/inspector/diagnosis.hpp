@@ -219,4 +219,7 @@ struct DiagnosisResult {
                                              const AnalysisResult& analysis,
                                              const DiagnosisConfig& config = {});
 
+[[nodiscard]] std::string diagnosis_to_json(const DiagnosisResult& result,
+                                            bool pretty = false);
+
 }  // namespace inspector
