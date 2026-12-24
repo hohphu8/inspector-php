@@ -57,13 +57,31 @@
       : DEFAULT_SIDEBAR_W,
     sidebarCollapsed: Boolean(initialPrefs.sidebarCollapsed),
     activeTab: "flame",
-    dirtyTabs: { flame: false, database: false, hotspots: false, tree: false, compare: false, network: false },
+    dirtyTabs: {
+      flame: false,
+      database: false,
+      hotspots: false,
+      tree: false,
+      compare: false,
+      network: false,
+      insights: false,
+    },
     activeAbort: null,
     requestSeq: 0,
     listAbort: null,
     listSeq: 0,
     compareAbort: null,
     compareSeq: 0,
+    diagnosisAbort: null,
+    diagnosisSeq: 0,
+    diagnosisData: null,
+    diagnosisLoading: false,
+    diagnosisError: "",
+    insightsCategoryFilter: "all",
+    insightsSeverityFilter: "all",
+    highlightedQueryIndices: new Set(),
+    highlightedHttpIndices: new Set(),
+    highlightedHotspotSymbolIds: new Set(),
     baselineAbort: null,
     baselineSeq: 0,
     compareData: null,
@@ -176,7 +194,9 @@
     tabDbBadge: document.getElementById("tab-db-badge"),
     tabCompareBadge: document.getElementById("tab-compare-badge"),
     tabNetBadge: document.getElementById("tab-net-badge"),
+    tabInsightsBadge: document.getElementById("tab-insights-badge"),
     compareRoot: document.getElementById("compare-root"),
+    insightsRoot: document.getElementById("insights-root"),
     dbAlerts: document.getElementById("db-alerts"),
     dbQueriesBody: document.getElementById("db-queries-body"),
     netSummary: document.getElementById("net-summary"),
@@ -1137,17 +1157,31 @@
       state.compareAbort.abort();
       state.compareAbort = null;
     }
+    if (state.diagnosisAbort) {
+      state.diagnosisAbort.abort();
+      state.diagnosisAbort = null;
+    }
     cancelZoomAnim();
     const controller = new AbortController();
     state.activeAbort = controller;
     const seq = ++state.requestSeq;
     ++state.compareSeq;
+    ++state.diagnosisSeq;
 
     state.selectedId = id;
     state.detail = null;
     state.compareData = null;
     state.compareError = "";
     state.compareLoading = false;
+    state.diagnosisData = null;
+    state.diagnosisError = "";
+    state.diagnosisLoading = false;
+    state.insightsCategoryFilter = "all";
+    state.insightsSeverityFilter = "all";
+    state.highlightedQueryIndices.clear();
+    state.highlightedHttpIndices.clear();
+    state.highlightedHotspotSymbolIds.clear();
+    updateInsightsBadge();
     els.btnPerfetto.removeAttribute("href");
     els.btnPerfetto.classList.add("disabled");
     els.dUri.textContent = `Loading trace #${id}...`;
@@ -1155,6 +1189,7 @@
     if (state.activeTab === "compare") {
       els.compareRoot.innerHTML = `<div class="compare-empty">Loading trace #${esc(id)}...</div>`;
     }
+    els.insightsRoot.innerHTML = `<div class="compare-empty">Loading trace #${esc(id)}...</div>`;
     renderTraceList();
 
     try {
@@ -1190,9 +1225,21 @@
       state.minimapCacheKey = "";
       state.compareData = null;
       state.compareError = "";
-      state.dirtyTabs = { flame: true, database: true, hotspots: true, tree: true, compare: true, network: true };
+      state.diagnosisData = null;
+      state.diagnosisError = "";
+      state.diagnosisLoading = false;
+      state.dirtyTabs = {
+        flame: true,
+        database: true,
+        hotspots: true,
+        tree: true,
+        compare: true,
+        network: true,
+        insights: true,
+      };
 
       recomputeFlameSearch();
+      loadDiagnosis(id);
       renderDetail();
     } catch (err) {
       if (err && err.name === "AbortError") return;
@@ -1242,6 +1289,11 @@
       if (state.dirtyTabs.network) {
         renderNetwork();
         state.dirtyTabs.network = false;
+      }
+    } else if (state.activeTab === "insights") {
+      if (state.dirtyTabs.insights) {
+        renderInsights();
+        state.dirtyTabs.insights = false;
       }
     }
   }
@@ -3031,8 +3083,9 @@
         if (h.connection_reused) flags.push('<span class="badge badge-ok" title="Connection reused">ka</span>');
         else if (h.handle_reused) flags.push('<span class="badge badge-muted" title="cURL handle reused">hr</span>');
         const target = `${h.host}${h.path}`;
+        const hl = state.highlightedHttpIndices.has(idx) ? " row-highlight" : "";
         return `
-          <tr class="net-row" data-http-idx="${idx}" title="Click to jump &amp; zoom to this HTTP request on Timeline">
+          <tr class="net-row${hl}" data-http-idx="${idx}" title="Click to jump &amp; zoom to this HTTP request on Timeline">
             <td class="num">${idx + 1}</td>
             <td>${statusHtml} ${flags.join(" ")}</td>
             <td><span class="method-tag">${esc(h.method)}</span></td>
@@ -3102,8 +3155,9 @@
       .map((q, idx) => {
         const origin = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "-";
         const errTag = q.error ? ' <span class="badge badge-err">error</span>' : "";
+        const hl = state.highlightedQueryIndices.has(idx) ? " row-highlight" : "";
         return `
-          <tr class="db-query-row" data-query-idx="${idx}" title="Click to zoom to this query on Timeline">
+          <tr class="db-query-row${hl}" data-query-idx="${idx}" title="Click to zoom to this query on Timeline">
             <td class="num">${idx + 1}</td>
             <td class="num">${fmtMs(q.start_ns)}</td>
             <td class="num"><strong>${fmtDur(q.duration_ns)}</strong></td>
@@ -3182,8 +3236,9 @@
         const releasedCell = hasMem
           ? `<td class="num ${h.released_memory_bytes > 0 ? "mem-released" : "delta-neutral"}">${fmtReleasedBytes(h.released_memory_bytes)}</td>`
           : '<td class="num muted">N/A</td>';
+        const hl = state.highlightedHotspotSymbolIds.has(h.symbol_id) ? " row-highlight" : "";
         return `
-          <tr class="clickable-row" data-hotspot-name="${esc(h.name)}" data-hotspot-file="${esc(h.filename || "")}" title="Click to highlight on Timeline">
+          <tr class="clickable-row${hl}" data-hotspot-name="${esc(h.name)}" data-hotspot-file="${esc(h.filename || "")}" data-hotspot-sym-id="${h.symbol_id}" title="Click to highlight on Timeline">
             <td class="sticky-symbol" title="${esc(h.name + (h.filename ? " (" + h.filename + ":" + h.line + ")" : ""))}">${esc(h.name)}${inc}${loc}</td>
             <td class="num">${h.call_count}</td>
             <td class="num">${h.recursive_calls}</td>
@@ -3871,6 +3926,594 @@
     });
   }
 
+  // ---- Insights Tab (GET /api/traces/{id}/diagnosis) ----
+
+  function updateInsightsBadge() {
+    const el = els.tabInsightsBadge;
+    if (!el) return;
+    if (!state.detail) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    if (state.diagnosisError) {
+      el.textContent = "!";
+      el.className = "badge badge-err";
+      return;
+    }
+    if (!state.diagnosisData || !state.diagnosisData.summary) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    const s = state.diagnosisData.summary;
+    const total = s.total_diagnostics || 0;
+    el.textContent = String(total);
+    if (total === 0) {
+      el.className = "badge badge-ok";
+    } else if ((s.critical_count || 0) > 0) {
+      el.className = "badge badge-err";
+    } else if ((s.warning_count || 0) > 0) {
+      el.className = "badge badge-warn";
+    } else {
+      el.className = "badge badge-accent";
+    }
+  }
+
+  function refreshDiagnosisUI() {
+    updateInsightsBadge();
+    state.dirtyTabs.insights = state.activeTab !== "insights";
+    if (!state.dirtyTabs.insights) renderInsights();
+  }
+
+  async function loadDiagnosis(traceId) {
+    if (!traceId || state.selectedId !== traceId) return;
+    if (state.diagnosisAbort) state.diagnosisAbort.abort();
+    const controller = new AbortController();
+    state.diagnosisAbort = controller;
+    const seq = ++state.diagnosisSeq;
+    state.diagnosisLoading = true;
+    state.diagnosisError = "";
+    refreshDiagnosisUI();
+
+    try {
+      const resp = await fetch(`/api/traces/${traceId}/diagnosis`, { signal: controller.signal });
+      if (seq !== state.diagnosisSeq || state.selectedId !== traceId) return;
+      if (!resp.ok) {
+        state.diagnosisError = `Diagnosis request failed (HTTP ${resp.status}).`;
+        state.diagnosisData = null;
+        return;
+      }
+      const data = await resp.json();
+      if (seq !== state.diagnosisSeq || state.selectedId !== traceId) return;
+      state.diagnosisData = data;
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (seq === state.diagnosisSeq && state.selectedId === traceId) {
+        state.diagnosisData = null;
+        state.diagnosisError = "Failed to load trace insights.";
+      }
+    } finally {
+      if (seq === state.diagnosisSeq && state.selectedId === traceId) {
+        state.diagnosisAbort = null;
+        state.diagnosisLoading = false;
+        refreshDiagnosisUI();
+      }
+    }
+  }
+
+  function insightSevBadgeHtml(sev) {
+    if (sev === "critical") return '<span class="badge badge-err">CRITICAL</span>';
+    if (sev === "warning") return '<span class="badge badge-warn">WARNING</span>';
+    return '<span class="badge badge-accent">INFO</span>';
+  }
+
+  function insightConfBadgeHtml(conf) {
+    if (conf === "high") return '<span class="badge badge-ok">high conf</span>';
+    if (conf === "medium") return '<span class="badge badge-warn">medium conf</span>';
+    return '<span class="badge badge-muted">low conf</span>';
+  }
+
+  function insightPrimaryLabel(kind) {
+    const labels = {
+      database: "Database",
+      network: "Network",
+      php: "PHP Execution",
+      memory: "Memory",
+      mixed: "Mixed",
+      none: "Healthy",
+    };
+    return labels[kind] || kind || "Healthy";
+  }
+
+  function validRelatedForDiagnostic(d) {
+    const detail = state.detail;
+    const queries = (detail && detail.queries) || [];
+    const httpReqs = (detail && detail.http_requests) || [];
+    const symbols = (detail && detail.symbols) || {};
+    const relNodes = (d.related_nodes || []).filter((id) => state.nodesById.has(id));
+    const relQueries = (d.related_queries || []).filter((i) => i >= 0 && i < queries.length);
+    const relHttp = (d.related_http || []).filter((i) => i >= 0 && i < httpReqs.length);
+    const relSymbols = (d.related_symbols || []).filter((id) => Boolean(symbols[String(id)]));
+    return { relNodes, relQueries, relHttp, relSymbols };
+  }
+
+  function buildInsightActionsHtml(d, idx) {
+    const { relNodes, relQueries, relHttp, relSymbols } = validRelatedForDiagnostic(d);
+    const hasMem = detailHasMemory();
+    const btns = [];
+
+    if (d.category === "database") {
+      if (relQueries.length > 0 || ((state.detail && state.detail.queries) || []).length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="database" data-ins-idx="${idx}">View Queries</button>`);
+      }
+      if (relQueries.length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="timeline-queries" data-ins-idx="${idx}">Jump to Timeline</button>`);
+      }
+    } else if (d.category === "network") {
+      if (relHttp.length > 0 || ((state.detail && state.detail.http_requests) || []).length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="network" data-ins-idx="${idx}">View Network</button>`);
+      }
+      if (relHttp.length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="timeline-http" data-ins-idx="${idx}">Jump to Timeline</button>`);
+      }
+    } else if (d.category === "php") {
+      if (relNodes.length > 0 || relSymbols.length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="timeline-node" data-ins-idx="${idx}">Jump to Timeline</button>`);
+      }
+      if (relNodes.length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="tree-node" data-ins-idx="${idx}">View Call Tree</button>`);
+      }
+      if (relSymbols.length > 0 || ((state.detail && state.detail.hotspots) || []).length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="hotspots" data-ins-idx="${idx}">View Hotspots</button>`);
+      }
+    } else if (d.category === "memory") {
+      if (hasMem) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="mem-flame" data-ins-idx="${idx}">Memory Flame Graph</button>`);
+        if (d.rule_id === "mem.churn") {
+          btns.push(`<button class="btn btn-sm" data-ins-action="mem-flame-released" data-ins-idx="${idx}">Released Flame</button>`);
+        }
+        btns.push(`<button class="btn btn-sm" data-ins-action="mem-hotspots" data-ins-idx="${idx}">Memory Hotspots</button>`);
+      }
+      if (relNodes.length > 0 || relSymbols.length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="timeline-node" data-ins-idx="${idx}">Jump to Timeline</button>`);
+      }
+    } else {
+      // Request-level diagnostics (e.g., req.truncated_trace)
+      if (relNodes.length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="timeline-node" data-ins-idx="${idx}">Jump to Timeline</button>`);
+      }
+      if (state.detail && state.detail.analysis && state.detail.analysis.queries_truncated) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="database" data-ins-idx="${idx}">View Queries</button>`);
+      }
+      if (state.detail && state.detail.analysis && state.detail.analysis.http_truncated) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="network" data-ins-idx="${idx}">View Network</button>`);
+      }
+    }
+
+    if (btns.length === 0) return "";
+    return `<div class="insight-actions">${btns.join("")}</div>`;
+  }
+
+  function resetEmptyInsightIntersection(changed) {
+    const category = state.insightsCategoryFilter;
+    const severity = state.insightsSeverityFilter;
+    if (category === "all" || severity === "all") return;
+    const items = state.diagnosisData?.diagnostics || [];
+    if (items.some((d) => d.category === category && d.severity === severity)) return;
+    if (changed === "category") state.insightsSeverityFilter = "all";
+    else state.insightsCategoryFilter = "all";
+  }
+
+  function renderInsights() {
+    const root = els.insightsRoot;
+    const d = state.detail;
+    if (!root) return;
+    if (!d) {
+      root.innerHTML = "";
+      return;
+    }
+
+    if (state.diagnosisLoading) {
+      root.innerHTML = `<div class="compare-empty">Analyzing trace #${esc(d.summary.id)}...</div>`;
+      return;
+    }
+
+    if (state.diagnosisError || !state.diagnosisData) {
+      root.innerHTML = `
+        <div class="compare-empty">
+          <div>${esc(state.diagnosisError || "No diagnosis data available.")}</div>
+          <div class="compare-controls">
+            <button class="btn btn-sm btn-primary" data-insights-retry>Retry</button>
+          </div>
+        </div>`;
+      return;
+    }
+
+    const diag = state.diagnosisData;
+    const s = diag.summary || {};
+    const bd = s.breakdown || {};
+    const allDiags = diag.diagnostics || [];
+
+    const heroSev =
+      (s.critical_count || 0) > 0
+        ? "sev-critical"
+        : (s.warning_count || 0) > 0
+          ? "sev-warning"
+          : (s.total_diagnostics || 0) > 0
+            ? "sev-info"
+            : "sev-clean";
+
+    const partialOnly = s.incomplete_trace && s.primary_bottleneck === "none";
+    const primaryBadgeClass =
+      partialOnly ? "badge-warn" : s.primary_bottleneck === "none"
+        ? "badge-ok"
+        : (s.critical_count || 0) > 0
+          ? "badge-err"
+          : "badge-warn";
+
+    const sevSummaryBadges = [];
+    if ((s.critical_count || 0) > 0) {
+      sevSummaryBadges.push(`<span class="badge badge-err">${s.critical_count} Critical</span>`);
+    }
+    if ((s.warning_count || 0) > 0) {
+      sevSummaryBadges.push(
+        `<span class="badge badge-warn">${s.warning_count} ${s.warning_count === 1 ? "Warning" : "Warnings"}</span>`
+      );
+    }
+    if ((s.info_count || 0) > 0) {
+      sevSummaryBadges.push(`<span class="badge badge-accent">${s.info_count} Info</span>`);
+    }
+    if (sevSummaryBadges.length === 0) {
+      sevSummaryBadges.push('<span class="badge badge-ok">0 Issues</span>');
+    }
+
+    const dbPct = clamp(Number(bd.database_pct) || 0, 0, 100);
+    const netPct = clamp(Number(bd.network_pct) || 0, 0, 100);
+    const phpPct = clamp(Number(bd.php_other_pct) || 0, 0, 100);
+    const dbSumHint =
+      (bd.database_sum_ns || 0) > (bd.database_wall_ns || 0)
+        ? ` <span class="muted">(sum ${fmtDur(bd.database_sum_ns)})</span>`
+        : "";
+    const netSumHint =
+      (bd.network_sum_ns || 0) > (bd.network_wall_ns || 0)
+        ? ` <span class="muted">(sum ${fmtDur(bd.network_sum_ns)})</span>`
+        : "";
+    const overlapHtml =
+      (bd.io_overlap_ns || 0) > 0
+        ? `<div class="insights-overlap-note">SQL/HTTP overlap: <strong>${fmtDur(bd.io_overlap_ns)}</strong> (${Number(bd.io_overlap_pct || 0).toFixed(1)}% of wall). Domain percentages reflect union wall-clock and may exceed 100% when SQL and async HTTP run concurrently.</div>`
+        : "";
+
+    // Build category and severity counts; auto-reset filter if active filter has 0 items.
+    const catCounts = { all: allDiags.length, database: 0, network: 0, php: 0, memory: 0, request: 0 };
+    const sevCounts = { all: allDiags.length, critical: 0, warning: 0, info: 0 };
+    for (const item of allDiags) {
+      if (catCounts[item.category] !== undefined) catCounts[item.category]++;
+      if (sevCounts[item.severity] !== undefined) sevCounts[item.severity]++;
+    }
+    if (state.insightsCategoryFilter !== "all" && (catCounts[state.insightsCategoryFilter] || 0) === 0) {
+      state.insightsCategoryFilter = "all";
+    }
+    if (state.insightsSeverityFilter !== "all" && (sevCounts[state.insightsSeverityFilter] || 0) === 0) {
+      state.insightsSeverityFilter = "all";
+    }
+
+    const catDefs = [
+      ["all", "All"],
+      ["database", "Database"],
+      ["network", "Network"],
+      ["php", "PHP"],
+      ["memory", "Memory"],
+      ["request", "Request"],
+    ];
+    const catChipsHtml = catDefs
+      .filter(([k]) => k === "all" || catCounts[k] > 0)
+      .map(
+        ([k, lbl]) =>
+          `<button class="chip${state.insightsCategoryFilter === k ? " active" : ""}" data-ins-cat="${k}">${lbl} (${catCounts[k]})</button>`
+      )
+      .join("");
+
+    const sevDefs = [
+      ["all", "All Severities"],
+      ["critical", "Critical"],
+      ["warning", "Warning"],
+      ["info", "Info"],
+    ];
+    const sevChipsHtml = sevDefs
+      .filter(([k]) => k === "all" || sevCounts[k] > 0)
+      .map(
+        ([k, lbl]) =>
+          `<button class="chip${state.insightsSeverityFilter === k ? " active" : ""}" data-ins-sev="${k}">${lbl}${k === "all" ? "" : ` (${sevCounts[k]})`}</button>`
+      )
+      .join("");
+
+    const filtered = [];
+    for (let i = 0; i < allDiags.length; i++) {
+      const item = allDiags[i];
+      if (state.insightsCategoryFilter !== "all" && item.category !== state.insightsCategoryFilter) continue;
+      if (state.insightsSeverityFilter !== "all" && item.severity !== state.insightsSeverityFilter) continue;
+      filtered.push({ item, origIdx: i });
+    }
+
+    const cardsHtml =
+      allDiags.length === 0
+        ? `<div class="insights-clean-card">No significant bottlenecks detected across PHP, Database, Network, and Memory rules for this trace.</div>`
+        : filtered.length === 0
+          ? `<div class="compare-empty">No diagnostics match the active filters.</div>`
+          : `<div class="insights-list">${filtered
+              .map(({ item, origIdx }) => {
+                const sevCls = `sev-${item.severity || "info"}`;
+                const originStr = item.origin_file
+                  ? `${item.origin_file}${item.origin_line > 0 ? `:${item.origin_line}` : ""}${item.origin_func ? ` (${item.origin_func})` : ""}`
+                  : item.origin_func || "";
+                const evHtml =
+                  item.evidence && item.evidence.length > 0
+                    ? `<div class="insight-evidence">${item.evidence
+                        .map(
+                          (ev) =>
+                            `<span class="evidence-chip"><span class="ev-k">${esc(ev.key)}</span><span class="ev-v">${esc(ev.value)}</span></span>`
+                        )
+                        .join("")}</div>`
+                    : "";
+                const adviceHtml = item.recommendation
+                  ? `<div class="insight-advice">${esc(item.recommendation)}</div>`
+                  : "";
+                const truncTag = item.truncated_evidence
+                  ? '<span class="badge badge-warn">truncated</span>'
+                  : "";
+                const actionsHtml = buildInsightActionsHtml(item, origIdx);
+
+                return `
+                  <article class="insight-card ${sevCls}" data-rule-id="${esc(item.rule_id)}">
+                    <div class="insight-head">
+                      <div class="insight-title-row">
+                        <span class="impact-score ${sevCls}" title="Impact score (0-100)">${esc(item.impact_score)}</span>
+                        <span class="insight-title">${esc(item.title)}</span>
+                      </div>
+                      <div class="insight-meta">
+                        ${insightSevBadgeHtml(item.severity)}
+                        <span class="badge badge-muted">${esc(item.category)}</span>
+                        ${insightConfBadgeHtml(item.confidence)}
+                        ${truncTag}
+                        <span class="insight-rule-id">${esc(item.rule_id)}</span>
+                      </div>
+                    </div>
+                    ${originStr ? `<div class="insight-origin">${esc(originStr)}</div>` : ""}
+                    <div class="insight-desc">${esc(item.description)}</div>
+                    ${adviceHtml}
+                    ${evHtml}
+                    ${actionsHtml}
+                  </article>`;
+              })
+              .join("")}</div>`;
+
+    const toolbarHtml =
+      allDiags.length > 0
+        ? `
+          <div class="insights-toolbar">
+            <div class="insights-filter-group">${catChipsHtml}</div>
+            <div class="insights-filter-group">${sevChipsHtml}</div>
+          </div>`
+        : "";
+
+    root.innerHTML = `
+      <div class="insights-hero ${heroSev}">
+        <div class="insights-hero-main">
+          <div class="insights-hero-badges">
+            <span class="badge ${primaryBadgeClass}">${esc(partialOnly ? "Partial data" : insightPrimaryLabel(s.primary_bottleneck))}</span>
+            ${insightConfBadgeHtml(s.confidence)}
+            ${s.incomplete_trace ? '<span class="badge badge-warn">incomplete trace</span>' : ""}
+            ${(s.max_impact_score || 0) > 0 ? `<span class="badge badge-muted">max impact ${s.max_impact_score}</span>` : ""}
+          </div>
+          <div class="insights-headline">${esc(s.headline || "Trace diagnosis")}</div>
+        </div>
+        <div class="insights-hero-right">
+          ${sevSummaryBadges.join(" ")}
+          <button class="btn btn-sm" data-insights-copy-json title="Copy full diagnosis JSON">Copy JSON</button>
+        </div>
+      </div>
+
+      <div class="insights-breakdown">
+        <div class="insights-breakdown-head">
+          <span>Wall-Clock Breakdown</span>
+          <span class="muted">Request wall: ${fmtDur(bd.request_wall_ns || 0)}</span>
+        </div>
+        <div class="insights-bar-row">
+          <span class="insights-bar-label">Database</span>
+          <div class="insights-bar-track"><div class="insights-bar-fill bar-db" style="width:${dbPct.toFixed(1)}%"></div></div>
+          <span class="insights-bar-val">${fmtDur(bd.database_wall_ns || 0)} · ${dbPct.toFixed(1)}%${dbSumHint}</span>
+        </div>
+        <div class="insights-bar-row">
+          <span class="insights-bar-label">Network</span>
+          <div class="insights-bar-track"><div class="insights-bar-fill bar-net" style="width:${netPct.toFixed(1)}%"></div></div>
+          <span class="insights-bar-val">${fmtDur(bd.network_wall_ns || 0)} · ${netPct.toFixed(1)}%${netSumHint}</span>
+        </div>
+        <div class="insights-bar-row">
+          <span class="insights-bar-label">PHP / Other</span>
+          <div class="insights-bar-track"><div class="insights-bar-fill bar-php" style="width:${phpPct.toFixed(1)}%"></div></div>
+          <span class="insights-bar-val">${fmtDur(bd.php_other_wall_ns || 0)} · ${phpPct.toFixed(1)}%</span>
+        </div>
+        ${overlapHtml}
+      </div>
+
+      ${toolbarHtml}
+      ${cardsHtml}`;
+  }
+
+  function applyHotspotSortHeader(sortKey) {
+    state.sortKey = sortKey;
+    state.sortDesc = true;
+    document.querySelectorAll("#tab-hotspots .data-table th").forEach((th) => {
+      th.classList.toggle("sorted", th.dataset.sort === sortKey);
+    });
+  }
+
+  function pickBestNodeId(relNodes, diagnostic) {
+    // Core ranks high-self nodes by adjusted self time after blocking I/O subtraction.
+    if (diagnostic.rule_id === "php.high_self_time") return relNodes[0];
+    const category = diagnostic.category;
+    let bestId = relNodes[0];
+    let bestScore = -1;
+    for (const nid of relNodes) {
+      const n = state.nodesById.get(nid);
+      if (!n) continue;
+      const sc =
+        category === "memory"
+          ? Math.abs(n.self_memory_bytes || 0)
+          : Math.max(n.observed_self_ns || 0, n.wall_ns || 0);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestId = nid;
+      }
+    }
+    return bestId;
+  }
+
+  function handleInsightNavigation(action, diagIdx) {
+    if (!state.detail || !state.diagnosisData) return;
+    const d = (state.diagnosisData.diagnostics || [])[diagIdx];
+    if (!d) return;
+    const { relNodes, relQueries, relHttp, relSymbols } = validRelatedForDiagnostic(d);
+
+    if (action === "database") {
+      state.highlightedQueryIndices = new Set(relQueries);
+      state.dirtyTabs.database = true;
+      activateTab("database");
+      const firstRow = els.dbQueriesBody.querySelector("tr.row-highlight");
+      if (firstRow) firstRow.scrollIntoView({ block: "center" });
+      return;
+    }
+
+    if (action === "timeline-queries" && relQueries.length > 0) {
+      const queries = state.detail.queries || [];
+      let minStart = Infinity;
+      let maxEnd = 0;
+      for (const idx of relQueries) {
+        const q = queries[idx];
+        if (!q) continue;
+        if (q.start_ns < minStart) minStart = q.start_ns;
+        const end = q.start_ns + Math.max(1, q.duration_ns);
+        if (end > maxEnd) maxEnd = end;
+      }
+      if (!Number.isFinite(minStart)) return;
+      if (state.viewMode !== "timeline") setViewMode("timeline");
+      const span = Math.max(1, maxEnd - minStart);
+      const pad = Math.max(span * 0.2, 20_000);
+      state.selectedSpan = { type: "sql", queryIdx: relQueries[0] };
+      state.rangeSelect = null;
+      state.dirtyTabs.flame = true;
+      activateTab("flame");
+      renderSpanInspector();
+      zoomToSelectedSpan(Math.max(0, minStart - pad), Math.min(activeTotalDurNs(), maxEnd + pad));
+      return;
+    }
+
+    if (action === "network") {
+      state.highlightedHttpIndices = new Set(relHttp);
+      state.dirtyTabs.network = true;
+      activateTab("network");
+      const firstRow = els.netWaterfallBody.querySelector("tr.row-highlight");
+      if (firstRow) firstRow.scrollIntoView({ block: "center" });
+      return;
+    }
+
+    if (action === "timeline-http" && relHttp.length > 0) {
+      const reqs = state.detail.http_requests || [];
+      let minStart = Infinity;
+      let maxEnd = 0;
+      for (const idx of relHttp) {
+        const h = reqs[idx];
+        if (!h) continue;
+        if (h.start_ns < minStart) minStart = h.start_ns;
+        const end = h.start_ns + Math.max(1, h.duration_ns);
+        if (end > maxEnd) maxEnd = end;
+      }
+      if (!Number.isFinite(minStart)) return;
+      if (state.viewMode !== "timeline") setViewMode("timeline");
+      const span = Math.max(1, maxEnd - minStart);
+      const pad = Math.max(span * 0.15, 20_000);
+      state.selectedSpan = { type: "http", httpIdx: relHttp[0] };
+      state.rangeSelect = null;
+      state.dirtyTabs.flame = true;
+      activateTab("flame");
+      renderSpanInspector();
+      zoomToSelectedSpan(Math.max(0, minStart - pad), Math.min(activeTotalDurNs(), maxEnd + pad));
+      return;
+    }
+
+    if (action === "timeline-node") {
+      if (relNodes.length > 0) {
+        const bestId = pickBestNodeId(relNodes, d);
+        const n = state.nodesById.get(bestId);
+        if (!n) return;
+        if (state.viewMode !== "timeline") setViewMode("timeline");
+        state.selectedSpan = { type: "php", nodeId: bestId };
+        state.rangeSelect = null;
+        state.dirtyTabs.flame = true;
+        activateTab("flame");
+        const dur = Math.max(1, n.end_ns - n.start_ns);
+        const pad = Math.max(dur * 0.2, 10_000);
+        renderSpanInspector();
+        zoomToSelectedSpan(Math.max(0, n.start_ns - pad), Math.min(activeTotalDurNs(), n.end_ns + pad));
+        return;
+      }
+      if (relSymbols.length > 0) {
+        const sym = state.detail.symbols[String(relSymbols[0])];
+        if (sym) jumpToSymbolInTimeline(sym.name, sym.filename || "");
+      }
+      return;
+    }
+
+    if (action === "tree-node" && relNodes.length > 0) {
+      revealNodeInCallTree(pickBestNodeId(relNodes, d));
+      return;
+    }
+
+    if (action === "hotspots" || action === "mem-hotspots") {
+      const sortKey =
+        action === "mem-hotspots" && detailHasMemory()
+          ? d.rule_id === "mem.excessive_growth"
+            ? "net_memory_bytes"
+            : "growth_memory_bytes"
+          : "observed_self_ns";
+      applyHotspotSortHeader(sortKey);
+      state.highlightedHotspotSymbolIds = new Set(relSymbols);
+      state.dirtyTabs.hotspots = true;
+      activateTab("hotspots");
+      const firstRow = els.hotspotsBody.querySelector("tr.row-highlight");
+      if (firstRow) firstRow.scrollIntoView({ block: "center" });
+      return;
+    }
+
+    if ((action === "mem-flame" || action === "mem-flame-released") && detailHasMemory()) {
+      const targetMetric = action === "mem-flame-released" ? "mem_released" : "mem_growth";
+      setViewMode("flame");
+      setFlameMetric(targetMetric);
+      state.dirtyTabs.flame = true;
+      activateTab("flame");
+      if (relSymbols.length > 0) {
+        const sym = state.detail.symbols[String(relSymbols[0])];
+        if (sym) {
+          els.flameSearch.value = sym.name;
+          state.searchQuery = sym.name;
+          state.searchExactTarget = { name: sym.name, filename: sym.filename || "" };
+          recomputeFlameSearch();
+          renderFlameGraph();
+          if (state.searchMatches.length > 0) {
+            jumpToSearchMatch(1);
+          }
+          return;
+        }
+      }
+      els.flameSearch.value = "";
+      state.searchQuery = "";
+      state.searchExactTarget = null;
+      recomputeFlameSearch();
+      resetZoom(false);
+    }
+  }
+
   // ---- UI Event Listeners ----
 
   els.btnToggleSidebar.addEventListener("click", toggleSidebar);
@@ -4033,7 +4676,41 @@
     if (state.activeTab === "compare" && state.compareError) {
       loadAndRenderCompare();
     }
+    if (state.activeTab === "insights" && state.diagnosisError && state.detail) {
+      loadDiagnosis(state.detail.summary.id);
+    }
     showToast("Refreshed traces");
+  });
+
+  els.insightsRoot.addEventListener("click", (e) => {
+    const retryBtn = e.target.closest("[data-insights-retry]");
+    if (retryBtn && state.detail) {
+      loadDiagnosis(state.detail.summary.id);
+      return;
+    }
+    const copyBtn = e.target.closest("[data-insights-copy-json]");
+    if (copyBtn && state.diagnosisData) {
+      copyText(JSON.stringify(state.diagnosisData, null, 2), "Copied diagnosis JSON");
+      return;
+    }
+    const catBtn = e.target.closest("[data-ins-cat]");
+    if (catBtn) {
+      state.insightsCategoryFilter = catBtn.dataset.insCat || "all";
+      resetEmptyInsightIntersection("category");
+      renderInsights();
+      return;
+    }
+    const sevBtn = e.target.closest("[data-ins-sev]");
+    if (sevBtn) {
+      state.insightsSeverityFilter = sevBtn.dataset.insSev || "all";
+      resetEmptyInsightIntersection("severity");
+      renderInsights();
+      return;
+    }
+    const actionBtn = e.target.closest("[data-ins-action]");
+    if (actionBtn) {
+      handleInsightNavigation(actionBtn.dataset.insAction, Number(actionBtn.dataset.insIdx));
+    }
   });
 
   els.btnClear.addEventListener("click", async () => {
@@ -4060,10 +4737,15 @@
       state.compareAbort.abort();
       state.compareAbort = null;
     }
+    if (state.diagnosisAbort) {
+      state.diagnosisAbort.abort();
+      state.diagnosisAbort = null;
+    }
     cancelBaselineHydration();
     ++state.listSeq;
     ++state.requestSeq;
     ++state.compareSeq;
+    ++state.diagnosisSeq;
 
     state.traces = [];
     state.pendingLiveTraces = [];
@@ -4071,9 +4753,18 @@
     state.compareData = null;
     state.compareError = "";
     state.compareLoading = false;
+    state.diagnosisData = null;
+    state.diagnosisError = "";
+    state.diagnosisLoading = false;
+    state.insightsCategoryFilter = "all";
+    state.insightsSeverityFilter = "all";
+    state.highlightedQueryIndices.clear();
+    state.highlightedHttpIndices.clear();
+    state.highlightedHotspotSymbolIds.clear();
     updatePauseButton();
     state.selectedId = null;
     state.detail = null;
+    updateInsightsBadge();
     state.nodesById.clear();
     state.parentById.clear();
     state.aggLayouts = emptyAggLayouts();
@@ -4904,6 +5595,10 @@
       activateTab("network");
       return;
     }
+    if (key === "7") {
+      activateTab("insights");
+      return;
+    }
 
     if (key === "j" || key === "ArrowDown") {
       e.preventDefault();
@@ -4922,6 +5617,12 @@
     }
     if (key === "r" || key === "R") {
       fetchTraces(true);
+      if (state.activeTab === "compare" && state.compareError) {
+        loadAndRenderCompare();
+      }
+      if (state.activeTab === "insights" && state.diagnosisError && state.detail) {
+        loadDiagnosis(state.detail.summary.id);
+      }
       showToast("Refreshed traces");
       return;
     }
