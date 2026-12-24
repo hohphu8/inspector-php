@@ -115,16 +115,24 @@ const char *inspector_query_op_to_str(uint8_t op) {
     return "unknown";
 }
 
-bool inspector_bridge_init(uint32_t buffer_capacity) {
-    return g_runtime.init(buffer_capacity);
+bool inspector_bridge_init(uint32_t buffer_capacity, bool memory_enabled) {
+    return g_runtime.init(buffer_capacity, memory_enabled);
 }
 
 void inspector_bridge_shutdown(void) {
     g_runtime.shutdown();
 }
 
-void inspector_bridge_request_begin(bool enabled, uint8_t mode) {
-    g_runtime.on_request_begin(enabled, to_cpp_mode(mode));
+bool inspector_bridge_set_memory_enabled(bool memory_enabled) {
+    return g_runtime.set_memory_enabled(memory_enabled);
+}
+
+bool inspector_bridge_is_memory_enabled(void) {
+    return g_runtime.is_memory_enabled();
+}
+
+void inspector_bridge_request_begin(bool enabled, uint8_t mode, int64_t start_memory_bytes) {
+    g_runtime.on_request_begin(enabled, to_cpp_mode(mode), start_memory_bytes);
 }
 
 void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
@@ -143,6 +151,7 @@ void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
             cpp_meta.socket_path = meta->socket_path;
         }
         cpp_meta.peak_memory_bytes = meta->peak_memory_bytes;
+        cpp_meta.end_memory_bytes = meta->end_memory_bytes;
         cpp_meta.socket_timeout_ms = meta->socket_timeout_ms;
     }
     g_runtime.on_request_end(cpp_meta);
@@ -161,6 +170,21 @@ bool inspector_bridge_try_func_begin(uintptr_t frame_ptr, uintptr_t func_key, ui
         return false;
     }
     g_runtime.on_func_begin(frame_ptr, symbol_id, flags);
+    return true;
+}
+
+bool inspector_bridge_try_func_begin_mem(uintptr_t frame_ptr,
+                                         uintptr_t func_key,
+                                         uint8_t flags,
+                                         int64_t memory_bytes) {
+    if (!g_runtime.is_func_tracing_active()) {
+        return true;
+    }
+    const uint32_t symbol_id = g_runtime.lookup_symbol(func_key);
+    if (symbol_id == 0) {
+        return false;
+    }
+    g_runtime.on_func_begin(frame_ptr, symbol_id, flags, memory_bytes);
     return true;
 }
 
@@ -189,12 +213,27 @@ void inspector_bridge_func_begin(uintptr_t frame_ptr, uint32_t symbol_id, uint8_
     g_runtime.on_func_begin(frame_ptr, symbol_id, flags);
 }
 
+void inspector_bridge_func_begin_mem(uintptr_t frame_ptr,
+                                     uint32_t symbol_id,
+                                     uint8_t flags,
+                                     int64_t memory_bytes) {
+    g_runtime.on_func_begin(frame_ptr, symbol_id, flags, memory_bytes);
+}
+
 void inspector_bridge_func_end(uintptr_t frame_ptr, uint8_t extra_flags) {
     g_runtime.on_func_end(frame_ptr, extra_flags);
 }
 
+void inspector_bridge_func_end_mem(uintptr_t frame_ptr, uint8_t extra_flags, int64_t memory_bytes) {
+    g_runtime.on_func_end(frame_ptr, extra_flags, memory_bytes);
+}
+
 void inspector_bridge_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx) {
     g_runtime.on_fiber_switch(from_ctx, to_ctx);
+}
+
+void inspector_bridge_fiber_switch_mem(uintptr_t from_ctx, uintptr_t to_ctx, int64_t memory_bytes) {
+    g_runtime.on_fiber_switch(from_ctx, to_ctx, memory_bytes);
 }
 
 void inspector_bridge_fiber_destroy(uintptr_t ctx) {
@@ -327,11 +366,13 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     out->dropped_queries = stats.dropped_queries;
     out->http_count = stats.http_count;
     out->dropped_http = stats.dropped_http;
+    out->memory_sample_count = stats.memory_sample_count;
     out->buffer_capacity = stats.buffer_capacity;
     out->event_size = stats.event_size;
     out->pid = stats.pid;
     out->active = stats.active;
     out->incomplete = stats.incomplete;
+    out->memory_enabled = stats.memory_enabled;
     if (stats.mode == inspector::Mode::Deep) {
         out->mode = INSPECTOR_MODE_DEEP;
     } else if (stats.mode == inspector::Mode::ObserverOnly) {
@@ -355,8 +396,11 @@ bool inspector_bridge_get_event(size_t index, inspector_event_view_t *out) {
         return false;
     }
 
+    const auto mem = g_runtime.buffer().memory_view();
     const inspector::Event &ev = events[index];
     out->timestamp_ns = ev.timestamp_ns;
+    out->has_memory = (index < mem.size());
+    out->memory_bytes = out->has_memory ? mem[index] : 0;
     out->symbol_id = ev.symbol_id;
     out->depth = ev.depth;
     out->type = static_cast<uint8_t>(ev.type);

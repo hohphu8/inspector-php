@@ -19,6 +19,7 @@ ZEND_DECLARE_MODULE_GLOBALS(inspector)
 
 static bool g_observer_registered = false;
 static bool g_in_internal_probe = false;
+static bool g_req_memory_enabled = false;
 static uint32_t g_curl_exec_depth = 0;
 static const zend_function *g_curl_exec_fn = NULL;
 static uint32_t g_curl_multi_exec_depth = 0;
@@ -404,6 +405,109 @@ static void inspector_on_fcall_end(zend_execute_data *ex, zval *retval)
     inspector_bridge_func_end((uintptr_t)ex, extra_flags);
 }
 
+static void inspector_on_fcall_begin_mem(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) {
+        return;
+    }
+    if (UNEXPECTED(!g_req_memory_enabled)) {
+        inspector_on_fcall_begin(ex);
+        return;
+    }
+    if (UNEXPECTED(g_curl_multi_exec_depth > 0 && g_multi_pending_init)) {
+        inspector_check_curl_multi_callback_begin(ex);
+    }
+    const zend_function *func = ex->func;
+    if (UNEXPECTED(func == NULL || func->common.function_name == NULL)) {
+        return;
+    }
+
+    const int64_t mem_bytes = (int64_t)zend_memory_usage(0);
+    const bool is_internal = (func->type == ZEND_INTERNAL_FUNCTION);
+    const uint8_t flags = is_internal ? INSPECTOR_FLAG_INTERNAL : INSPECTOR_FLAG_NONE;
+
+    const uintptr_t key = ZEND_USER_CODE(func->type)
+        ? (uintptr_t)func->op_array.opcodes
+        : (uintptr_t)func;
+
+    if (EXPECTED(inspector_bridge_try_func_begin_mem((uintptr_t)ex, key, flags, mem_bytes))) {
+        return;
+    }
+
+    const char *class_name = NULL;
+    size_t class_len = 0;
+    if (func->common.scope != NULL && func->common.scope->name != NULL) {
+        class_name = ZSTR_VAL(func->common.scope->name);
+        class_len = ZSTR_LEN(func->common.scope->name);
+    }
+
+    const char *func_name = ZSTR_VAL(func->common.function_name);
+    const size_t func_len = ZSTR_LEN(func->common.function_name);
+
+    const char *filename = NULL;
+    size_t filename_len = 0;
+    uint32_t line = 0;
+    if (ZEND_USER_CODE(func->type)) {
+        if (func->op_array.filename != NULL) {
+            filename = ZSTR_VAL(func->op_array.filename);
+            filename_len = ZSTR_LEN(func->op_array.filename);
+        }
+        line = func->op_array.line_start;
+    }
+
+    const uint32_t symbol_id = inspector_bridge_intern_symbol(
+        key,
+        class_name, class_len,
+        func_name, func_len,
+        filename, filename_len,
+        line,
+        flags);
+    if (UNEXPECTED(symbol_id == 0)) {
+        inspector_bridge_mark_incomplete();
+        return;
+    }
+
+    inspector_bridge_func_begin_mem((uintptr_t)ex, symbol_id, flags, mem_bytes);
+}
+
+static void inspector_on_fcall_end_mem(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) {
+        return;
+    }
+    if (UNEXPECTED(!g_req_memory_enabled)) {
+        inspector_on_fcall_end(ex, retval);
+        return;
+    }
+    if (UNEXPECTED(g_curl_cb_depth > 0)) {
+        inspector_check_curl_multi_callback_end(ex, retval);
+    }
+    const int64_t mem_bytes = (int64_t)zend_memory_usage(0);
+    const uint8_t extra_flags = (EG(exception) != NULL)
+        ? INSPECTOR_FLAG_UNWOUND
+        : INSPECTOR_FLAG_NONE;
+
+    inspector_bridge_func_end_mem((uintptr_t)ex, extra_flags, mem_bytes);
+}
+
+static inline void inspector_deep_fcall_begin(zend_execute_data *ex)
+{
+    if (g_req_memory_enabled) {
+        inspector_on_fcall_begin_mem(ex);
+    } else {
+        inspector_on_fcall_begin(ex);
+    }
+}
+
+static inline void inspector_deep_fcall_end(zend_execute_data *ex, zval *retval)
+{
+    if (g_req_memory_enabled) {
+        inspector_on_fcall_end_mem(ex, retval);
+    } else {
+        inspector_on_fcall_end(ex, retval);
+    }
+}
+
 static void inspector_noop_begin(zend_execute_data *ex)
 {
     (void)ex;
@@ -420,7 +524,11 @@ static void inspector_on_fiber_switch(zend_fiber_context *from, zend_fiber_conte
     if (UNEXPECTED(!inspector_bridge_is_func_tracing_active())) {
         return;
     }
-    inspector_bridge_fiber_switch((uintptr_t)from, (uintptr_t)to);
+    if (UNEXPECTED(g_req_memory_enabled)) {
+        inspector_bridge_fiber_switch_mem((uintptr_t)from, (uintptr_t)to, (int64_t)zend_memory_usage(0));
+    } else {
+        inspector_bridge_fiber_switch((uintptr_t)from, (uintptr_t)to);
+    }
 }
 
 static void inspector_on_fiber_destroy(zend_fiber_context *destroying)
@@ -527,7 +635,7 @@ static bool inspector_extract_first_string_arg(zend_execute_data *ex,
 static void inspector_on_pdo_prepare_begin(zend_execute_data *ex)
 {
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
     const char *sql = NULL;
     size_t sql_len = 0;
@@ -569,14 +677,14 @@ static void inspector_on_pdo_prepare_end(zend_execute_data *ex, zval *retval)
                                      func_buf,
                                      func_len);
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_end(ex, retval);
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
 static void inspector_pdo_direct_begin(zend_execute_data *ex, uint8_t op)
 {
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
     const char *sql = NULL;
     size_t sql_len = 0;
@@ -616,7 +724,7 @@ static void inspector_pdo_query_end_common(zend_execute_data *ex, zval *retval)
     }
     inspector_bridge_pdo_query_end((uintptr_t)ex, is_error);
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_end(ex, retval);
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
@@ -633,7 +741,7 @@ static void inspector_on_pdo_exec_begin(zend_execute_data *ex)
 static void inspector_on_pdo_stmt_execute_begin(zend_execute_data *ex)
 {
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
     if (Z_TYPE(ex->This) != IS_OBJECT) {
         return;
@@ -987,7 +1095,7 @@ static void inspector_on_curl_exec_begin(zend_execute_data *ex)
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
     if (g_curl_exec_depth == 0) {
         g_curl_exec_fn = ex->func;
@@ -1050,7 +1158,7 @@ static void inspector_on_curl_exec_end(zend_execute_data *ex, zval *retval)
     }
 
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_end(ex, retval);
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
@@ -1060,7 +1168,7 @@ static void inspector_on_curl_multi_add_begin(zend_execute_data *ex)
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
 }
 
@@ -1114,7 +1222,7 @@ static void inspector_on_curl_multi_add_end(zend_execute_data *ex, zval *retval)
     }
 
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_end(ex, retval);
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
@@ -1124,7 +1232,7 @@ static void inspector_on_curl_multi_exec_begin(zend_execute_data *ex)
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
     if (g_curl_multi_exec_depth == 0) {
         g_curl_multi_exec_fn = ex->func;
@@ -1156,7 +1264,7 @@ static void inspector_on_curl_multi_exec_end(zend_execute_data *ex, zval *retval
         inspector_bridge_curl_multi_exec_end(mh_id);
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_end(ex, retval);
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
@@ -1166,7 +1274,7 @@ static void inspector_on_curl_multi_info_read_begin(zend_execute_data *ex)
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
 }
 
@@ -1239,7 +1347,7 @@ static void inspector_on_curl_multi_info_read_end(zend_execute_data *ex, zval *r
     }
 
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_end(ex, retval);
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
@@ -1249,7 +1357,7 @@ static void inspector_on_curl_multi_remove_begin(zend_execute_data *ex)
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
 }
 
@@ -1297,7 +1405,7 @@ static void inspector_on_curl_multi_remove_end(zend_execute_data *ex, zval *retv
     }
 
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_end(ex, retval);
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
@@ -1312,7 +1420,7 @@ static void inspector_on_curl_multi_close_begin(zend_execute_data *ex)
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
 
     uint64_t mh_id = 0;
@@ -1491,7 +1599,7 @@ static void inspector_on_curl_setopt_begin(zend_execute_data *ex)
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
 }
 
@@ -1515,7 +1623,7 @@ static void inspector_on_curl_setopt_end(zend_execute_data *ex, zval *retval)
         }
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_end(ex, retval);
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
@@ -1525,7 +1633,7 @@ static void inspector_on_curl_setopt_array_begin(zend_execute_data *ex)
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_begin(ex);
+        inspector_deep_fcall_begin(ex);
     }
 }
 
@@ -1555,7 +1663,7 @@ static void inspector_on_curl_setopt_array_end(zend_execute_data *ex, zval *retv
         }
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_end(ex, retval);
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
@@ -1565,7 +1673,7 @@ static void inspector_on_curl_multi_close_end(zend_execute_data *ex, zval *retva
         return;
     }
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
-        inspector_on_fcall_end(ex, retval);
+        inspector_deep_fcall_end(ex, retval);
     }
 }
 
@@ -1685,8 +1793,13 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
         }
     }
 
-    handlers.begin = inspector_on_fcall_begin;
-    handlers.end = inspector_on_fcall_end;
+    if (g_req_memory_enabled) {
+        handlers.begin = inspector_on_fcall_begin_mem;
+        handlers.end = inspector_on_fcall_end_mem;
+    } else {
+        handlers.begin = inspector_on_fcall_begin;
+        handlers.end = inspector_on_fcall_end;
+    }
     return handlers;
 }
 
@@ -1713,6 +1826,8 @@ static PHP_INI_MH(OnUpdateSocketTimeout)
 PHP_INI_BEGIN()
     STD_PHP_INI_BOOLEAN("inspector.enabled", "0", PHP_INI_SYSTEM,
         OnUpdateBool, enabled, zend_inspector_globals, inspector_globals)
+    STD_PHP_INI_BOOLEAN("inspector.memory_enabled", "0", PHP_INI_SYSTEM,
+        OnUpdateBool, memory_enabled, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.mode", "always_on", PHP_INI_SYSTEM,
         OnUpdateString, mode, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.socket", "/tmp/php-inspector.sock", PHP_INI_SYSTEM | PHP_INI_PERDIR,
@@ -1731,6 +1846,7 @@ static PHP_GINIT_FUNCTION(inspector)
     ZEND_TSRMLS_CACHE_UPDATE();
 #endif
     inspector_globals->enabled = false;
+    inspector_globals->memory_enabled = false;
     inspector_globals->mode = NULL;
     inspector_globals->socket = NULL;
     inspector_globals->trace_dir = NULL;
@@ -1747,6 +1863,7 @@ PHP_FUNCTION(inspector_status)
 
     array_init(return_value);
     add_assoc_bool(return_value, "enabled", INSPECTOR_G(enabled));
+    add_assoc_bool(return_value, "memory_enabled", stats.memory_enabled);
     add_assoc_bool(return_value, "active", stats.active);
     add_assoc_bool(return_value, "incomplete", stats.incomplete);
     add_assoc_bool(return_value, "observer_registered", g_observer_registered);
@@ -1758,6 +1875,7 @@ PHP_FUNCTION(inspector_status)
     add_assoc_long(return_value, "event_size", (zend_long)stats.event_size);
     add_assoc_long(return_value, "request_count", (zend_long)stats.request_count);
     add_assoc_long(return_value, "event_count", (zend_long)stats.event_count);
+    add_assoc_long(return_value, "memory_sample_count", (zend_long)stats.memory_sample_count);
     add_assoc_long(return_value, "dropped_count", (zend_long)stats.dropped_count);
     add_assoc_long(return_value, "symbol_count", (zend_long)stats.symbol_count);
     add_assoc_long(return_value, "query_count", (zend_long)stats.query_count);
@@ -1840,6 +1958,33 @@ PHP_FUNCTION(inspector_events)
 
     const size_t count = inspector_bridge_event_count();
     array_init_size(return_value, (uint32_t)count);
+    if (count == 0) {
+        return;
+    }
+
+    /* Share key and repeated symbol/type zend_strings across all exported event
+     * arrays so large deep traces (~131k events) stay compact under PHP memory_limit. */
+    zend_string *k_type = zend_string_init("type", sizeof("type") - 1, 0);
+    zend_string *k_name = zend_string_init("name", sizeof("name") - 1, 0);
+    zend_string *k_filename = zend_string_init("filename", sizeof("filename") - 1, 0);
+    zend_string *k_line = zend_string_init("line", sizeof("line") - 1, 0);
+    zend_string *k_symbol_id = zend_string_init("symbol_id", sizeof("symbol_id") - 1, 0);
+    zend_string *k_depth = zend_string_init("depth", sizeof("depth") - 1, 0);
+    zend_string *k_flags = zend_string_init("flags", sizeof("flags") - 1, 0);
+    zend_string *k_ts = zend_string_init("timestamp_ns", sizeof("timestamp_ns") - 1, 0);
+    zend_string *k_mem = zend_string_init("memory_bytes", sizeof("memory_bytes") - 1, 0);
+
+    zend_string *type_strs[8];
+    for (uint8_t t = 0; t < 8; ++t) {
+        const char *ts = inspector_event_type_to_str(t);
+        type_strs[t] = zend_string_init(ts, strlen(ts), 0);
+    }
+
+    inspector_stats_t st;
+    inspector_bridge_get_stats(&st);
+    const size_t sym_cap = (size_t)st.symbol_count + 1;
+    zend_string **sym_names = (zend_string **)ecalloc(sym_cap, sizeof(zend_string *));
+    zend_string **sym_files = (zend_string **)ecalloc(sym_cap, sizeof(zend_string *));
 
     for (size_t i = 0; i < count; ++i) {
         inspector_event_view_t ev;
@@ -1848,17 +1993,96 @@ PHP_FUNCTION(inspector_events)
         }
 
         zval item;
-        array_init_size(&item, 8);
-        add_assoc_string(&item, "type", inspector_event_type_to_str(ev.type));
-        add_assoc_string(&item, "name", ev.name ? ev.name : "");
-        add_assoc_string(&item, "filename", ev.filename ? ev.filename : "");
-        add_assoc_long(&item, "line", (zend_long)ev.line);
-        add_assoc_long(&item, "symbol_id", (zend_long)ev.symbol_id);
-        add_assoc_long(&item, "depth", (zend_long)ev.depth);
-        add_assoc_long(&item, "flags", (zend_long)ev.flags);
-        add_assoc_long(&item, "timestamp_ns", (zend_long)ev.timestamp_ns);
+        array_init_size(&item, ev.has_memory ? 9 : 8);
+        HashTable *ht = Z_ARRVAL(item);
+
+        zval zv;
+        if (ev.type < 8) {
+            ZVAL_STR_COPY(&zv, type_strs[ev.type]);
+        } else {
+            const char *ts = inspector_event_type_to_str(ev.type);
+            ZVAL_STRING(&zv, ts);
+        }
+        zend_hash_add_new(ht, k_type, &zv);
+
+        zend_string *name_zs = NULL;
+        zend_string *file_zs = NULL;
+        if (ev.symbol_id > 0 && ev.symbol_id < sym_cap && ev.name != NULL && ev.name[0] != '\0') {
+            if (sym_names[ev.symbol_id] == NULL) {
+                sym_names[ev.symbol_id] = zend_string_init(ev.name, strlen(ev.name), 0);
+            }
+            name_zs = sym_names[ev.symbol_id];
+            if (ev.filename != NULL && ev.filename[0] != '\0') {
+                if (sym_files[ev.symbol_id] == NULL) {
+                    sym_files[ev.symbol_id] = zend_string_init(ev.filename, strlen(ev.filename), 0);
+                }
+                file_zs = sym_files[ev.symbol_id];
+            }
+        }
+
+        if (name_zs != NULL) {
+            ZVAL_STR_COPY(&zv, name_zs);
+        } else if (ev.name != NULL && ev.name[0] != '\0') {
+            ZVAL_STRING(&zv, ev.name);
+        } else {
+            ZVAL_EMPTY_STRING(&zv);
+        }
+        zend_hash_add_new(ht, k_name, &zv);
+
+        if (file_zs != NULL) {
+            ZVAL_STR_COPY(&zv, file_zs);
+        } else if (ev.filename != NULL && ev.filename[0] != '\0') {
+            ZVAL_STRING(&zv, ev.filename);
+        } else {
+            ZVAL_EMPTY_STRING(&zv);
+        }
+        zend_hash_add_new(ht, k_filename, &zv);
+
+        ZVAL_LONG(&zv, (zend_long)ev.line);
+        zend_hash_add_new(ht, k_line, &zv);
+
+        ZVAL_LONG(&zv, (zend_long)ev.symbol_id);
+        zend_hash_add_new(ht, k_symbol_id, &zv);
+
+        ZVAL_LONG(&zv, (zend_long)ev.depth);
+        zend_hash_add_new(ht, k_depth, &zv);
+
+        ZVAL_LONG(&zv, (zend_long)ev.flags);
+        zend_hash_add_new(ht, k_flags, &zv);
+
+        ZVAL_LONG(&zv, (zend_long)ev.timestamp_ns);
+        zend_hash_add_new(ht, k_ts, &zv);
+
+        if (ev.has_memory) {
+            ZVAL_LONG(&zv, (zend_long)ev.memory_bytes);
+            zend_hash_add_new(ht, k_mem, &zv);
+        }
+
         add_next_index_zval(return_value, &item);
     }
+
+    for (size_t s = 0; s < sym_cap; ++s) {
+        if (sym_names[s] != NULL) {
+            zend_string_release(sym_names[s]);
+        }
+        if (sym_files[s] != NULL) {
+            zend_string_release(sym_files[s]);
+        }
+    }
+    efree(sym_names);
+    efree(sym_files);
+    for (uint8_t t = 0; t < 8; ++t) {
+        zend_string_release(type_strs[t]);
+    }
+    zend_string_release(k_type);
+    zend_string_release(k_name);
+    zend_string_release(k_filename);
+    zend_string_release(k_line);
+    zend_string_release(k_symbol_id);
+    zend_string_release(k_depth);
+    zend_string_release(k_flags);
+    zend_string_release(k_ts);
+    zend_string_release(k_mem);
 }
 
 PHP_MINIT_FUNCTION(inspector)
@@ -1868,8 +2092,9 @@ PHP_MINIT_FUNCTION(inspector)
     uint32_t capacity = (INSPECTOR_G(buffer_capacity) > 0)
         ? (uint32_t)INSPECTOR_G(buffer_capacity)
         : 0;
+    const bool mem_enabled = INSPECTOR_G(enabled) && INSPECTOR_G(memory_enabled) && is_zend_mm();
 
-    if (!inspector_bridge_init(capacity)) {
+    if (!inspector_bridge_init(capacity, mem_enabled)) {
         zend_error(E_WARNING, "inspector: failed to allocate event buffer (%u events)", capacity);
         return FAILURE;
     }
@@ -1924,12 +2149,21 @@ PHP_RINIT_FUNCTION(inspector)
         zend_hash_init(&g_vendor_curl_cbs, 8, NULL, NULL, 0);
         g_vendor_curl_cbs_init = true;
     }
-    inspector_bridge_request_begin(INSPECTOR_G(enabled), mode);
+    /* Reconcile effective memory capture per request so FPM pool php_admin_value
+     * overrides and USE_ZEND_ALLOC=0 stay consistent across Runtime, Fiber, and fcall hooks. */
+    const bool want_mem = INSPECTOR_G(enabled) && INSPECTOR_G(memory_enabled) && is_zend_mm();
+    (void)inspector_bridge_set_memory_enabled(want_mem);
+    g_req_memory_enabled = want_mem && inspector_bridge_is_memory_enabled();
+
+    const int64_t start_mem = g_req_memory_enabled ? (int64_t)zend_memory_usage(0) : 0;
+    inspector_bridge_request_begin(INSPECTOR_G(enabled), mode, start_mem);
     return SUCCESS;
 }
 
 PHP_RSHUTDOWN_FUNCTION(inspector)
 {
+    const bool req_mem = g_req_memory_enabled;
+    g_req_memory_enabled = false;
     g_curl_exec_depth = 0;
     g_curl_exec_fn = NULL;
     g_curl_multi_exec_depth = 0;
@@ -1964,6 +2198,7 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
     meta.trace_dir = INSPECTOR_G(trace_dir);
     meta.socket_path = INSPECTOR_G(socket);
     meta.peak_memory_bytes = (uint64_t)zend_memory_peak_usage(1);
+    meta.end_memory_bytes = req_mem ? (int64_t)zend_memory_usage(0) : 0;
     meta.socket_timeout_ms = (int)INSPECTOR_G(socket_timeout_ms);
 
     inspector_bridge_request_end(&meta);
