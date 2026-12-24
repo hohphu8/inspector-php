@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **CK17 (MySQLi Instrumentation - OOP and Procedural)**:
+  - `QueryFlags::DriverMySQLi` (`1 << 1`) and `QueryOp::{RealQuery, ExecuteQuery, MultiQuery}` within `.itrace` v4 (zero format bump; 16-byte `Event`, 64-byte `TraceHeader`, and 32-byte `QueryRecordHeader` unchanged), sharing SQL fingerprinting, N+1 detection, and Compare with PDO.
+  - Zend Observer hooks for OOP `mysqli` / `mysqli_stmt` (`query`, `real_query`, `execute_query`, `multi_query`, `next_result`, `close`, `prepare`, `stmt::__construct`, `stmt::prepare`, `stmt::execute`, `stmt::close`) and procedural `mysqli_*` (including `mysqli_execute` alias) using Zend weakref statement & batch tracking (`g_mysqli_stmts`, `g_mysqli_multi_batches`) with zero compile/link dependency on `ext/mysqli`, zero bound-value leakage, weak-typed `Stringable` SQL resolution, late `multi_query` error propagation via `next_result()`, and full support for `MYSQLI_REPORT_OFF` / `MYSQLI_REPORT_STRICT`, re-prepare, handle reuse, Fibers, error handlers, and `memory_enabled=0/1`.
+  - Exposed `"driver"` (`"pdo"` | `"mysqli"` | `"mixed"`) and new SQL ops across `inspector_queries()`, daemon `/api/traces/{id}`, `/api/traces/{id}/chrome-trace`, `/api/compare`, `inspector-dump`, and Web UI (`Database` tab, `Timeline`, Tooltip, Span Inspector, `Compare`).
+  - Added `benchmarks/mysqli_run.php`, `make test-mysqli` ephemeral `/tmp` MariaDB verification harness, `026-mysqli-optional-load.phpt`, `027-pdo-driver-tag.phpt`, and `docs/ck17.md`.
 - **CK16 (Opt-in Memory Delta Profiling and Memory Flame Graph)**:
   - Opt-in `inspector.memory_enabled=0` backed by a separate pre-allocated `int64_t` side buffer in `EventBuffer` (keeping 16-byte `Event` and 64-byte `TraceHeader` unchanged), dedicated memory observer hooks, FPM pool override reconciliation + `USE_ZEND_ALLOC=0` handling, and compact `zend_string`-deduplicated `inspector_events()` export.
   - `.itrace` v4 format (`TraceFlags::HasMemory = 1 << 4`, optional `event_count * 8` byte memory section after HTTP, full v1-v3 backward-compatible decode), Fiber-aware signed `net_memory_bytes` / `self_memory_bytes` / `max_net_memory_bytes` / `min_net_memory_bytes` analyzer, and strict `has_total_net_memory` / `total_net_memory_comparable` bounds checks on truncated traces.

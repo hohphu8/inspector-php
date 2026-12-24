@@ -4,7 +4,7 @@ PHP_CONFIG ?= php-config8.4
 BUILD_DIR ?= build
 ASAN_BUILD_DIR ?= build-asan
 
-.PHONY: all core ext ext-configure test test-core test-core-asan test-ext test-fpm test-laravel test-laravel-http bench bench-fpm bench-laravel bench-memory clean
+.PHONY: all core ext ext-configure test test-core test-core-asan test-ext test-fpm test-laravel test-laravel-http test-mysqli bench bench-fpm bench-laravel bench-memory clean
 
 all: core ext
 
@@ -44,6 +44,9 @@ test-laravel: all
 
 test-laravel-http: all
 	$(PHP) benchmarks/laravel_run.php verify-http
+
+test-mysqli: all
+	$(PHP) benchmarks/mysqli_run.php
 
 test: test-core test-core-asan test-ext
 
