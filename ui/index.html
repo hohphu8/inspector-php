@@ -23,7 +23,7 @@
         <button id="btn-unpin-baseline" class="pill-close" title="Clear baseline">&times;</button>
       </div>
       <button id="btn-refresh" class="btn" title="Refresh trace list (R)">Refresh</button>
-      <button id="btn-clear" class="btn btn-danger">Clear</button>
+      <button id="btn-clear" class="btn btn-danger" title="Clear unpinned traces (Shift+Click to also clear pinned traces)">Clear</button>
       <button id="btn-shortcuts" class="btn btn-icon" title="Keyboard shortcuts (?)">?</button>
     </div>
   </header>
@@ -38,6 +38,7 @@
         <input id="filter-uri" class="sidebar-search" type="search" placeholder="Filter by URI... (/)" autocomplete="off">
         <div id="quick-filters" class="quick-filters">
           <button class="chip active" data-qfilter="all">All</button>
+          <button class="chip" data-qfilter="pinned">Pinned</button>
           <button class="chip" data-qfilter="n1">N+1</button>
           <button class="chip" data-qfilter="sql">SQL</button>
           <button class="chip" data-qfilter="http">HTTP</button>
@@ -46,6 +47,18 @@
         </div>
       </div>
       <div id="trace-list" class="trace-list"></div>
+      <div id="storage-panel" class="storage-panel">
+        <div class="storage-row storage-head">
+          <span class="storage-title">Storage</span>
+          <span id="storage-size-text" class="storage-size mono">0 B</span>
+          <button id="btn-storage-clean" class="btn btn-xs" title="Run retention cleanup and WAL checkpoint now">Clean</button>
+        </div>
+        <div id="storage-bar-track" class="storage-bar-track" title="Storage usage">
+          <div id="storage-bar-fill" class="storage-bar-fill" style="width:0%"></div>
+        </div>
+        <div id="storage-meta" class="storage-meta"></div>
+        <div id="storage-policy" class="storage-policy muted"></div>
+      </div>
     </aside>
 
     <div id="sidebar-resizer" class="sidebar-resizer" title="Drag to resize sidebar (double-click to reset)"></div>
@@ -66,6 +79,7 @@
             <div id="d-meta" class="muted meta-line"></div>
           </div>
           <div class="detail-actions">
+            <button id="btn-pin-trace" class="btn" title="Pin this trace to protect it from auto-cleanup and Clear">Pin</button>
             <button id="btn-pin-baseline" class="btn" title="Pin this request as baseline to compare metrics">Pin Baseline</button>
             <a id="btn-perfetto" class="btn" href="#" download>Export Perfetto JSON</a>
           </div>

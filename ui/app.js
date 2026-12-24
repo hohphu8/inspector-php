@@ -137,6 +137,14 @@
     // Live SSE pause
     livePaused: false,
     pendingLiveTraces: [],
+    liveNeedsResync: false,
+
+    // Storage retention (CK19)
+    storage: null,
+    storageSeq: 0,
+    pendingDetailPin: null,
+    storageCleaning: false,
+    storageFetchTimer: null,
 
     // Drag states
     canvasDrag: null,
@@ -169,8 +177,16 @@
     dMethod: document.getElementById("d-method"),
     dUri: document.getElementById("d-uri"),
     dMeta: document.getElementById("d-meta"),
+    btnPinTrace: document.getElementById("btn-pin-trace"),
     btnPinBaseline: document.getElementById("btn-pin-baseline"),
     btnPerfetto: document.getElementById("btn-perfetto"),
+    storagePanel: document.getElementById("storage-panel"),
+    storageSizeText: document.getElementById("storage-size-text"),
+    storageBarTrack: document.getElementById("storage-bar-track"),
+    storageBarFill: document.getElementById("storage-bar-fill"),
+    storageMeta: document.getElementById("storage-meta"),
+    storagePolicy: document.getElementById("storage-policy"),
+    btnStorageClean: document.getElementById("btn-storage-clean"),
     kpiStrip: document.getElementById("kpi-strip"),
     btnModeTimeline: document.getElementById("btn-mode-timeline"),
     btnModeFlame: document.getElementById("btn-mode-flame"),
@@ -607,23 +623,15 @@
 
   function toggleLivePause() {
     state.livePaused = !state.livePaused;
-    if (!state.livePaused && state.pendingLiveTraces.length > 0) {
-      const merged = [...state.pendingLiveTraces, ...state.traces];
-      const seen = new Set();
-      const deduped = [];
-      for (const t of merged) {
-        if (seen.has(t.id)) continue;
-        seen.add(t.id);
-        deduped.push(t);
-        if (deduped.length >= 200) break;
-      }
+    if (!state.livePaused) {
       const added = state.pendingLiveTraces.length;
       state.pendingLiveTraces = [];
-      state.traces = deduped;
-      renderTraceList();
-      showToast(`Live stream resumed (+${added} traces)`);
+      state.liveNeedsResync = false;
+      fetchTraces(true);
+      fetchStorage();
+      showToast(added > 0 ? `Live stream resumed (+${added} traces)` : "Live stream resumed");
     } else {
-      showToast(state.livePaused ? "Live stream paused" : "Live stream resumed");
+      showToast("Live stream paused");
     }
     updatePauseButton();
   }
@@ -756,6 +764,192 @@
     return `<div class="kpi-delta ${cls}">${sign}${absStr}${pct}</div>`;
   }
 
+  // ---- Storage Retention & Trace Pinning (CK19) ----
+
+  function fmtRetentionDur(sec) {
+    if (!sec || sec <= 0) return "unlimited";
+    if (sec % 86400 === 0) return `${sec / 86400}d`;
+    if (sec % 3600 === 0) return `${sec / 3600}h`;
+    if (sec % 60 === 0) return `${sec / 60}m`;
+    return `${sec}s`;
+  }
+
+  function renderStoragePanel() {
+    if (!els.storagePanel) return;
+    const st = state.storage;
+    if (!st || !st.metrics || !st.policy || !st.cleanup) {
+      els.storageSizeText.textContent = "—";
+      els.storageBarFill.style.width = "0%";
+      els.storageMeta.innerHTML = '<span class="muted">Loading storage stats...</span>';
+      els.storagePolicy.textContent = "";
+      return;
+    }
+
+    const m = st.metrics;
+    const p = st.policy;
+    const c = st.cleanup;
+
+    const diskStr = fmtBytes(m.disk_bytes || 0);
+    const maxSizeStr = p.max_db_size_bytes > 0 ? fmtBytes(p.max_db_size_bytes) : "";
+    els.storageSizeText.textContent = maxSizeStr ? `${diskStr} / ${maxSizeStr}` : diskStr;
+    els.storageSizeText.title =
+      `DB: ${fmtBytes(m.db_file_bytes || 0)} | WAL: ${fmtBytes(m.wal_file_bytes || 0)} | ` +
+      `Active: ${fmtBytes(m.active_bytes || 0)} | Reclaimable: ${fmtBytes(m.reclaimable_bytes || 0)} | ` +
+      `auto_vacuum=${m.auto_vacuum_mode || "none"}`;
+
+    let pct = 0;
+    let barTitle = `Disk: ${diskStr}`;
+    if (p.max_db_size_bytes > 0) {
+      pct = clamp(((m.disk_bytes || 0) * 100) / p.max_db_size_bytes, 0, 100);
+      barTitle = `Disk ${diskStr} / ${maxSizeStr} (${pct.toFixed(1)}%)`;
+    } else if (p.max_traces > 0) {
+      pct = clamp(((m.trace_count || 0) * 100) / p.max_traces, 0, 100);
+      barTitle = `Traces ${m.trace_count} / ${p.max_traces} (${pct.toFixed(1)}%)`;
+    }
+    els.storageBarTrack.title = barTitle;
+    els.storageBarFill.style.width = `${pct.toFixed(1)}%`;
+    els.storageBarFill.className =
+      "storage-bar-fill" + (pct >= 90 ? " err" : pct >= 75 ? " warn" : "");
+
+    const metaParts = [
+      `<span>${m.trace_count || 0} traces</span>`,
+      `<span class="muted">·</span>`,
+      `<span title="Pinned traces are protected from auto-cleanup and default Clear">${m.pinned_count || 0} pinned</span>`,
+    ];
+    if ((c.deleted_total || 0) > 0) {
+      const breakdown = `age: ${c.deleted_by_age || 0}, count: ${c.deleted_by_count || 0}, size: ${c.deleted_by_size || 0}, checkpoints: ${c.wal_checkpoints || 0}`;
+      metaParts.push(`<span class="muted">·</span>`);
+      metaParts.push(
+        `<span class="muted" title="${esc(breakdown)}">${c.deleted_total} cleaned</span>`
+      );
+    }
+    if (c.pinned_blocked) {
+      metaParts.push(
+        '<span class="badge badge-warn" title="All remaining traces are pinned, so retention limits cannot evict more until unpinned">pinned limit</span>'
+      );
+    }
+    els.storageMeta.innerHTML = metaParts.join(" ");
+
+    const limits = [];
+    if (p.max_traces > 0) limits.push(`${p.max_traces.toLocaleString()} max`);
+    if (p.max_db_size_bytes > 0) limits.push(fmtBytes(p.max_db_size_bytes));
+    if (p.retention_seconds > 0) limits.push(fmtRetentionDur(p.retention_seconds));
+    els.storagePolicy.textContent =
+      limits.length > 0 ? `Retention: ${limits.join(" · ")}` : "Retention: unlimited";
+  }
+
+  async function fetchStorage() {
+    const seq = ++state.storageSeq;
+    try {
+      const resp = await fetch("/api/storage");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (seq !== state.storageSeq) return;
+      state.storage = data;
+      renderStoragePanel();
+    } catch (_) {
+      // Ignore transient network errors.
+    }
+  }
+
+  function scheduleStorageFetch() {
+    if (state.storageFetchTimer) return;
+    state.storageFetchTimer = setTimeout(() => {
+      state.storageFetchTimer = null;
+      fetchStorage();
+    }, 800);
+  }
+
+  async function triggerStorageCleanup() {
+    if (state.storageCleaning) return;
+    state.storageCleaning = true;
+    if (els.btnStorageClean) {
+      els.btnStorageClean.disabled = true;
+      els.btnStorageClean.textContent = "...";
+    }
+    try {
+      const resp = await fetch("/api/storage/cleanup", { method: "POST" });
+      if (!resp.ok) {
+        showToast(`Storage cleanup failed (HTTP ${resp.status})`);
+        return;
+      }
+      const data = await resp.json();
+      state.storage = data;
+      renderStoragePanel();
+      const deleted = Number(data.just_deleted) || 0;
+      if (deleted > 0) {
+        if (state.livePaused) {
+          state.liveNeedsResync = true;
+        } else {
+          fetchTraces(false, true);
+        }
+        showToast(`Cleaned ${deleted} trace${deleted === 1 ? "" : "s"}`);
+      } else if (data.cleanup && data.cleanup.pinned_blocked) {
+        showToast("Pinned traces exceed retention limits (unpin traces to free space)");
+      } else if (
+        data.policy &&
+        data.policy.max_db_size_bytes > 0 &&
+        data.metrics &&
+        (data.metrics.active_bytes || 0) > data.policy.max_db_size_bytes
+      ) {
+        showToast("Cleanup complete (0 traces deleted)");
+      } else {
+        showToast("Storage is within retention limits");
+      }
+    } catch (_) {
+      showToast("Storage cleanup failed (network error)");
+    } finally {
+      state.storageCleaning = false;
+      if (els.btnStorageClean) {
+        els.btnStorageClean.disabled = false;
+        els.btnStorageClean.textContent = "Clean";
+      }
+    }
+  }
+
+  function updatePinTraceUI() {
+    if (!els.btnPinTrace) return;
+    const pinned = Boolean(state.detail && state.detail.summary && state.detail.summary.pinned);
+    els.btnPinTrace.textContent = pinned ? "Pinned" : "Pin";
+    els.btnPinTrace.classList.toggle("btn-pinned", pinned);
+    els.btnPinTrace.title = pinned
+      ? "Trace is pinned (protected from auto-cleanup and Clear). Click to unpin."
+      : "Pin this trace to protect it from auto-cleanup and Clear";
+  }
+
+  async function togglePinTrace(traceId, desiredPinned) {
+    if (!traceId) return;
+    const method = desiredPinned ? "POST" : "DELETE";
+    try {
+      const resp = await fetch(`/api/traces/${traceId}/pin`, { method });
+      if (!resp.ok) {
+        showToast(`Failed to ${desiredPinned ? "pin" : "unpin"} trace #${traceId} (HTTP ${resp.status})`);
+        return;
+      }
+      const res = await resp.json();
+      const nextPinned = Boolean(res.pinned);
+      for (const t of state.traces) {
+        if (t.id === traceId) t.pinned = nextPinned;
+      }
+      for (const t of state.pendingLiveTraces) {
+        if (t.id === traceId) t.pinned = nextPinned;
+      }
+      if (state.detail && state.detail.summary && state.detail.summary.id === traceId) {
+        state.detail.summary.pinned = nextPinned;
+        updatePinTraceUI();
+      }
+      renderTraceList();
+      fetchStorage();
+      showToast(
+        nextPinned
+          ? `Pinned trace #${traceId} (protected from cleanup)`
+          : `Unpinned trace #${traceId}`
+      );
+    } catch (_) {
+      showToast(`Failed to ${desiredPinned ? "pin" : "unpin"} trace #${traceId}`);
+    }
+  }
+
   // ---- Sidebar Trace List & Quick Filters ----
 
   function computeSlowThresholdNs(list) {
@@ -774,6 +968,9 @@
   function getFilteredTraces() {
     const list = getUriFilteredTraces();
     const slowThr = computeSlowThresholdNs(list);
+    if (state.quickFilter === "pinned") {
+      return list.filter((t) => Boolean(t.pinned));
+    }
     if (state.quickFilter === "n1") {
       return list.filter((t) => (t.n_plus_one_count || 0) > 0);
     }
@@ -795,8 +992,15 @@
   function updateQuickFilterCounts() {
     const list = getUriFilteredTraces();
     const slowThr = computeSlowThresholdNs(list);
+    const uriFilterActive = Boolean(els.filterUri.value.trim());
+    const localPinned = list.filter((t) => Boolean(t.pinned)).length;
+    const serverPinned =
+      !uriFilterActive && state.storage && state.storage.metrics
+        ? Number(state.storage.metrics.pinned_count) || 0
+        : 0;
     const counts = {
       all: list.length,
+      pinned: Math.max(localPinned, serverPinned),
       n1: list.filter((t) => (t.n_plus_one_count || 0) > 0).length,
       sql: list.filter((t) => (t.query_count || 0) > 0).length,
       http: list.filter((t) => (t.http_count || 0) > 0).length,
@@ -805,6 +1009,7 @@
     };
     const labels = {
       all: "All",
+      pinned: "Pinned",
       n1: "N+1",
       sql: "SQL",
       http: "HTTP",
@@ -822,7 +1027,113 @@
     });
   }
 
-  async function fetchTraces(forceRefresh = false) {
+  function clearBaselineState() {
+    cancelBaselineHydration();
+    if (state.compareAbort) {
+      state.compareAbort.abort();
+      state.compareAbort = null;
+    }
+    ++state.compareSeq;
+    state.baseline = null;
+    state.compareData = null;
+    state.compareError = "";
+    state.compareLoading = false;
+    state.dirtyTabs.compare = true;
+  }
+
+  function clearDetailState() {
+    if (state.activeAbort) {
+      state.activeAbort.abort();
+      state.activeAbort = null;
+    }
+    if (state.compareAbort) {
+      state.compareAbort.abort();
+      state.compareAbort = null;
+    }
+    if (state.diagnosisAbort) {
+      state.diagnosisAbort.abort();
+      state.diagnosisAbort = null;
+    }
+    ++state.requestSeq;
+    ++state.compareSeq;
+    ++state.diagnosisSeq;
+    state.selectedId = null;
+    state.detail = null;
+    state.compareData = null;
+    state.compareError = "";
+    state.compareLoading = false;
+    state.diagnosisData = null;
+    state.diagnosisError = "";
+    state.diagnosisLoading = false;
+    updateInsightsBadge();
+    state.nodesById.clear();
+    state.parentById.clear();
+    state.aggLayouts = emptyAggLayouts();
+    state.symbolMemBreakdown.clear();
+    state.visibleTreeRows = [];
+    els.emptyState.innerHTML =
+      '<p>Select a request on the left or execute a PHP request with <code>inspector.enabled=1</code>.</p>' +
+      '<p class="muted hint-line">Press <kbd>?</kbd> for shortcuts · <kbd>B</kbd> to toggle sidebar.</p>';
+    renderDetail();
+  }
+
+  async function reconcileSelectedAndBaseline(verifyMissing) {
+    const listSeq = state.listSeq;
+    if (state.selectedId !== null) {
+      const selId = state.selectedId;
+      const inList = state.traces.find((t) => t.id === selId);
+      if (inList) {
+        if (state.detail && state.detail.summary && state.detail.summary.id === selId) {
+          state.detail.summary.pinned = Boolean(inList.pinned);
+          updatePinTraceUI();
+        }
+      } else if (verifyMissing) {
+        try {
+          const r = await fetch(`/api/traces/${selId}`);
+          if (state.selectedId === selId) {
+            if (r.status === 404) {
+              if (state.baseline && state.baseline.id === selId) {
+                clearBaselineState();
+              }
+              if (state.traces.length > 0) {
+                selectTrace(state.traces[0].id);
+              } else {
+                clearDetailState();
+              }
+            } else if (r.ok) {
+              const fresh = await r.json();
+              if (listSeq === state.listSeq && state.detail?.summary?.id === selId && fresh.summary) {
+                state.detail.summary.pinned = Boolean(fresh.summary.pinned);
+                updatePinTraceUI();
+              }
+            }
+          }
+        } catch (_) {
+          // Ignore transient network errors.
+        }
+      }
+    }
+
+    if (state.baseline && verifyMissing) {
+      const baseId = state.baseline.id;
+      const inList = state.traces.some((t) => t.id === baseId);
+      if (!inList) {
+        try {
+          const r = await fetch(`/api/traces/${baseId}`);
+          if (r.status === 404 && state.baseline && state.baseline.id === baseId) {
+            clearBaselineState();
+            renderTraceList();
+            renderDetail();
+            renderActiveTab();
+          }
+        } catch (_) {
+          // Ignore transient network errors.
+        }
+      }
+    }
+  }
+
+  async function fetchTraces(forceRefresh = false, verifyMissing = false) {
     if (state.listAbort) {
       state.listAbort.abort();
     }
@@ -833,6 +1144,7 @@
     const uri = els.filterUri.value.trim();
     const qs = new URLSearchParams({ limit: "100" });
     if (uri) qs.set("uri", uri);
+    if (state.quickFilter === "pinned") qs.set("pinned", "1");
 
     try {
       const resp = await fetch(`/api/traces?${qs.toString()}`, { signal: controller.signal });
@@ -843,14 +1155,18 @@
       state.traces = data.traces || [];
       if (!state.livePaused || forceRefresh) {
         state.pendingLiveTraces = [];
+        state.liveNeedsResync = false;
         updatePauseButton();
       }
       renderTraceList();
       if (state.selectedId === null && state.traces.length > 0) {
         selectTrace(state.traces[0].id);
       }
+      await reconcileSelectedAndBaseline(forceRefresh || verifyMissing);
     } catch (err) {
       if (err && err.name === "AbortError") return;
+    } finally {
+      if (state.listAbort === controller) state.listAbort = null;
     }
   }
 
@@ -905,12 +1221,19 @@
               ? "trace-dur-bar warn"
               : "trace-dur-bar";
 
+        const pinBtnCls = t.pinned ? "trace-pin-btn pinned" : "trace-pin-btn";
+        const pinLabel = t.pinned ? "PIN" : "pin";
+        const pinTitle = t.pinned
+          ? "Pinned (protected from cleanup). Click to unpin."
+          : "Pin trace to protect from cleanup";
+
         return `
           <div class="trace-item${active}" data-id="${t.id}">
             <div class="trace-row-top">
               <span class="method-tag">${esc(t.method)}</span>
               <span class="uri-text" title="${esc(t.uri)}">${esc(t.uri)}</span>
               ${baseBadge}
+              <button class="${pinBtnCls}" data-pin-id="${t.id}" data-pinned="${t.pinned ? "1" : "0"}" title="${pinTitle}">${pinLabel}</button>
             </div>
             <div class="trace-row-sub">
               <span>${fmtMs(t.duration_ns)} ms · ${fmtMem(t.peak_memory_bytes)}${sqlTag}${httpTag}</span>
@@ -1170,6 +1493,7 @@
     ++state.diagnosisSeq;
 
     state.selectedId = id;
+    state.pendingDetailPin = null;
     state.detail = null;
     state.compareData = null;
     state.compareError = "";
@@ -1211,6 +1535,7 @@
       const detail = await resp.json();
       if (seq !== state.requestSeq || state.selectedId !== id) return;
 
+      if (state.pendingDetailPin !== null) detail.summary.pinned = state.pendingDetailPin;
       state.detail = detail;
       els.btnPerfetto.classList.remove("disabled");
       precomputeTraceGeometry(detail);
@@ -1314,6 +1639,7 @@
   function renderDetail() {
     const d = state.detail;
     updateBaselineUI();
+    updatePinTraceUI();
     if (!d) {
       els.emptyState.classList.remove("hidden");
       els.traceView.classList.add("hidden");
@@ -4053,14 +4379,55 @@
           updatePauseButton();
           return;
         }
+        // Storage describes the whole database, independent of sidebar filters.
+        scheduleStorageFetch();
         const filter = els.filterUri.value.trim().toLowerCase();
         if (filter && !t.uri.toLowerCase().includes(filter)) {
+          return;
+        }
+        if (state.quickFilter === "pinned" && !t.pinned) {
           return;
         }
         state.traces = [t, ...state.traces.filter((x) => x.id !== t.id)].slice(0, 200);
         renderTraceList();
         if (state.selectedId === null) {
           selectTrace(t.id);
+        }
+      } catch (_) {
+        // Ignore malformed event payloads.
+      }
+    });
+    es.addEventListener("storage", (ev) => {
+      try {
+        ++state.storageSeq;
+        const data = JSON.parse(ev.data);
+        state.storage = data;
+        renderStoragePanel();
+
+        if (data.pin_change && data.pin_change.id) {
+          const pid = Number(data.pin_change.id);
+          const pval = Boolean(data.pin_change.pinned);
+          if (state.selectedId === pid && !state.detail) state.pendingDetailPin = pval;
+          for (const t of state.traces) {
+            if (t.id === pid) t.pinned = pval;
+          }
+          for (const t of state.pendingLiveTraces) {
+            if (t.id === pid) t.pinned = pval;
+          }
+          if (state.detail && state.detail.summary && state.detail.summary.id === pid) {
+            state.detail.summary.pinned = pval;
+            updatePinTraceUI();
+          }
+          renderTraceList();
+          // A response already in flight can predate this pin change.
+          if (state.listAbort || (state.quickFilter === "pinned" && !state.livePaused)) {
+            fetchTraces(state.livePaused, true);
+          }
+        } else if (state.livePaused) {
+          state.liveNeedsResync = true;
+        } else {
+          // Clear also publishes a storage snapshot with just_deleted=0.
+          fetchTraces(false, true);
         }
       } catch (_) {
         // Ignore malformed event payloads.
@@ -4688,8 +5055,12 @@
   els.quickFilters.addEventListener("click", (e) => {
     const btn = e.target.closest(".chip[data-qfilter]");
     if (!btn) return;
+    const prev = state.quickFilter;
     state.quickFilter = btn.dataset.qfilter;
     renderTraceList();
+    if ((prev === "pinned" || state.quickFilter === "pinned") && !state.livePaused) {
+      fetchTraces(false, false);
+    }
   });
 
   // Pin / Unpin Baseline
@@ -4881,10 +5252,31 @@
   });
 
   els.traceList.addEventListener("click", (e) => {
+    const pinBtn = e.target.closest("[data-pin-id]");
+    if (pinBtn) {
+      e.stopPropagation();
+      const id = Number(pinBtn.dataset.pinId);
+      const isPinned = pinBtn.dataset.pinned === "1";
+      togglePinTrace(id, !isPinned);
+      return;
+    }
     const item = e.target.closest(".trace-item");
     if (!item) return;
     selectTrace(Number(item.dataset.id));
   });
+
+  if (els.btnPinTrace) {
+    els.btnPinTrace.addEventListener("click", () => {
+      if (!state.detail || !state.detail.summary) return;
+      togglePinTrace(state.detail.summary.id, !Boolean(state.detail.summary.pinned));
+    });
+  }
+
+  if (els.btnStorageClean) {
+    els.btnStorageClean.addEventListener("click", () => {
+      triggerStorageCleanup();
+    });
+  }
 
   let filterTimer = null;
   els.filterUri.addEventListener("input", () => {
@@ -4899,6 +5291,7 @@
 
   els.btnRefresh.addEventListener("click", () => {
     fetchTraces(true);
+    fetchStorage();
     if (state.activeTab === "compare" && state.compareError) {
       loadAndRenderCompare();
     }
@@ -4939,17 +5332,36 @@
     }
   });
 
-  els.btnClear.addEventListener("click", async () => {
+  els.btnClear.addEventListener("click", async (e) => {
+    const includePinned = Boolean(e.shiftKey);
+    let clearRes = null;
     try {
-      const resp = await fetch("/api/traces", { method: "DELETE" });
+      const url = includePinned ? "/api/traces?include_pinned=1" : "/api/traces";
+      const resp = await fetch(url, { method: "DELETE" });
       if (!resp.ok) {
         showToast(`Failed to clear traces (HTTP ${resp.status})`);
         return;
       }
+      clearRes = await resp.json();
     } catch (_) {
       showToast("Failed to clear traces (network error)");
       return;
     }
+
+    const remaining = Number(clearRes && clearRes.remaining_traces) || 0;
+    if (remaining > 0 && !includePinned) {
+      state.pendingLiveTraces = [];
+      state.liveNeedsResync = false;
+      updatePauseButton();
+      // A filter or LIMIT can hide a pinned baseline. Verify by ID on refresh.
+      await fetchTraces(true, true);
+      await fetchStorage();
+      showToast(
+        `Cleared unpinned traces (kept ${remaining} pinned) — Shift+Click Clear to delete all`
+      );
+      return;
+    }
+
     // Invalidate any in-flight GET /api/traces, detail, or compare requests so stale JSON cannot repopulate.
     if (state.listAbort) {
       state.listAbort.abort();
@@ -5003,6 +5415,7 @@
       '<p class="muted hint-line">Press <kbd>?</kbd> for shortcuts · <kbd>B</kbd> to toggle sidebar.</p>';
     renderTraceList();
     renderDetail();
+    fetchStorage();
     showToast("Cleared all traces");
   });
 
@@ -5844,6 +6257,7 @@
     }
     if (key === "r" || key === "R") {
       fetchTraces(true);
+      fetchStorage();
       if (state.activeTab === "compare" && state.compareError) {
         loadAndRenderCompare();
       }
@@ -5899,5 +6313,6 @@
   applySidebarState();
   applyViewModeUI();
   fetchTraces();
+  fetchStorage();
   connectSse();
 })();
