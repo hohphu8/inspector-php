@@ -279,6 +279,7 @@ QueryAnalysis analyze_queries(const std::vector<QueryRecord>& queries,
         key.push_back(':');
         key.append(std::to_string(q.origin_line));
 
+        const bool is_mysqli = (q.flags & static_cast<uint8_t>(QueryFlags::DriverMySQLi)) != 0;
         auto it = group_index.find(key);
         if (it == group_index.end()) {
             const size_t idx = res.groups.size();
@@ -294,6 +295,8 @@ QueryAnalysis analyze_queries(const std::vector<QueryRecord>& queries,
             g.total_ns = q.duration_ns;
             g.max_ns = q.duration_ns;
             g.error_count = ((q.flags & static_cast<uint8_t>(QueryFlags::Error)) != 0) ? 1 : 0;
+            g.has_mysqli = is_mysqli;
+            g.has_pdo = !is_mysqli;
             res.groups.push_back(std::move(g));
         } else {
             QueryGroupSummary& g = res.groups[it->second];
@@ -304,6 +307,11 @@ QueryAnalysis analyze_queries(const std::vector<QueryRecord>& queries,
             }
             if ((q.flags & static_cast<uint8_t>(QueryFlags::Error)) != 0) {
                 ++g.error_count;
+            }
+            if (is_mysqli) {
+                g.has_mysqli = true;
+            } else {
+                g.has_pdo = true;
             }
         }
     }

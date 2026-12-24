@@ -351,6 +351,9 @@ CompareResult compare_traces(const TraceData& base_trace,
         QueryDiffRow row;
         const QueryGroupSummary* meta = (t != nullptr) ? t : b;
         row.fingerprint = meta->fingerprint;
+        const bool has_pdo = (b != nullptr && b->has_pdo) || (t != nullptr && t->has_pdo);
+        const bool has_mysqli = (b != nullptr && b->has_mysqli) || (t != nullptr && t->has_mysqli);
+        row.driver = query_group_driver_str(has_pdo, has_mysqli);
         row.origin_file = meta->origin_file;
         row.origin_line = meta->origin_line;
         row.origin_func = meta->origin_func;

@@ -290,8 +290,11 @@ void Runtime::mark_incomplete() noexcept {
     trace_incomplete_ = true;
 }
 
-void Runtime::on_pdo_prepare_begin(uintptr_t frame_ptr, std::string_view sql) noexcept {
-    if (!request_active_ || sql.empty()) {
+void Runtime::on_pdo_prepare_begin(uintptr_t frame_ptr,
+                                   std::string_view sql,
+                                   uint8_t driver_flags,
+                                   bool defer_sql) noexcept {
+    if (!request_active_ || (sql.empty() && !defer_sql)) {
         return;
     }
     const uint64_t now = monotonic_now_ns();
@@ -301,6 +304,8 @@ void Runtime::on_pdo_prepare_begin(uintptr_t frame_ptr, std::string_view sql) no
         pending_prepares_.push_back(PendingPrepare{
             .frame_ptr = frame_ptr,
             .start_ns = start_ns,
+            .driver_flags = static_cast<uint8_t>(
+                driver_flags & static_cast<uint8_t>(QueryFlags::DriverMySQLi)),
             .sql = std::string(sql.data(), len),
         });
     } catch (...) {
@@ -313,35 +318,50 @@ void Runtime::on_pdo_prepare_end(uintptr_t frame_ptr,
                                  bool is_error,
                                  std::string_view origin_file,
                                  uint32_t origin_line,
-                                 std::string_view origin_func) noexcept {
+                                 std::string_view origin_func,
+                                 std::string_view resolved_sql) noexcept {
     if (!request_active_ || pending_prepares_.empty()) {
         return;
     }
     for (auto it = pending_prepares_.rbegin(); it != pending_prepares_.rend(); ++it) {
         if (it->frame_ptr == frame_ptr) {
-            if (is_error) {
-                if (queries_.size() >= kMaxQueriesPerRequest) {
+            if (it->sql.empty() && !resolved_sql.empty()) {
+                try {
+                    const size_t len = std::min(resolved_sql.size(), kMaxSqlBytes);
+                    it->sql.assign(resolved_sql.data(), len);
+                } catch (...) {
                     ++dropped_queries_;
-                } else {
-                    const uint64_t now = monotonic_now_ns();
-                    const uint64_t end_ns =
-                        (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
-                    try {
-                        QueryRecord rec;
-                        rec.start_ns = it->start_ns;
-                        rec.duration_ns = (end_ns >= it->start_ns) ? (end_ns - it->start_ns) : 0;
-                        rec.origin_line = origin_line;
-                        rec.op = QueryOp::Prepare;
-                        rec.flags = static_cast<uint8_t>(QueryFlags::Error);
-                        rec.sql = std::move(it->sql);
-                        rec.origin_file = std::string(origin_file);
-                        rec.origin_func = std::string(origin_func);
-                        queries_.push_back(std::move(rec));
-                    } catch (...) {
+                    pending_prepares_.erase(std::next(it).base());
+                    return;
+                }
+            }
+            if (is_error) {
+                if (!it->sql.empty()) {
+                    if (queries_.size() >= kMaxQueriesPerRequest) {
                         ++dropped_queries_;
+                    } else {
+                        const uint64_t now = monotonic_now_ns();
+                        const uint64_t end_ns =
+                            (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+                        try {
+                            QueryRecord rec;
+                            rec.start_ns = it->start_ns;
+                            rec.duration_ns =
+                                (end_ns >= it->start_ns) ? (end_ns - it->start_ns) : 0;
+                            rec.origin_line = origin_line;
+                            rec.op = QueryOp::Prepare;
+                            rec.flags = static_cast<uint8_t>(
+                                static_cast<uint8_t>(QueryFlags::Error) | it->driver_flags);
+                            rec.sql = std::move(it->sql);
+                            rec.origin_file = std::string(origin_file);
+                            rec.origin_func = std::string(origin_func);
+                            queries_.push_back(std::move(rec));
+                        } catch (...) {
+                            ++dropped_queries_;
+                        }
                     }
                 }
-            } else if (stmt_obj_handle != 0) {
+            } else if (stmt_obj_handle != 0 && !it->sql.empty()) {
                 try {
                     auto existing = prepared_sqls_.find(stmt_obj_handle);
                     if (existing != prepared_sqls_.end()) {
@@ -364,7 +384,9 @@ void Runtime::on_pdo_query_begin(uintptr_t frame_ptr,
                                  uint32_t stmt_obj_handle,
                                  std::string_view origin_file,
                                  uint32_t origin_line,
-                                 std::string_view origin_func) noexcept {
+                                 std::string_view origin_func,
+                                 uint8_t driver_flags,
+                                 bool defer_sql) noexcept {
     if (!request_active_) {
         return;
     }
@@ -375,7 +397,7 @@ void Runtime::on_pdo_query_begin(uintptr_t frame_ptr,
             resolved_sql = it->second;
         }
     }
-    if (resolved_sql.empty()) {
+    if (resolved_sql.empty() && !defer_sql) {
         if (op == QueryOp::Execute) {
             ++dropped_queries_;
         }
@@ -392,6 +414,8 @@ void Runtime::on_pdo_query_begin(uintptr_t frame_ptr,
             .start_ns = start_ns,
             .origin_line = origin_line,
             .op = op,
+            .driver_flags = static_cast<uint8_t>(
+                driver_flags & static_cast<uint8_t>(QueryFlags::DriverMySQLi)),
             .sql = std::string(resolved_sql.data(), len),
             .origin_file = std::string(origin_file),
             .origin_func = std::string(origin_func),
@@ -401,9 +425,12 @@ void Runtime::on_pdo_query_begin(uintptr_t frame_ptr,
     }
 }
 
-void Runtime::on_pdo_query_end(uintptr_t frame_ptr, bool is_error) noexcept {
+int64_t Runtime::on_pdo_query_end(uintptr_t frame_ptr,
+                                  bool is_error,
+                                  std::string_view resolved_sql,
+                                  bool cancel) noexcept {
     if (!request_active_ || pending_queries_.empty()) {
-        return;
+        return -1;
     }
 
     const uint64_t now = monotonic_now_ns();
@@ -411,28 +438,64 @@ void Runtime::on_pdo_query_end(uintptr_t frame_ptr, bool is_error) noexcept {
 
     for (auto it = pending_queries_.rbegin(); it != pending_queries_.rend(); ++it) {
         if (it->frame_ptr == frame_ptr) {
-            if (queries_.size() >= kMaxQueriesPerRequest) {
-                ++dropped_queries_;
-            } else {
-                try {
-                    QueryRecord rec;
-                    rec.start_ns = it->start_ns;
-                    rec.duration_ns = (end_ns >= it->start_ns) ? (end_ns - it->start_ns) : 0;
-                    rec.origin_line = it->origin_line;
-                    rec.op = it->op;
-                    rec.flags = is_error ? static_cast<uint8_t>(QueryFlags::Error)
-                                         : static_cast<uint8_t>(QueryFlags::None);
-                    rec.sql = std::move(it->sql);
-                    rec.origin_file = std::move(it->origin_file);
-                    rec.origin_func = std::move(it->origin_func);
-                    queries_.push_back(std::move(rec));
-                } catch (...) {
+            int64_t recorded_idx = -1;
+            if (!cancel) {
+                if (it->sql.empty() && !resolved_sql.empty()) {
+                    try {
+                        const size_t len = std::min(resolved_sql.size(), kMaxSqlBytes);
+                        it->sql.assign(resolved_sql.data(), len);
+                    } catch (...) {
+                        ++dropped_queries_;
+                        pending_queries_.erase(std::next(it).base());
+                        return -1;
+                    }
+                }
+                if (it->sql.empty()) {
+                    if (!is_error) {
+                        ++dropped_queries_;
+                    }
+                } else if (queries_.size() >= kMaxQueriesPerRequest) {
                     ++dropped_queries_;
+                } else {
+                    try {
+                        QueryRecord rec;
+                        rec.start_ns = it->start_ns;
+                        rec.duration_ns =
+                            (end_ns >= it->start_ns) ? (end_ns - it->start_ns) : 0;
+                        rec.origin_line = it->origin_line;
+                        rec.op = it->op;
+                        rec.flags = static_cast<uint8_t>(
+                            (is_error ? static_cast<uint8_t>(QueryFlags::Error)
+                                      : static_cast<uint8_t>(QueryFlags::None)) |
+                            it->driver_flags);
+                        rec.sql = std::move(it->sql);
+                        rec.origin_file = std::move(it->origin_file);
+                        rec.origin_func = std::move(it->origin_func);
+                        recorded_idx = static_cast<int64_t>(queries_.size());
+                        queries_.push_back(std::move(rec));
+                    } catch (...) {
+                        recorded_idx = -1;
+                        ++dropped_queries_;
+                    }
                 }
             }
             pending_queries_.erase(std::next(it).base());
-            return;
+            return recorded_idx;
         }
+    }
+    return -1;
+}
+
+void Runtime::mark_query_error(uint32_t query_idx) noexcept {
+    if (!request_active_ || query_idx >= queries_.size()) {
+        return;
+    }
+    queries_[query_idx].flags |= static_cast<uint8_t>(QueryFlags::Error);
+}
+
+void Runtime::record_dropped_query() noexcept {
+    if (request_active_) {
+        ++dropped_queries_;
     }
 }
 

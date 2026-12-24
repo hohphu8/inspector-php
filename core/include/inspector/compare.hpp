@@ -50,6 +50,7 @@ struct FunctionDiffRow {
 
 struct QueryDiffRow {
     std::string fingerprint;
+    std::string driver;
     std::string origin_file;
     uint32_t origin_line = 0;
     std::string origin_func;

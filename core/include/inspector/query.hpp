@@ -12,12 +12,50 @@ enum class QueryOp : uint8_t {
     Exec = 1,
     Execute = 2,
     Prepare = 3,
+    RealQuery = 4,
+    ExecuteQuery = 5,
+    MultiQuery = 6,
 };
 
 enum class QueryFlags : uint8_t {
     None = 0,
     Error = 1U << 0,
+    DriverMySQLi = 1U << 1,
 };
+
+[[nodiscard]] inline const char* query_op_str(QueryOp op) noexcept {
+    switch (op) {
+        case QueryOp::Query:
+            return "query";
+        case QueryOp::Exec:
+            return "exec";
+        case QueryOp::Execute:
+            return "execute";
+        case QueryOp::Prepare:
+            return "prepare";
+        case QueryOp::RealQuery:
+            return "real_query";
+        case QueryOp::ExecuteQuery:
+            return "execute_query";
+        case QueryOp::MultiQuery:
+            return "multi_query";
+    }
+    return "query";
+}
+
+[[nodiscard]] inline const char* query_driver_str(uint8_t flags) noexcept {
+    return (flags & static_cast<uint8_t>(QueryFlags::DriverMySQLi)) != 0 ? "mysqli" : "pdo";
+}
+
+[[nodiscard]] inline const char* query_group_driver_str(bool has_pdo, bool has_mysqli) noexcept {
+    if (has_pdo && has_mysqli) {
+        return "mixed";
+    }
+    if (has_mysqli) {
+        return "mysqli";
+    }
+    return "pdo";
+}
 
 struct QueryRecord {
     uint64_t start_ns = 0;
@@ -40,6 +78,8 @@ struct QueryGroupSummary {
     uint64_t total_ns = 0;
     uint64_t max_ns = 0;
     uint64_t error_count = 0;
+    bool has_pdo = false;
+    bool has_mysqli = false;
     bool is_duplicate = false;
     bool is_n_plus_one = false;
 };

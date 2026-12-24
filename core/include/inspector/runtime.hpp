@@ -118,21 +118,32 @@ public:
     void on_fiber_destroy(uintptr_t ctx) noexcept;
     void mark_incomplete() noexcept;
 
-    void on_pdo_prepare_begin(uintptr_t frame_ptr, std::string_view sql) noexcept;
+    void on_pdo_prepare_begin(uintptr_t frame_ptr,
+                              std::string_view sql,
+                              uint8_t driver_flags = 0,
+                              bool defer_sql = false) noexcept;
     void on_pdo_prepare_end(uintptr_t frame_ptr,
                             uint32_t stmt_obj_handle,
                             bool is_error = false,
                             std::string_view origin_file = {},
                             uint32_t origin_line = 0,
-                            std::string_view origin_func = {}) noexcept;
+                            std::string_view origin_func = {},
+                            std::string_view resolved_sql = {}) noexcept;
     void on_pdo_query_begin(uintptr_t frame_ptr,
                             QueryOp op,
                             std::string_view sql,
                             uint32_t stmt_obj_handle,
                             std::string_view origin_file,
                             uint32_t origin_line,
-                            std::string_view origin_func) noexcept;
-    void on_pdo_query_end(uintptr_t frame_ptr, bool is_error) noexcept;
+                            std::string_view origin_func,
+                            uint8_t driver_flags = 0,
+                            bool defer_sql = false) noexcept;
+    int64_t on_pdo_query_end(uintptr_t frame_ptr,
+                             bool is_error,
+                             std::string_view resolved_sql = {},
+                             bool cancel = false) noexcept;
+    void mark_query_error(uint32_t query_idx) noexcept;
+    void record_dropped_query() noexcept;
 
     void on_curl_exec_begin(uintptr_t frame_ptr,
                             uint32_t handle_id,
@@ -190,6 +201,7 @@ private:
     struct PendingPrepare {
         uintptr_t frame_ptr = 0;
         uint64_t start_ns = 0;
+        uint8_t driver_flags = 0;
         std::string sql;
     };
 
@@ -198,6 +210,7 @@ private:
         uint64_t start_ns = 0;
         uint32_t origin_line = 0;
         QueryOp op = QueryOp::Query;
+        uint8_t driver_flags = 0;
         std::string sql;
         std::string origin_file;
         std::string origin_func;

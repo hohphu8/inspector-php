@@ -2291,6 +2291,160 @@ void test_memory_analyzer_and_compare() {
     }
 }
 
+void test_mysqli_driver_flags_ops_v4_and_compare() {
+    static_assert(sizeof(inspector::Event) == 16);
+    static_assert(sizeof(inspector::TraceHeader) == 64);
+    static_assert(sizeof(inspector::QueryRecordHeader) == 32);
+
+    const uint8_t kMysqli = static_cast<uint8_t>(inspector::QueryFlags::DriverMySQLi);
+
+    inspector::Runtime rt;
+    CHECK(rt.init(64, false));
+    rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+
+    // 1. PDO query + MySQLi direct ops + MySQLi prepare error + MySQLi N+1 execute in same request.
+    rt.on_pdo_query_begin(0x10, inspector::QueryOp::Query, "SELECT 1", 0, "/app/mix.php", 10, "run", 0);
+    rt.on_pdo_query_end(0x10, false);
+
+    rt.on_pdo_query_begin(0x11, inspector::QueryOp::RealQuery, "SELECT 2", 0, "/app/mix.php", 12, "run", kMysqli);
+    rt.on_pdo_query_end(0x11, false);
+
+    rt.on_pdo_query_begin(
+        0x12, inspector::QueryOp::ExecuteQuery, "SELECT * FROM users WHERE id = ?", 0, "/app/mix.php", 14, "run", kMysqli);
+    rt.on_pdo_query_end(0x12, false);
+
+    rt.on_pdo_query_begin(
+        0x13, inspector::QueryOp::MultiQuery, "SELECT 1; SELECT 2", 0, "/app/mix.php", 16, "run", kMysqli);
+    rt.on_pdo_query_end(0x13, false);
+
+    rt.on_pdo_prepare_begin(0x14, "SELECT * FROM bad_tbl", kMysqli);
+    rt.on_pdo_prepare_end(0x14, 0, true, "/app/mix.php", 18, "run");
+
+    for (int i = 0; i < 4; ++i) {
+        rt.on_pdo_query_begin(0x20 + static_cast<uintptr_t>(i),
+                              inspector::QueryOp::Execute,
+                              "SELECT * FROM comments WHERE post_id = ?",
+                              0,
+                              "/app/mix.php",
+                              22,
+                              "loadComments",
+                              kMysqli);
+        rt.on_pdo_query_end(0x20 + static_cast<uintptr_t>(i), false);
+    }
+
+    rt.on_request_end(inspector::RequestMeta{});
+    CHECK(rt.queries().size() == 9);
+    CHECK(std::string(inspector::query_driver_str(rt.queries()[0].flags)) == "pdo");
+    CHECK(std::string(inspector::query_driver_str(rt.queries()[1].flags)) == "mysqli");
+    CHECK(rt.queries()[1].op == inspector::QueryOp::RealQuery);
+    CHECK(rt.queries()[2].op == inspector::QueryOp::ExecuteQuery);
+    CHECK(rt.queries()[3].op == inspector::QueryOp::MultiQuery);
+    CHECK(rt.queries()[4].op == inspector::QueryOp::Prepare);
+    CHECK((rt.queries()[4].flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0);
+    CHECK((rt.queries()[4].flags & kMysqli) != 0);
+
+    inspector::TraceHeader hdr{};
+    hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+    hdr.pid = 7771;
+    hdr.duration_ns = 10'000'000ULL;
+    std::vector<uint8_t> raw;
+    CHECK(inspector::serialize_trace(
+        hdr, "GET", "/mysqli-mix", rt.symbols(), rt.buffer().view(), raw, rt.queries()));
+    rt.shutdown();
+
+    inspector::TraceData base;
+    CHECK(inspector::deserialize_trace(raw, base));
+    CHECK(base.header.version == inspector::kTraceFormatVersion);
+    CHECK(base.queries.size() == 9);
+    CHECK(base.queries[1].op == inspector::QueryOp::RealQuery);
+    CHECK(base.queries[2].op == inspector::QueryOp::ExecuteQuery);
+    CHECK(base.queries[3].op == inspector::QueryOp::MultiQuery);
+    CHECK(std::string(inspector::query_driver_str(base.queries[3].flags)) == "mysqli");
+
+    const auto base_an = inspector::analyze_trace(base);
+    CHECK(base_an.query_analysis.total_queries == 9);
+    CHECK(base_an.query_analysis.n_plus_one_groups == 1);
+    bool found_n1_mysqli = false;
+    for (const auto& g : base_an.query_analysis.groups) {
+        if (g.is_n_plus_one) {
+            CHECK(g.has_mysqli);
+            CHECK(!g.has_pdo);
+            CHECK(g.count == 4);
+            found_n1_mysqli = true;
+        }
+    }
+    CHECK(found_n1_mysqli);
+
+    // 2. Compare MySQLi N+1 trace -> MySQLi fixed trace.
+    inspector::TraceData target = base;
+    target.queries.clear();
+    target.queries.push_back(inspector::QueryRecord{
+        .start_ns = 1000,
+        .duration_ns = 500,
+        .origin_line = 22,
+        .op = inspector::QueryOp::ExecuteQuery,
+        .flags = kMysqli,
+        .sql = "SELECT * FROM comments WHERE post_id IN (?, ?, ?, ?)",
+        .origin_file = "/app/mix.php",
+        .origin_func = "loadComments",
+    });
+    const auto target_an = inspector::analyze_trace(target);
+    const auto cmp = inspector::compare_traces(base, base_an, target, target_an);
+    CHECK(cmp.fixed_n_plus_one == 1);
+    CHECK(cmp.new_n_plus_one == 0);
+    bool found_fixed_row = false;
+    for (const auto& q : cmp.queries) {
+        if (q.n_plus_one_fixed) {
+            CHECK(q.driver == "mysqli");
+            found_fixed_row = true;
+        }
+    }
+    CHECK(found_fixed_row);
+
+    // 3. Deferred SQL resolution (Stringable coercion), late multi_query error via
+    //    mark_query_error(), cancel (async skip), and record_dropped_query().
+    {
+        inspector::Runtime rt2;
+        CHECK(rt2.init(32));
+        rt2.on_request_begin(true, inspector::Mode::AlwaysOn);
+
+        // Deferred direct query resolved at end.
+        rt2.on_pdo_query_begin(
+            0x30, inspector::QueryOp::Query, "", 0, "/app/s.php", 5, "run", kMysqli, true);
+        const int64_t q0 = rt2.on_pdo_query_end(0x30, false, "SELECT 101 AS s", false);
+        CHECK(q0 == 0);
+
+        // Deferred direct query cancelled (e.g. MYSQLI_ASYNC).
+        rt2.on_pdo_query_begin(
+            0x31, inspector::QueryOp::Query, "", 0, "/app/s.php", 6, "run", kMysqli, true);
+        const int64_t q_cancel = rt2.on_pdo_query_end(0x31, false, "SELECT 22", true);
+        CHECK(q_cancel == -1);
+
+        // Multi-query batch succeeds initially, then late next_result() marks it error.
+        rt2.on_pdo_query_begin(
+            0x32, inspector::QueryOp::MultiQuery, "SELECT 1; SELECT * FROM missing", 0,
+            "/app/s.php", 8, "run", kMysqli, false);
+        const int64_t q_multi = rt2.on_pdo_query_end(0x32, false);
+        CHECK(q_multi == 1);
+        CHECK((rt2.queries()[1].flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) == 0);
+        rt2.mark_query_error(static_cast<uint32_t>(q_multi));
+        CHECK((rt2.queries()[1].flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0);
+
+        // Deferred prepare failure resolved at end.
+        rt2.on_pdo_prepare_begin(0x33, "", kMysqli, true);
+        rt2.on_pdo_prepare_end(0x33, 0, true, "/app/s.php", 10, "run", "SELECT * FROM bad_str");
+        CHECK(rt2.queries().size() == 3);
+        CHECK(rt2.queries()[2].op == inspector::QueryOp::Prepare);
+        CHECK(rt2.queries()[2].sql == "SELECT * FROM bad_str");
+        CHECK((rt2.queries()[2].flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0);
+
+        rt2.record_dropped_query();
+        CHECK(rt2.stats().dropped_queries == 1);
+        rt2.on_request_end(inspector::RequestMeta{});
+        rt2.shutdown();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2312,6 +2466,7 @@ int main() {
     test_memory_side_buffer_capture();
     test_trace_v4_memory_codec_and_compat();
     test_memory_analyzer_and_compare();
+    test_mysqli_driver_flags_ops_v4_and_compare();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }
