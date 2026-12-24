@@ -655,6 +655,25 @@ input[type="search"]:focus {
   color: #bfdbfe;
 }
 
+.seg-btn.active.seg-mem-growth {
+  background: rgba(234, 88, 12, 0.24);
+  color: #fdba74;
+}
+
+.seg-btn.active.seg-mem-released {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+
+.seg-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.seg-btn:disabled:hover {
+  color: var(--muted);
+}
+
 .flame-search-input {
   width: 245px !important;
   padding: 5px 9px !important;
@@ -845,6 +864,33 @@ input[type="search"]:focus {
 
 .inspector-meta strong {
   color: var(--text);
+}
+
+.inspector-mem-note {
+  margin-top: 7px;
+  padding: 5px 9px;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.inspector-mem-note code {
+  color: #cbd5e1;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.mem-growth {
+  color: #fb923c;
+  font-weight: 700;
+}
+
+.mem-released {
+  color: #34d399;
+  font-weight: 700;
 }
 
 .inspector-sql-box {
@@ -1093,6 +1139,30 @@ input[type="search"]:focus {
 }
 
 .data-table tbody tr:hover td.sticky-action {
+  background: var(--panel-alt);
+}
+
+.data-table th.sticky-symbol,
+.data-table td.sticky-symbol {
+  position: sticky;
+  left: 0;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  box-shadow: 6px 0 12px rgba(0, 0, 0, 0.32);
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.data-table th.sticky-symbol {
+  z-index: 3;
+}
+
+.data-table td.sticky-symbol {
+  z-index: 1;
+}
+
+.data-table tbody tr:hover td.sticky-symbol {
   background: var(--panel-alt);
 }
 

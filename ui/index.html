@@ -89,6 +89,11 @@
                 <button id="btn-mode-timeline" class="seg-btn active" data-view-mode="timeline">Timeline</button>
                 <button id="btn-mode-flame" class="seg-btn" data-view-mode="flame">Flame</button>
               </div>
+              <div id="flame-metric-group" class="segmented" title="Flame Graph metric: Time, Memory Growth, or Memory Released">
+                <button id="btn-metric-time" class="seg-btn active" data-flame-metric="time">Time</button>
+                <button id="btn-metric-growth" class="seg-btn" data-flame-metric="mem_growth">Memory Growth</button>
+                <button id="btn-metric-released" class="seg-btn" data-flame-metric="mem_released">Memory Released</button>
+              </div>
               <input id="flame-search" class="flame-search-input" type="search" placeholder="Highlight span, SQL, or HTTP... (/)" autocomplete="off">
               <span id="flame-search-info" class="search-info hidden"></span>
               <button id="btn-match-prev" class="btn btn-sm hidden" title="Previous match (Shift+Enter)">Prev</button>
@@ -146,6 +151,7 @@
             <table class="data-table">
               <thead>
                 <tr>
+                  <th class="sticky-symbol">Symbol</th>
                   <th data-sort="call_count" class="num">Calls</th>
                   <th data-sort="recursive_calls" class="num">Rec</th>
                   <th data-sort="wall_ns" class="num">Wall (ms)</th>
@@ -154,7 +160,10 @@
                   <th data-sort="unobserved_ns" class="num">Unobs (ms)</th>
                   <th data-sort="observed_self_ns" class="num sorted">Obs Self (ms)</th>
                   <th class="num">Self %</th>
-                  <th>Symbol</th>
+                  <th data-sort="net_memory_bytes" class="num" title="Signed net Zend memory delta at observer FuncEnd (non-recursive sum)">Net Mem</th>
+                  <th data-sort="self_memory_bytes" class="num" title="Signed self Zend memory delta (net minus direct children)">Self Mem</th>
+                  <th data-sort="growth_memory_bytes" class="num" title="Sum of positive self memory deltas across calls of this symbol">Growth</th>
+                  <th data-sort="released_memory_bytes" class="num" title="Sum of negative self memory deltas (memory released) across calls">Released</th>
                 </tr>
               </thead>
               <tbody id="hotspots-body"></tbody>

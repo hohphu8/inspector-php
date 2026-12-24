@@ -43,12 +43,13 @@
     baseTotalRows: 2,
     maxSelfNs: 1,
 
-    // Aggregated Left-Heavy Flame geometry
-    aggNodes: [],
-    aggById: new Map(),
-    aggTotalNs: 1,
-    aggMaxDepth: 0,
-    aggMaxSelfNs: 1,
+    // Aggregated Left-Heavy Flame geometry (cached per metric: time, mem_growth, mem_released)
+    aggLayouts: {
+      time: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      mem_growth: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      mem_released: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+    },
+    symbolMemBreakdown: new Map(),
 
     // Layout & Tabs
     sidebarWidth: Number.isFinite(initialPrefs.sidebarWidth)
@@ -63,6 +64,8 @@
     listSeq: 0,
     compareAbort: null,
     compareSeq: 0,
+    baselineAbort: null,
+    baselineSeq: 0,
     compareData: null,
     compareLoading: false,
     compareError: "",
@@ -75,6 +78,9 @@
 
     // Timeline / Flame viewport & animation
     viewMode: initialPrefs.viewMode === "flame" ? "flame" : "timeline",
+    flameMetric: ["time", "mem_growth", "mem_released"].includes(initialPrefs.flameMetric)
+      ? initialPrefs.flameMetric
+      : "time",
     colorMode: ["namespace", "heat", "category"].includes(initialPrefs.colorMode)
       ? initialPrefs.colorMode
       : "namespace",
@@ -149,6 +155,10 @@
     kpiStrip: document.getElementById("kpi-strip"),
     btnModeTimeline: document.getElementById("btn-mode-timeline"),
     btnModeFlame: document.getElementById("btn-mode-flame"),
+    flameMetricGroup: document.getElementById("flame-metric-group"),
+    btnMetricTime: document.getElementById("btn-metric-time"),
+    btnMetricGrowth: document.getElementById("btn-metric-growth"),
+    btnMetricReleased: document.getElementById("btn-metric-released"),
     flameSearch: document.getElementById("flame-search"),
     flameSearchInfo: document.getElementById("flame-search-info"),
     btnMatchPrev: document.getElementById("btn-match-prev"),
@@ -208,7 +218,64 @@
     if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
     if (bytes < 1024) return `${Math.round(bytes)} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  }
+
+  function fmtSignedBytes(bytes) {
+    if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return "N/A";
+    const mag = Math.abs(bytes);
+    if (mag < 0.5) return "0 B";
+    const sign = bytes > 0 ? "+" : "-";
+    return `${sign}${fmtBytes(mag)}`;
+  }
+
+  function fmtGrowthBytes(bytes) {
+    if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return "N/A";
+    if (bytes < 0.5) return "0 B";
+    return `+${fmtBytes(bytes)}`;
+  }
+
+  function fmtReleasedBytes(bytes) {
+    if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return "N/A";
+    if (bytes < 0.5) return "0 B";
+    return `-${fmtBytes(bytes)}`;
+  }
+
+  function memSignClass(bytes) {
+    if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes === 0) {
+      return "delta-neutral";
+    }
+    return bytes > 0 ? "mem-growth" : "mem-released";
+  }
+
+  const OBSERVER_MEM_NOTE_HTML =
+    '<div class="inspector-mem-note">Memory delta is measured via <code>zend_memory_usage(0)</code> at Zend Observer <code>FuncEnd</code> (before local variable cleanup), not allocator-level total allocated bytes.</div>';
+
+  function detailHasMemory() {
+    return Boolean(state.detail && state.detail.analysis && state.detail.analysis.has_memory);
+  }
+
+  function isMemoryFlameMetric(metric) {
+    return metric === "mem_growth" || metric === "mem_released";
+  }
+
+  function effectiveFlameMetric() {
+    if (state.viewMode !== "flame") return "time";
+    if (!detailHasMemory()) return "time";
+    return state.flameMetric;
+  }
+
+  function activeAggLayout() {
+    return state.aggLayouts[effectiveFlameMetric()] || state.aggLayouts.time;
+  }
+
+  function emptyAggLayouts() {
+    return {
+      time: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      mem_growth: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      mem_released: { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+    };
   }
 
   function renderHttpStatusHtml(h) {
@@ -257,7 +324,7 @@
   function activeTotalDurNs() {
     if (!state.detail) return 1;
     if (state.viewMode === "flame") {
-      return Math.max(1, state.aggTotalNs);
+      return Math.max(1, activeAggLayout().totalWeight);
     }
     let dur = Math.max(1, state.detail.summary.duration_ns || 1);
     const qs = state.detail.queries || [];
@@ -331,6 +398,31 @@
     els.btnModeTimeline.classList.toggle("active", state.viewMode === "timeline");
     els.btnModeFlame.classList.toggle("active", state.viewMode === "flame");
     els.flameColorMode.value = state.colorMode;
+
+    const hasMem = detailHasMemory();
+    const effMetric = effectiveFlameMetric();
+    const inMemFlame = state.viewMode === "flame" && isMemoryFlameMetric(effMetric);
+
+    els.btnMetricTime.classList.toggle("active", effMetric === "time");
+    els.btnMetricGrowth.classList.toggle("active", state.viewMode === "flame" && effMetric === "mem_growth");
+    els.btnMetricGrowth.classList.toggle("seg-mem-growth", state.viewMode === "flame" && effMetric === "mem_growth");
+    els.btnMetricReleased.classList.toggle("active", state.viewMode === "flame" && effMetric === "mem_released");
+    els.btnMetricReleased.classList.toggle("seg-mem-released", state.viewMode === "flame" && effMetric === "mem_released");
+
+    const disableMemBtns = Boolean(state.detail && !hasMem);
+    els.btnMetricGrowth.disabled = disableMemBtns;
+    els.btnMetricReleased.disabled = disableMemBtns;
+    els.btnMetricGrowth.title = disableMemBtns
+      ? "Memory capture disabled for this trace (enable inspector.memory_enabled=1)"
+      : "Bottom-up positive self memory growth (warm red/orange)";
+    els.btnMetricReleased.title = disableMemBtns
+      ? "Memory capture disabled for this trace (enable inspector.memory_enabled=1)"
+      : "Bottom-up negative self memory released (cool cyan/emerald)";
+
+    els.flameColorMode.disabled = inMemFlame;
+    els.flameColorMode.title = inMemFlame
+      ? "Memory Flame Graph uses dedicated growth/released heat colors"
+      : "Color spans by namespace, self-time heat, or category";
   }
 
   function setViewMode(mode) {
@@ -338,6 +430,37 @@
     if (state.viewMode === mode) return;
     state.viewMode = mode;
     savePrefs({ viewMode: mode });
+    applyViewModeUI();
+    state.selectedSpan = null;
+    state.hoveredRect = null;
+    state.rangeSelect = null;
+    state.minimapCacheKey = "";
+    if (state.detail) {
+      cancelZoomAnim();
+      state.zoomStartNs = 0;
+      state.zoomEndNs = activeTotalDurNs();
+      recomputeFlameSearch();
+      if (state.activeTab === "flame") {
+        renderFlameGraph();
+        renderSpanInspector();
+      } else {
+        state.dirtyTabs.flame = true;
+      }
+    }
+  }
+
+  function setFlameMetric(metric) {
+    if (!["time", "mem_growth", "mem_released"].includes(metric)) return;
+    if (isMemoryFlameMetric(metric) && state.detail && !detailHasMemory()) {
+      showToast("Memory capture disabled for this trace (N/A)");
+      return;
+    }
+    state.flameMetric = metric;
+    savePrefs({ flameMetric: metric });
+    if (isMemoryFlameMetric(metric) && state.viewMode !== "flame") {
+      state.viewMode = "flame";
+      savePrefs({ viewMode: "flame" });
+    }
     applyViewModeUI();
     state.selectedSpan = null;
     state.hoveredRect = null;
@@ -388,6 +511,26 @@
     }
     const hue = Math.abs(h) % 360;
     return `hsl(${hue}, 54%, 38%)`;
+  }
+
+  function colorForAggNode(agg, maxSelf, sym, metric) {
+    if (metric === "mem_growth") {
+      if (agg.selfWeight <= 0) return "#5b3b24";
+      const ratio = clamp(Math.sqrt(agg.selfWeight / Math.max(1, maxSelf)), 0, 1);
+      const hue = Math.round(34 - ratio * 30);
+      const sat = Math.round(64 + ratio * 22);
+      const light = Math.round(35 + ratio * 13);
+      return `hsl(${hue}, ${sat}%, ${light}%)`;
+    }
+    if (metric === "mem_released") {
+      if (agg.selfWeight <= 0) return "#1e3a4c";
+      const ratio = clamp(Math.sqrt(agg.selfWeight / Math.max(1, maxSelf)), 0, 1);
+      const hue = Math.round(196 - ratio * 44);
+      const sat = Math.round(54 + ratio * 22);
+      const light = Math.round(31 + ratio * 12);
+      return `hsl(${hue}, ${sat}%, ${light}%)`;
+    }
+    return colorForMetrics(agg.totalSelfNs, maxSelf, agg.flags, agg.unclosed, sym);
   }
 
   function formatSpanLabel(ctx, name, suffix, maxWidth) {
@@ -457,6 +600,12 @@
       uri: detail.summary.uri,
       duration_ns: detail.summary.duration_ns,
       peak_memory_bytes: detail.summary.peak_memory_bytes,
+      has_memory: Boolean(detail.analysis.has_memory),
+      has_total_net_memory: Boolean(detail.analysis.has_total_net_memory),
+      total_net_memory_bytes: detail.analysis.has_total_net_memory
+        ? detail.analysis.total_net_memory_bytes
+        : null,
+      mem_loaded: true,
       total_calls: detail.analysis.total_calls,
       total_queries: detail.analysis.total_queries || 0,
       total_query_ns: detail.analysis.total_query_ns || 0,
@@ -476,6 +625,10 @@
       uri: s.uri,
       duration_ns: s.duration_ns,
       peak_memory_bytes: s.peak_memory_bytes,
+      has_memory: Boolean(s.has_memory),
+      has_total_net_memory: false,
+      total_net_memory_bytes: null,
+      mem_loaded: !s.has_memory,
       total_calls: s.total_calls,
       total_queries: s.query_count || 0,
       total_query_ns: s.query_time_ns || 0,
@@ -486,6 +639,42 @@
       http_errors: s.http_errors || 0,
       repeated_http_groups: s.http_repeated_count || 0,
     };
+  }
+
+  function cancelBaselineHydration() {
+    if (state.baselineAbort) {
+      state.baselineAbort.abort();
+      state.baselineAbort = null;
+    }
+    ++state.baselineSeq;
+  }
+
+  async function hydrateBaselineMemory(baseId) {
+    if (!state.baseline || state.baseline.id !== baseId || state.baseline.mem_loaded) return;
+    cancelBaselineHydration();
+    const controller = new AbortController();
+    state.baselineAbort = controller;
+    const seq = state.baselineSeq;
+
+    try {
+      const resp = await fetch(`/api/traces/${baseId}`, { signal: controller.signal });
+      if (seq !== state.baselineSeq || !state.baseline || state.baseline.id !== baseId) return;
+      if (!resp.ok) return;
+      const detail = await resp.json();
+      if (seq !== state.baselineSeq || !state.baseline || state.baseline.id !== baseId) return;
+      const a = detail.analysis || {};
+      state.baseline.has_memory = Boolean(a.has_memory);
+      state.baseline.has_total_net_memory = Boolean(a.has_total_net_memory);
+      state.baseline.total_net_memory_bytes = a.has_total_net_memory
+        ? a.total_net_memory_bytes
+        : null;
+      state.baseline.mem_loaded = true;
+      if (state.detail) {
+        renderDetail();
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+    }
   }
 
   function updateBaselineUI() {
@@ -698,7 +887,81 @@
 
   // ---- Geometry Precomputation (Chronological + Left-Heavy Aggregated Flame) ----
 
+  function layoutAggMetric(virtualRoot, metric) {
+    const isGrowth = metric === "mem_growth";
+    const isReleased = metric === "mem_released";
+    const getWeight = (a) =>
+      isGrowth ? a.subtreeGrowth : isReleased ? a.subtreeReleased : Math.max(1, a.totalWallNs);
+    const getSelf = (a) => (isGrowth ? a.selfGrowth : isReleased ? a.selfReleased : a.totalSelfNs);
+    const include = (a) => (!isGrowth && !isReleased) || getWeight(a) > 0;
+
+    const nodes = [];
+    const byId = new Map();
+    let maxDepth = 0;
+    let maxSelf = 1;
+
+    const roots = virtualRoot.children.filter(include);
+    roots.sort((a, b) => getWeight(b) - getWeight(a));
+
+    let rootCursor = 0;
+    const stack = [];
+    for (const r of roots) {
+      const w = getWeight(r);
+      const view = {
+        ...r,
+        metric,
+        weight: w,
+        selfWeight: getSelf(r),
+        startNs: rootCursor,
+        endNs: rootCursor + w,
+      };
+      rootCursor += w;
+      nodes.push(view);
+      byId.set(view.id, view);
+      stack.push(view);
+    }
+
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur.depth > maxDepth) maxDepth = cur.depth;
+      if (cur.selfWeight > maxSelf) maxSelf = cur.selfWeight;
+      if (!cur.children || cur.children.length === 0) continue;
+
+      const kids = cur.children.filter(include);
+      if (kids.length === 0) continue;
+      kids.sort((a, b) => getWeight(b) - getWeight(a));
+
+      let childCursor = cur.startNs;
+      for (const ch of kids) {
+        const avail = Math.max(0, cur.endNs - childCursor);
+        const w = Math.min(avail, getWeight(ch));
+        if (w <= 0) continue;
+        const view = {
+          ...ch,
+          metric,
+          weight: w,
+          selfWeight: getSelf(ch),
+          startNs: childCursor,
+          endNs: childCursor + w,
+        };
+        childCursor += w;
+        nodes.push(view);
+        byId.set(view.id, view);
+        stack.push(view);
+      }
+    }
+
+    return {
+      nodes,
+      byId,
+      totalWeight: rootCursor,
+      maxDepth,
+      maxSelf,
+    };
+  }
+
   function buildAggregatedFlame(detail) {
+    const hasMemory = Boolean(detail.analysis && detail.analysis.has_memory);
     const virtualRoot = {
       id: -1,
       childrenMap: new Map(),
@@ -706,7 +969,6 @@
     };
     let nextId = 1;
     const allAgg = [];
-    const byId = new Map();
 
     // Iterative traversal to safely merge even deep recursive stacks.
     const stack = [];
@@ -733,15 +995,19 @@
           callCount: 0,
           flags: 0,
           unclosed: false,
+          hasMemory,
+          netMemSigned: 0,
+          selfMemSigned: 0,
+          selfGrowth: 0,
+          selfReleased: 0,
+          subtreeGrowth: 0,
+          subtreeReleased: 0,
           childrenMap: new Map(),
           children: [],
-          startNs: 0,
-          endNs: 0,
         };
         parentAgg.childrenMap.set(orig.symbol_id, agg);
         parentAgg.children.push(agg);
         allAgg.push(agg);
-        byId.set(agg.id, agg);
       }
 
       agg.totalWallNs += Math.max(0, orig.wall_ns || 0);
@@ -751,6 +1017,18 @@
       agg.flags |= orig.flags || 0;
       if (orig.unclosed) agg.unclosed = true;
 
+      if (hasMemory) {
+        const netB = orig.net_memory_bytes || 0;
+        const selfB = orig.self_memory_bytes || 0;
+        agg.netMemSigned += netB;
+        agg.selfMemSigned += selfB;
+        if (selfB > 0) {
+          agg.selfGrowth += selfB;
+        } else if (selfB < 0) {
+          agg.selfReleased += -selfB;
+        }
+      }
+
       if (orig.children && orig.children.length > 0) {
         for (let i = orig.children.length - 1; i >= 0; i--) {
           stack.push({ origId: orig.children[i], parentAgg: agg, depth: depth + 1 });
@@ -758,55 +1036,52 @@
       }
     }
 
-    // Left-heavy sort (descending by totalWallNs) & assign deterministic horizontal positions.
-    let maxDepth = 0;
-    let maxSelf = 1;
-    virtualRoot.children.sort((a, b) => b.totalWallNs - a.totalWallNs);
-
-    let rootCursor = 0;
-    const layoutStack = [];
-    for (const r of virtualRoot.children) {
-      const w = Math.max(1, r.totalWallNs);
-      r.startNs = rootCursor;
-      r.endNs = rootCursor + w;
-      rootCursor += w;
-      layoutStack.push(r);
-    }
-
-    while (layoutStack.length > 0) {
-      const cur = layoutStack.pop();
-      if (cur.depth > maxDepth) maxDepth = cur.depth;
-      if (cur.totalSelfNs > maxSelf) maxSelf = cur.totalSelfNs;
-      if (cur.children.length === 0) continue;
-
-      cur.children.sort((a, b) => b.totalWallNs - a.totalWallNs);
-      let childCursor = cur.startNs;
-      for (const ch of cur.children) {
-        const avail = Math.max(0, cur.endNs - childCursor);
-        const w = Math.min(avail, Math.max(1, ch.totalWallNs));
-        ch.startNs = childCursor;
-        ch.endNs = childCursor + w;
-        childCursor += w;
-        layoutStack.push(ch);
+    // Bottom-up post-order sum of signed self memory (positive growth and negative released separately)
+    // so parent widths never cancel across siblings or double-count across recursion.
+    for (let i = allAgg.length - 1; i >= 0; i--) {
+      const agg = allAgg[i];
+      let sg = agg.selfGrowth;
+      let sr = agg.selfReleased;
+      for (let c = 0; c < agg.children.length; c++) {
+        sg += agg.children[c].subtreeGrowth;
+        sr += agg.children[c].subtreeReleased;
       }
+      agg.subtreeGrowth = sg;
+      agg.subtreeReleased = sr;
     }
 
-    state.aggNodes = allAgg;
-    state.aggById = byId;
-    state.aggTotalNs = Math.max(1, rootCursor);
-    state.aggMaxDepth = maxDepth;
-    state.aggMaxSelfNs = maxSelf;
+    state.aggLayouts = {
+      time: layoutAggMetric(virtualRoot, "time"),
+      mem_growth: hasMemory
+        ? layoutAggMetric(virtualRoot, "mem_growth")
+        : { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+      mem_released: hasMemory
+        ? layoutAggMetric(virtualRoot, "mem_released")
+        : { nodes: [], byId: new Map(), totalWeight: 0, maxDepth: 0, maxSelf: 1 },
+    };
   }
 
   function precomputeTraceGeometry(detail) {
     state.nodesById = new Map();
     state.parentById = new Map();
+    state.symbolMemBreakdown = new Map();
+    const hasMemory = Boolean(detail.analysis && detail.analysis.has_memory);
     let maxSelf = 1;
     const fiberMaxDepth = new Map();
 
     for (const n of detail.nodes) {
       state.nodesById.set(n.id, n);
       if (n.observed_self_ns > maxSelf) maxSelf = n.observed_self_ns;
+      if (hasMemory) {
+        let entry = state.symbolMemBreakdown.get(n.symbol_id);
+        if (!entry) {
+          entry = { growth: 0, released: 0 };
+          state.symbolMemBreakdown.set(n.symbol_id, entry);
+        }
+        const sm = n.self_memory_bytes || 0;
+        if (sm > 0) entry.growth += sm;
+        else if (sm < 0) entry.released += -sm;
+      }
       const prevD = fiberMaxDepth.get(n.fiber_id);
       if (prevD === undefined || n.depth > prevD) {
         fiberMaxDepth.set(n.fiber_id, n.depth);
@@ -871,8 +1146,8 @@
         state.detail = null;
         state.nodesById.clear();
         state.parentById.clear();
-        state.aggNodes = [];
-        state.aggById.clear();
+        state.aggLayouts = emptyAggLayouts();
+        state.symbolMemBreakdown.clear();
         state.visibleTreeRows = [];
         els.emptyState.innerHTML = `<p>Trace #${esc(id)} could not be loaded (HTTP ${resp.status}).</p>`;
         renderDetail();
@@ -884,6 +1159,7 @@
       state.detail = detail;
       els.btnPerfetto.classList.remove("disabled");
       precomputeTraceGeometry(detail);
+      applyViewModeUI();
       state.zoomStartNs = 0;
       state.zoomEndNs = activeTotalDurNs();
       state.selectedSpan = null;
@@ -906,8 +1182,8 @@
         state.detail = null;
         state.nodesById.clear();
         state.parentById.clear();
-        state.aggNodes = [];
-        state.aggById.clear();
+        state.aggLayouts = emptyAggLayouts();
+        state.symbolMemBreakdown.clear();
         state.visibleTreeRows = [];
         els.emptyState.innerHTML = `<p>Failed to load trace #${esc(id)}.</p>`;
         renderDetail();
@@ -1080,9 +1356,24 @@
         : formatDeltaHtml(healthDiff, (v) => `${v} N+1/err`, base.n_plus_one_groups + base.query_errors)
       : "";
 
+    const netMemKpi = a.has_total_net_memory
+      ? `<span class="${memSignClass(a.total_net_memory_bytes)}" title="Net Zend memory delta from RequestBegin to RequestEnd (observer timing)">${fmtSignedBytes(a.total_net_memory_bytes)}</span>`
+      : a.has_memory
+        ? '<span class="badge badge-warn" title="Trace truncated before RequestEnd; per-span memory deltas remain available">partial</span>'
+        : '<span class="muted" title="Enable inspector.memory_enabled=1 to capture per-span memory deltas">N/A</span>';
+    const netMemDelta =
+      base && a.has_total_net_memory && base.has_total_net_memory && base.total_net_memory_bytes !== null
+        ? formatDeltaHtml(
+            a.total_net_memory_bytes - base.total_net_memory_bytes,
+            (v) => fmtBytes(v),
+            Math.abs(base.total_net_memory_bytes)
+          )
+        : "";
+
     els.kpiStrip.innerHTML = [
       ["Duration", `${fmtMs(s.duration_ns)} ms`, durDelta],
       ["Peak Memory", fmtMem(s.peak_memory_bytes), memDelta],
+      ["Net Memory", netMemKpi, netMemDelta],
       ["Calls", String(a.total_calls), callDelta],
       ["SQL Queries", sqlKpi, sqlDelta],
       ["SQL Health", sqlHealthKpi, healthDelta],
@@ -1156,7 +1447,8 @@
     };
 
     if (state.viewMode === "flame") {
-      for (const agg of state.aggNodes) {
+      const layout = activeAggLayout();
+      for (const agg of layout.nodes) {
         const sym = d.symbols[String(agg.symbol_id)];
         if (matchesSymbol(sym)) {
           state.searchMatchAgg.add(agg.id);
@@ -1208,9 +1500,10 @@
 
     state.searchMatches.sort((a, b) => a.startNs - b.startNs);
 
-    const matchedNs = mergeIntervalsTotalNs(intervals);
-    const totalNs = activeTotalDurNs();
-    const pct = ((matchedNs * 100) / totalNs).toFixed(1);
+    const matchedVal = mergeIntervalsTotalNs(intervals);
+    const totalVal = activeTotalDurNs();
+    const pct = ((matchedVal * 100) / totalVal).toFixed(1);
+    const effMetric = effectiveFlameMetric();
 
     if (state.searchMatches.length === 0) {
       els.flameSearchInfo.textContent = "0 matches";
@@ -1218,7 +1511,9 @@
       els.btnMatchPrev.classList.add("hidden");
       els.btnMatchNext.classList.add("hidden");
     } else {
-      state.searchSummaryText = `${fmtMs(matchedNs)} ms (${pct}%)`;
+      state.searchSummaryText = isMemoryFlameMetric(effMetric)
+        ? `${fmtBytes(matchedVal)} (${pct}%)`
+        : `${fmtMs(matchedVal)} ms (${pct}%)`;
       els.flameSearchInfo.textContent =
         `${state.searchMatches.length} matches · ${state.searchSummaryText}`;
       els.flameSearchInfo.classList.remove("hidden");
@@ -1247,10 +1542,11 @@
     }
     state.rangeSelect = null;
     const dur = Math.max(1, m.endNs - m.startNs);
-    const pad = Math.max(dur * 1.2, 20_000);
+    const isMem = isMemoryFlameMetric(effectiveFlameMetric());
+    const pad = isMem ? dur * 0.25 : Math.max(dur * 1.2, 20_000);
     const total = activeTotalDurNs();
-    animateZoom(Math.max(0, m.startNs - pad), Math.min(total, m.endNs + pad));
     renderSpanInspector();
+    zoomToSelectedSpan(Math.max(0, m.startNs - pad), Math.min(total, m.endNs + pad));
     els.flameSearchInfo.textContent =
       `${state.searchCursor + 1}/${list.length} · ${state.searchSummaryText}`;
   }
@@ -1281,20 +1577,23 @@
 
   function clampViewport(startNs, endNs) {
     const total = activeTotalDurNs();
-    const minSpan = Math.min(total, 1_000);
+    const minSpan = isMemoryFlameMetric(effectiveFlameMetric())
+      ? Math.min(total, 1)
+      : Math.min(total, 1_000);
     const span = clamp(endNs - startNs, minSpan, total);
     const s = clamp(startNs, 0, Math.max(0, total - span));
     const e = Math.min(total, s + span);
     return [s, Math.max(s + 1, e)];
   }
 
-  function animateZoom(targetStart, targetEnd, durationMs = 140) {
+  function animateZoom(targetStart, targetEnd, durationMs = 140, onComplete = null) {
     cancelZoomAnim();
     const [tStart, tEnd] = clampViewport(targetStart, targetEnd);
     const s0 = state.zoomStartNs;
     const e0 = state.zoomEndNs;
     if (Math.abs(tStart - s0) < 1 && Math.abs(tEnd - e0) < 1) {
       renderFlameGraph();
+      if (onComplete) onComplete();
       return;
     }
     const t0 = performance.now();
@@ -1308,9 +1607,23 @@
         state.zoomAnimRaf = requestAnimationFrame(step);
       } else {
         state.zoomAnimRaf = null;
+        if (onComplete) onComplete();
       }
     };
     state.zoomAnimRaf = requestAnimationFrame(step);
+  }
+
+  function zoomToSelectedSpan(start, end) {
+    const selected = state.selectedSpan;
+    if (selected && (selected.type === "sql" || selected.type === "http")) {
+      // Track rectangles and lanes only reflect the new viewport after its final draw.
+      animateZoom(start, end, 140, () => {
+        if (state.selectedSpan === selected) scrollSelectedSpanIntoView();
+      });
+      return;
+    }
+    animateZoom(start, end);
+    scrollSelectedSpanIntoView();
   }
 
   function scheduleFlameRender() {
@@ -1327,7 +1640,9 @@
     const curEnd = state.zoomEndNs;
     const curSpan = Math.max(1, curEnd - curStart);
     const anchorNs = curStart + frac * curSpan;
-    const minSpan = Math.min(total, 1_000);
+    const minSpan = isMemoryFlameMetric(effectiveFlameMetric())
+      ? Math.min(total, 1)
+      : Math.min(total, 1_000);
     const nextSpan = clamp(curSpan * factor, minSpan, total);
     let nextStart = anchorNs - frac * nextSpan;
     let nextEnd = nextStart + nextSpan;
@@ -1364,6 +1679,36 @@
     }
   }
 
+  function scrollSelectedSpanIntoView() {
+    if (!state.detail || !state.selectedSpan || state.activeTab !== "flame") return;
+    let y = null;
+    if (state.selectedSpan.type === "agg") {
+      const a = activeAggLayout().byId.get(state.selectedSpan.aggId);
+      if (a) y = FLAME_PAD_TOP + a.depth * FLAME_ROW_H;
+    } else if (state.selectedSpan.type === "php") {
+      const n = state.nodesById.get(state.selectedSpan.nodeId);
+      if (n) {
+        const row = (state.fiberRowOffset.get(n.fiber_id) || 0) + n.depth;
+        y = FLAME_PAD_TOP + row * FLAME_ROW_H;
+      }
+    } else if (state.selectedSpan.type === "sql") {
+      const r = state.rects.find((x) => x.queryIdx === state.selectedSpan.queryIdx);
+      if (r) y = r.y;
+    } else if (state.selectedSpan.type === "http") {
+      const r = state.rects.find((x) => x.httpIdx === state.selectedSpan.httpIdx);
+      if (r) y = r.y;
+    }
+    if (y === null) return;
+
+    const wrap = els.flameWrap;
+    const viewTop = wrap.scrollTop;
+    const viewH = wrap.clientHeight || 260;
+    const rowH = FLAME_ROW_H;
+    if (y < viewTop + FLAME_PAD_TOP || y + rowH > viewTop + viewH - 6) {
+      wrap.scrollTop = Math.max(0, Math.round(y - Math.max(FLAME_PAD_TOP, (viewH - rowH) / 2)));
+    }
+  }
+
   function focusSelectedOrRange() {
     if (!state.detail) return;
     const total = activeTotalDurNs();
@@ -1380,25 +1725,25 @@
       if (!n) return;
       const dur = Math.max(1, n.end_ns - n.start_ns);
       const pad = dur * 0.04;
-      animateZoom(Math.max(0, n.start_ns - pad), Math.min(total, n.end_ns + pad));
+      zoomToSelectedSpan(Math.max(0, n.start_ns - pad), Math.min(total, n.end_ns + pad));
     } else if (state.selectedSpan.type === "sql") {
       const q = (state.detail.queries || [])[state.selectedSpan.queryIdx];
       if (!q) return;
       const dur = Math.max(1, q.duration_ns);
       const pad = Math.max(dur * 2, 20_000);
-      animateZoom(Math.max(0, q.start_ns - pad), Math.min(total, q.start_ns + dur + pad));
+      zoomToSelectedSpan(Math.max(0, q.start_ns - pad), Math.min(total, q.start_ns + dur + pad));
     } else if (state.selectedSpan.type === "http") {
       const h = (state.detail.http_requests || [])[state.selectedSpan.httpIdx];
       if (!h) return;
       const dur = Math.max(1, h.duration_ns);
       const pad = Math.max(dur * 0.5, 20_000);
-      animateZoom(Math.max(0, h.start_ns - pad), Math.min(total, h.start_ns + dur + pad));
+      zoomToSelectedSpan(Math.max(0, h.start_ns - pad), Math.min(total, h.start_ns + dur + pad));
     } else if (state.selectedSpan.type === "agg") {
-      const a = state.aggById.get(state.selectedSpan.aggId);
+      const a = activeAggLayout().byId.get(state.selectedSpan.aggId);
       if (!a) return;
       const dur = Math.max(1, a.endNs - a.startNs);
       const pad = dur * 0.03;
-      animateZoom(Math.max(0, a.startNs - pad), Math.min(total, a.endNs + pad));
+      zoomToSelectedSpan(Math.max(0, a.startNs - pad), Math.min(total, a.endNs + pad));
     }
   }
 
@@ -1420,8 +1765,9 @@
 
   function buildMinimapCache(width, height, dpr) {
     const d = state.detail;
+    const effMetric = effectiveFlameMetric();
     const totalDur = activeTotalDurNs();
-    const key = `${d.summary.id}:${state.viewMode}:${state.colorMode}:${width}:${dpr}`;
+    const key = `${d.summary.id}:${state.viewMode}:${effMetric}:${state.colorMode}:${width}:${dpr}`;
     if (state.minimapCache && state.minimapCacheKey === key) {
       return state.minimapCache;
     }
@@ -1439,21 +1785,33 @@
     const plotW = Math.max(1, width - padX * 2);
 
     if (state.viewMode === "flame") {
-      const maxRows = Math.max(1, state.aggMaxDepth + 1);
-      const rowStep = clamp((height - 4) / maxRows, 1.5, 4.5);
+      const layout = activeAggLayout();
+      const maxRows = Math.max(1, layout.maxDepth + 1);
+      const availH = Math.max(1, height - 4);
+      const rowStep = Math.min(4.5, availH / maxRows);
+      const barH = Math.max(1, rowStep - 0.35);
+      const isMem = isMemoryFlameMetric(effMetric);
       const rowLastX = new Map();
-      for (const a of state.aggNodes) {
-        const y = 2 + a.depth * rowStep;
-        if (y >= height - 2) continue;
-        const x0 = padX + (a.startNs / totalDur) * plotW;
-        const x1 = padX + (a.endNs / totalDur) * plotW;
-        const w = Math.max(1, x1 - x0);
-        const last = rowLastX.get(a.depth) ?? -999;
-        if (w < 1.5 && x0 < last) continue;
-        rowLastX.set(a.depth, x0 + w);
-        const sym = d.symbols[String(a.symbol_id)];
-        ctx.fillStyle = colorForMetrics(a.totalSelfNs, state.aggMaxSelfNs, a.flags, a.unclosed, sym);
-        ctx.fillRect(x0, y, w, Math.max(1, rowStep - 0.5));
+      // Pass 1: draw passive/container frames (or all frames in time mode);
+      // Pass 2 (memory mode only): overlay active self-memory frames so deep leaves stay visible.
+      const passes = isMem ? [false, true] : [null];
+      for (const wantActive of passes) {
+        rowLastX.clear();
+        for (const a of layout.nodes) {
+          if (wantActive !== null && (a.selfWeight > 0) !== wantActive) continue;
+          const y = 2 + a.depth * rowStep;
+          if (y >= height - 1) continue;
+          const x0 = padX + (a.startNs / totalDur) * plotW;
+          const x1 = padX + (a.endNs / totalDur) * plotW;
+          const w = Math.max(1, x1 - x0);
+          const pixRow = Math.floor(y);
+          const last = rowLastX.get(pixRow) ?? -999;
+          if (w < 1.5 && x0 < last && !wantActive) continue;
+          rowLastX.set(pixRow, x0 + w);
+          const sym = d.symbols[String(a.symbol_id)];
+          ctx.fillStyle = colorForAggNode(a, layout.maxSelf, sym, effMetric);
+          ctx.fillRect(x0, y, w, barH);
+        }
       }
     } else {
       const queries = d.queries || [];
@@ -1462,7 +1820,8 @@
       const httpStripH = httpReqs.length > 0 ? 7 : 0;
       const phpAreaH = Math.max(12, height - 4 - sqlStripH - httpStripH);
       const maxRows = Math.max(1, state.baseTotalRows);
-      const rowStep = clamp(phpAreaH / maxRows, 1.5, 4.5);
+      const rowStep = Math.min(4.5, phpAreaH / maxRows);
+      const barH = Math.max(1, rowStep - 0.35);
 
       const rowLastX = new Map();
       for (const n of d.nodes) {
@@ -1472,12 +1831,13 @@
         const x0 = padX + (n.start_ns / totalDur) * plotW;
         const x1 = padX + (Math.max(n.end_ns, n.start_ns + 1) / totalDur) * plotW;
         const w = Math.max(1, x1 - x0);
-        const last = rowLastX.get(row) ?? -999;
+        const pixRow = Math.floor(y);
+        const last = rowLastX.get(pixRow) ?? -999;
         if (w < 1.5 && x0 < last) continue;
-        rowLastX.set(row, x0 + w);
+        rowLastX.set(pixRow, x0 + w);
         const sym = d.symbols[String(n.symbol_id)];
         ctx.fillStyle = colorForMetrics(n.observed_self_ns, state.maxSelfNs, n.flags, n.unclosed, sym);
-        ctx.fillRect(x0, y, w, Math.max(1, rowStep - 0.5));
+        ctx.fillRect(x0, y, w, barH);
       }
 
       if (queries.length > 0) {
@@ -1614,9 +1974,12 @@
 
       const frac = clamp((state.hoverX - FLAME_PAD_X) / plotW, 0, 1);
       const tsNs = viewStart + frac * viewSpan;
+      const effMetric = effectiveFlameMetric();
       const label =
         state.viewMode === "flame"
-          ? `${((tsNs * 100) / activeTotalDurNs()).toFixed(1)}% · ${fmtMs(tsNs)} ms`
+          ? isMemoryFlameMetric(effMetric)
+            ? `${((tsNs * 100) / activeTotalDurNs()).toFixed(1)}% · ${fmtBytes(tsNs)}`
+            : `${((tsNs * 100) / activeTotalDurNs()).toFixed(1)}% · ${fmtMs(tsNs)} ms`
           : `${fmtMs(tsNs)} ms`;
       ctx.font = "11px ui-monospace, monospace";
       const pillW = ctx.measureText(label).width + 12;
@@ -1657,8 +2020,11 @@
     const sqlRow = state.baseTotalRows;
     let httpRow = state.baseTotalRows;
 
+    const effMetric = effectiveFlameMetric();
+    const aggLayout = activeAggLayout();
+
     if (state.viewMode === "flame") {
-      totalRows = Math.max(2, state.aggMaxDepth + 2);
+      totalRows = Math.max(2, aggLayout.maxDepth + 2);
     } else {
       totalRows = state.baseTotalRows;
       if (queries.length > 0) {
@@ -1754,10 +2120,23 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, parentWidth, cssHeight);
 
-    els.zoomInfo.textContent =
-      state.viewMode === "flame"
-        ? `Left-Heavy · ${fmtDur(viewSpan)} (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`
-        : `${fmtMs(viewStart)} - ${fmtMs(viewEnd)} ms (${fmtDur(viewSpan)})`;
+    if (state.viewMode === "flame") {
+      if (effMetric === "mem_growth") {
+        els.zoomInfo.textContent =
+          aggLayout.totalWeight > 0
+            ? `Memory Growth · +${fmtBytes(viewSpan)} (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`
+            : "Memory Growth · 0 B";
+      } else if (effMetric === "mem_released") {
+        els.zoomInfo.textContent =
+          aggLayout.totalWeight > 0
+            ? `Memory Released · -${fmtBytes(viewSpan)} (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`
+            : "Memory Released · 0 B";
+      } else {
+        els.zoomInfo.textContent = `Left-Heavy · ${fmtDur(viewSpan)} (${((viewSpan * 100) / activeTotalDurNs()).toFixed(1)}%)`;
+      }
+    } else {
+      els.zoomInfo.textContent = `${fmtMs(viewStart)} - ${fmtMs(viewEnd)} ms (${fmtDur(viewSpan)})`;
+    }
 
     // Time grid & ruler ticks
     ctx.fillStyle = "#8b95ab";
@@ -1784,6 +2163,22 @@
     const h = rowH - 3;
 
     if (state.viewMode === "flame") {
+      if (aggLayout.nodes.length === 0) {
+        ctx.fillStyle = "#8b95ab";
+        ctx.font = "13px Nunito, system-ui, sans-serif";
+        ctx.textAlign = "center";
+        const emptyMsg =
+          effMetric === "mem_growth"
+            ? "No positive self memory growth recorded in this trace."
+            : effMetric === "mem_released"
+              ? "No memory release (negative self memory) recorded in this trace."
+              : "No function spans recorded in this trace.";
+        ctx.fillText(emptyMsg, parentWidth / 2, Math.max(90, cssHeight / 2));
+        ctx.textAlign = "left";
+        renderFlameOverlay();
+        return;
+      }
+
       const selectedAggId =
         state.selectedSpan && state.selectedSpan.type === "agg" ? state.selectedSpan.aggId : null;
       const totalAgg = activeTotalDurNs();
@@ -1791,7 +2186,7 @@
       ctx.font = "12px ui-monospace, monospace";
       const rowLastSubPx = new Map();
 
-      for (const agg of state.aggNodes) {
+      for (const agg of aggLayout.nodes) {
         if (agg.endNs < viewStart || agg.startNs > viewEnd) continue;
         const x0 = padX + Math.max(0, (agg.startNs - viewStart) / viewSpan) * plotW;
         const x1 = padX + Math.min(1, (agg.endNs - viewStart) / viewSpan) * plotW;
@@ -1814,7 +2209,7 @@
         ctx.globalAlpha = dim ? 0.34 : 1.0;
         ctx.fillStyle = isMatch
           ? "#d97706"
-          : colorForMetrics(agg.totalSelfNs, state.aggMaxSelfNs, agg.flags, agg.unclosed, sym);
+          : colorForAggNode(agg, aggLayout.maxSelf, sym, effMetric);
         ctx.fillRect(x0, y, w, h);
 
         if (w >= 2.5 || isSelected || isMatch) {
@@ -1822,7 +2217,9 @@
             ? "#f8fafc"
             : isMatch
               ? "#fde047"
-              : "rgba(15, 17, 23, 0.72)";
+              : agg.unclosed
+                ? "#f59e0b"
+                : "rgba(15, 17, 23, 0.72)";
           ctx.lineWidth = isSelected ? 2 : 1;
           ctx.strokeRect(x0 + 0.5, y + 0.5, Math.max(0, w - 1), h - 1);
         }
@@ -1833,8 +2230,14 @@
           ctx.rect(x0 + 4, y, w - 8, h);
           ctx.clip();
           ctx.fillStyle = "#f8fafc";
-          const pct = ((agg.totalWallNs * 100) / totalAgg).toFixed(1);
-          const suffix = `(${fmtDur(agg.totalWallNs)} · ${pct}%${agg.callCount > 1 ? ` · x${agg.callCount}` : ""})`;
+          const pct = ((agg.weight * 100) / totalAgg).toFixed(1);
+          const metricVal =
+            effMetric === "mem_growth"
+              ? fmtGrowthBytes(agg.weight)
+              : effMetric === "mem_released"
+                ? fmtReleasedBytes(agg.weight)
+                : fmtDur(agg.totalWallNs);
+          const suffix = `(${metricVal} · ${pct}%${agg.callCount > 1 ? ` · x${agg.callCount}` : ""})`;
           const label = formatSpanLabel(ctx, sym.name, suffix, w - 10);
           ctx.fillText(label, x0 + 5, y + 16);
           ctx.restore();
@@ -2066,10 +2469,11 @@
 
   function buildAggBreadcrumbHtml(aggId) {
     const d = state.detail;
+    const byId = activeAggLayout().byId;
     const chain = [];
     let cur = aggId;
     while (cur !== undefined && cur !== null) {
-      const a = state.aggById.get(cur);
+      const a = byId.get(cur);
       if (!a) break;
       chain.push(a);
       cur = a.parentId;
@@ -2186,21 +2590,40 @@
     }
 
     if (state.selectedSpan.type === "agg") {
-      const a = state.aggById.get(state.selectedSpan.aggId);
+      const layout = activeAggLayout();
+      const a = layout.byId.get(state.selectedSpan.aggId);
       if (!a) {
         el.classList.add("hidden");
         return;
       }
       const sym = d.symbols[String(a.symbol_id)] || { name: "<unknown>", filename: "", line: 0 };
       const loc = sym.filename ? `${sym.filename}:${sym.line}` : "(internal)";
-      const pct = ((a.totalWallNs * 100) / activeTotalDurNs()).toFixed(1);
+      const effMetric = effectiveFlameMetric();
+      const pct = ((a.weight * 100) / activeTotalDurNs()).toFixed(1);
       const avgNs = a.totalWallNs / Math.max(1, a.callCount);
+      const hasMem = Boolean(d.analysis && d.analysis.has_memory);
+      const avgMemStr = hasMem ? fmtSignedBytes(a.netMemSigned / Math.max(1, a.callCount)) : "N/A";
+      const memMetaHtml = hasMem
+        ? `<span>Net Mem: <strong class="${memSignClass(a.netMemSigned)}">${fmtSignedBytes(a.netMemSigned)}</strong></span>` +
+          `<span>Self Mem: <strong class="${memSignClass(a.selfMemSigned)}">${fmtSignedBytes(a.selfMemSigned)}</strong></span>` +
+          `<span>Avg Net/Call: <strong>${avgMemStr}</strong></span>` +
+          `<span>Subtree Growth: <strong class="${a.subtreeGrowth > 0 ? "mem-growth" : "delta-neutral"}">${fmtGrowthBytes(a.subtreeGrowth)}</strong></span>` +
+          `<span>Subtree Released: <strong class="${a.subtreeReleased > 0 ? "mem-released" : "delta-neutral"}">${fmtReleasedBytes(a.subtreeReleased)}</strong></span>`
+        : `<span>Memory: <strong class="muted">N/A</strong></span>`;
+      const metricTag =
+        effMetric === "mem_growth"
+          ? `<span class="badge badge-warn">Growth ${pct}%</span>`
+          : effMetric === "mem_released"
+            ? `<span class="badge badge-ok">Released ${pct}%</span>`
+            : "";
 
       el.className = "span-inspector";
       el.innerHTML = `
         <div class="inspector-top">
           <div class="inspector-title">
             <span class="badge badge-accent">Aggregated ×${a.callCount}</span>
+            ${metricTag}
+            ${a.unclosed ? '<span class="badge badge-warn">partial / unclosed</span>' : ""}
             <span>${esc(sym.name)}</span>
           </div>
           <div class="inspector-actions">
@@ -2213,10 +2636,12 @@
         ${buildAggBreadcrumbHtml(a.id)}
         <div class="inspector-meta">
           <span>Origin: <strong>${esc(loc)}</strong></span>
-          <span>Total Wall: <strong>${fmtDur(a.totalWallNs)} (${pct}%)</strong></span>
+          <span>Total Wall: <strong>${fmtDur(a.totalWallNs)}${effMetric === "time" ? ` (${pct}%)` : ""}</strong></span>
           <span>Total Obs Self: <strong>${fmtDur(a.totalSelfNs)}</strong></span>
           <span>Avg/Call: <strong>${fmtDur(avgNs)}</strong></span>
-        </div>`;
+          ${memMetaHtml}
+        </div>
+        ${hasMem ? OBSERVER_MEM_NOTE_HTML : ""}`;
       return;
     }
 
@@ -2228,11 +2653,18 @@
       }
       const sym = d.symbols[String(n.symbol_id)] || { name: "<unknown>", filename: "", line: 0 };
       const loc = sym.filename ? `${sym.filename}:${sym.line}` : "(internal)";
+      const hasMem = Boolean(d.analysis && d.analysis.has_memory);
       const badges = [];
       if (n.fiber_id > 0) badges.push(`<span class="badge badge-accent">fiber=${n.fiber_id}</span>`);
       if ((n.flags & 1) !== 0) badges.push('<span class="badge badge-muted">internal</span>');
       if ((n.flags & 2) !== 0) badges.push('<span class="badge badge-err">unwound</span>');
       if (n.unclosed) badges.push('<span class="badge badge-warn">unclosed</span>');
+
+      const memMetaHtml = hasMem
+        ? `<span>Net Mem: <strong class="${memSignClass(n.net_memory_bytes)}">${fmtSignedBytes(n.net_memory_bytes)}</strong></span>` +
+          `<span>Self Mem: <strong class="${memSignClass(n.self_memory_bytes)}">${fmtSignedBytes(n.self_memory_bytes)}</strong></span>`
+        : `<span>Net Mem: <strong class="muted">N/A</strong></span>` +
+          `<span>Self Mem: <strong class="muted">N/A</strong></span>`;
 
       el.className = `span-inspector${(n.flags & 2) !== 0 ? " is-error" : ""}`;
       el.innerHTML = `
@@ -2257,7 +2689,9 @@
           <span>Obs Self: <strong>${fmtDur(n.observed_self_ns)}</strong></span>
           ${n.suspended_ns > 0 ? `<span>Susp: <strong>${fmtDur(n.suspended_ns)}</strong></span>` : ""}
           ${n.unobserved_ns > 0 ? `<span>Unobs: <strong>${fmtDur(n.unobserved_ns)}</strong></span>` : ""}
-        </div>`;
+          ${memMetaHtml}
+        </div>
+        ${hasMem ? OBSERVER_MEM_NOTE_HTML : ""}`;
       return;
     }
 
@@ -2661,18 +3095,43 @@
   function renderHotspots() {
     const d = state.detail;
     if (!d) return;
+    const hasMem = Boolean(d.analysis && d.analysis.has_memory);
 
+    const noteParts = [];
     if (d.summary.mode === "always_on") {
-      els.hotspotsNote.textContent =
-        "always_on mode filters internal and /vendor/ calls; Obs Self includes filtered callees. Click any row to highlight on Timeline.";
-      els.hotspotsNote.classList.remove("hidden");
-    } else {
-      els.hotspotsNote.textContent = "Click any row to highlight all calls of that symbol on Timeline.";
-      els.hotspotsNote.classList.remove("hidden");
+      noteParts.push("always_on mode filters internal and /vendor/ calls; Obs Self includes filtered callees.");
     }
+    if (hasMem) {
+      noteParts.push(
+        "Net/Self/Growth/Released memory columns are signed Zend memory deltas at observer FuncEnd (before local variable cleanup), not total allocated bytes."
+      );
+    } else {
+      noteParts.push("Memory capture is disabled for this trace (memory columns show N/A).");
+    }
+    noteParts.push("Click any row to highlight on Timeline.");
+    els.hotspotsNote.textContent = noteParts.join(" ");
+    els.hotspotsNote.classList.remove("hidden");
 
-    const rows = [...d.hotspots];
+    const rows = d.hotspots.map((h) => {
+      const mb = state.symbolMemBreakdown.get(h.symbol_id);
+      return {
+        ...h,
+        growth_memory_bytes: hasMem ? (mb ? mb.growth : 0) : null,
+        released_memory_bytes: hasMem ? (mb ? mb.released : 0) : null,
+      };
+    });
+
+    const isMemSort = [
+      "net_memory_bytes",
+      "self_memory_bytes",
+      "growth_memory_bytes",
+      "released_memory_bytes",
+    ].includes(state.sortKey);
+
     rows.sort((a, b) => {
+      if (isMemSort && !hasMem) {
+        return (b.observed_self_ns ?? 0) - (a.observed_self_ns ?? 0);
+      }
       const av = a[state.sortKey] ?? 0;
       const bv = b[state.sortKey] ?? 0;
       return state.sortDesc ? bv - av : av - bv;
@@ -2684,8 +3143,21 @@
         const pct = ((h.observed_self_ns * 100) / totalNs).toFixed(1);
         const inc = h.incomplete ? ' <span class="badge badge-warn">incomplete</span>' : "";
         const loc = h.filename ? `<span class="sym-file">${esc(h.filename)}:${h.line}</span>` : "";
+        const netCell = hasMem
+          ? `<td class="num ${memSignClass(h.net_memory_bytes)}" title="Min: ${fmtSignedBytes(h.min_net_memory_bytes)} · Max: ${fmtSignedBytes(h.max_net_memory_bytes)}">${fmtSignedBytes(h.net_memory_bytes)}</td>`
+          : '<td class="num muted">N/A</td>';
+        const selfCell = hasMem
+          ? `<td class="num ${memSignClass(h.self_memory_bytes)}">${fmtSignedBytes(h.self_memory_bytes)}</td>`
+          : '<td class="num muted">N/A</td>';
+        const growthCell = hasMem
+          ? `<td class="num ${h.growth_memory_bytes > 0 ? "mem-growth" : "delta-neutral"}">${fmtGrowthBytes(h.growth_memory_bytes)}</td>`
+          : '<td class="num muted">N/A</td>';
+        const releasedCell = hasMem
+          ? `<td class="num ${h.released_memory_bytes > 0 ? "mem-released" : "delta-neutral"}">${fmtReleasedBytes(h.released_memory_bytes)}</td>`
+          : '<td class="num muted">N/A</td>';
         return `
           <tr class="clickable-row" data-hotspot-name="${esc(h.name)}" data-hotspot-file="${esc(h.filename || "")}" title="Click to highlight on Timeline">
+            <td class="sticky-symbol" title="${esc(h.name + (h.filename ? " (" + h.filename + ":" + h.line + ")" : ""))}">${esc(h.name)}${inc}${loc}</td>
             <td class="num">${h.call_count}</td>
             <td class="num">${h.recursive_calls}</td>
             <td class="num">${fmtMs(h.wall_ns)}</td>
@@ -2694,7 +3166,10 @@
             <td class="num">${fmtMs(h.unobserved_ns)}</td>
             <td class="num"><strong>${fmtMs(h.observed_self_ns)}</strong></td>
             <td class="num">${pct}%</td>
-            <td>${esc(h.name)}${inc}${loc}</td>
+            ${netCell}
+            ${selfCell}
+            ${growthCell}
+            ${releasedCell}
           </tr>`;
       })
       .join("");
@@ -2760,10 +3235,14 @@
       if ((node.flags & 2) !== 0) badges.push('<span class="badge badge-err">unwound</span>');
       if (node.unclosed) badges.push('<span class="badge badge-warn">unclosed</span>');
 
+      const hasMem = Boolean(d.analysis && d.analysis.has_memory);
+      const memSuffix = hasMem
+        ? ` net_mem=${fmtSignedBytes(node.net_memory_bytes)} self_mem=${fmtSignedBytes(node.self_memory_bytes)}`
+        : "";
       const metrics =
-        node.suspended_ns > 0
+        (node.suspended_ns > 0
           ? `wall=${fmtMs(node.wall_ns)}ms active=${fmtMs(node.active_ns)}ms susp=${fmtMs(node.suspended_ns)}ms self=${fmtMs(node.observed_self_ns)}ms`
-          : `wall=${fmtMs(node.wall_ns)}ms self=${fmtMs(node.observed_self_ns)}ms`;
+          : `wall=${fmtMs(node.wall_ns)}ms self=${fmtMs(node.observed_self_ns)}ms`) + memSuffix;
 
       const childHint = hasChildren && !isExpanded ? ` <span class="muted">(${node.children.length})</span>` : "";
       const padLeft = 10 + depth * 20;
@@ -2887,6 +3366,23 @@
       if (seq !== state.compareSeq) return;
       state.compareLoading = false;
       state.compareData = data;
+      if (state.baseline && state.baseline.id === baseId && data.meta) {
+        const prevTot = state.baseline.total_net_memory_bytes;
+        const prevHas = state.baseline.has_total_net_memory;
+        state.baseline.has_memory = Boolean(data.meta.base_has_memory);
+        state.baseline.has_total_net_memory = Boolean(data.meta.base_has_total_net_memory);
+        state.baseline.total_net_memory_bytes = data.meta.base_has_total_net_memory
+          ? data.meta.base_net_memory_bytes
+          : null;
+        state.baseline.mem_loaded = true;
+        cancelBaselineHydration();
+        if (
+          prevHas !== state.baseline.has_total_net_memory ||
+          prevTot !== state.baseline.total_net_memory_bytes
+        ) {
+          renderDetail();
+        }
+      }
       renderCompare();
     } catch (err) {
       if (err && err.name === "AbortError") return;
@@ -2971,6 +3467,18 @@
     if (meta.mode_mismatch) {
       warnings.push(
         `Mode mismatch (${meta.base_mode || cmp.base.mode} -> ${meta.target_mode || cmp.target.mode}): internal and /vendor/ call visibility differs between traces.`
+      );
+    }
+    if (meta.memory_comparable && !meta.total_net_memory_comparable) {
+      const miss = [];
+      if (!meta.base_has_total_net_memory) miss.push(`Base #${cmp.base.id}`);
+      if (!meta.target_has_total_net_memory) miss.push(`Target #${cmp.target.id}`);
+      warnings.push(
+        `Request-level Net Memory Delta is partial (N/A) because ${miss.join(" and ")} missed RequestEnd due to truncation; per-function observed memory deltas remain available.`
+      );
+    } else if (Boolean(meta.base_has_memory) !== Boolean(meta.target_has_memory)) {
+      warnings.push(
+        `Memory capture enabled on only one side (Base=${meta.base_has_memory ? "on" : "off"}, Target=${meta.target_has_memory ? "on" : "off"}); memory deltas show N/A.`
       );
     }
     const warningHtml = warnings
@@ -3196,6 +3704,25 @@
           <div class="kpi-delta neutral">${fmtMem(cmp.base.peak_memory_bytes)} &rarr; ${fmtMem(cmp.target.peak_memory_bytes)}</div>
         </div>
         <div class="kpi">
+          <div class="kpi-label">Net Memory Delta</div>
+          ${
+            meta.total_net_memory_comparable && del.net_memory_bytes !== null
+              ? `<div class="kpi-value ${deltaClass(del.net_memory_bytes)}">${fmtSignedBytes(del.net_memory_bytes)}</div>` +
+                `<div class="kpi-delta neutral">${fmtSignedBytes(meta.base_net_memory_bytes)} &rarr; ${fmtSignedBytes(meta.target_net_memory_bytes)}</div>`
+              : meta.memory_comparable
+                ? '<div class="kpi-value"><span class="badge badge-warn">partial (N/A)</span></div>' +
+                  '<div class="kpi-delta neutral">RequestEnd truncated · per-function deltas below</div>'
+                : '<div class="kpi-value muted">N/A</div>' +
+                  `<div class="kpi-delta neutral">${
+                    !meta.base_has_memory && !meta.target_has_memory
+                      ? "memory capture disabled"
+                      : !meta.base_has_memory
+                        ? "base has no memory data"
+                        : "target has no memory data"
+                  }</div>`
+          }
+        </div>
+        <div class="kpi">
           <div class="kpi-label">Calls Delta</div>
           <div class="kpi-value ${deltaClass(del.total_calls)}">${fmtSignedInt(del.total_calls)}</div>
           <div class="kpi-delta neutral">${cmp.base.total_calls} &rarr; ${cmp.target.total_calls}</div>
@@ -3238,13 +3765,15 @@
               ${sortHdr("target_self_ns", "Target Self")}
               ${sortHdr("delta_self_ns", "Δ Self")}
               ${sortHdr("delta_wall_ns", "Δ Wall")}
+              ${sortHdr("delta_self_memory_bytes", "Δ Self Mem")}
+              ${sortHdr("delta_net_memory_bytes", "Δ Net Mem")}
               <th>Symbol</th>
             </tr>
           </thead>
           <tbody>
             ${
               fnRows.length === 0
-                ? '<tr><td colspan="7" class="muted">No functions match this filter.</td></tr>'
+                ? '<tr><td colspan="9" class="muted">No functions match this filter.</td></tr>'
                 : fnRows
                     .map((f) => {
                       const loc = f.filename ? `<span class="sym-file">${esc(f.filename)}:${f.line}</span>` : "";
@@ -3252,6 +3781,14 @@
                         f.target_calls > 0
                           ? ` class="clickable-row" data-cmp-fn="${esc(f.name)}" data-cmp-file="${esc(f.filename || "")}" title="Click to highlight in Target Timeline"`
                           : "";
+                      const dSelfMemCell =
+                        f.has_memory && f.delta_self_memory_bytes !== null
+                          ? `<td class="num ${deltaClass(f.delta_self_memory_bytes)}" title="Base: ${fmtSignedBytes(f.base_self_memory_bytes)} -> Target: ${fmtSignedBytes(f.target_self_memory_bytes)}">${fmtSignedBytes(f.delta_self_memory_bytes)}</td>`
+                          : '<td class="num muted">N/A</td>';
+                      const dNetMemCell =
+                        f.has_memory && f.delta_net_memory_bytes !== null
+                          ? `<td class="num ${deltaClass(f.delta_net_memory_bytes)}" title="Base: ${fmtSignedBytes(f.base_net_memory_bytes)} -> Target: ${fmtSignedBytes(f.target_net_memory_bytes)}">${fmtSignedBytes(f.delta_net_memory_bytes)}</td>`
+                          : '<td class="num muted">N/A</td>';
                       return `
                         <tr${clickable}>
                           <td>${diffStatusBadge(f.status)}</td>
@@ -3260,6 +3797,8 @@
                           <td class="num">${fmtDur(f.target_self_ns)}</td>
                           <td class="num ${deltaClass(f.delta_self_ns)}">${fmtSignedDur(f.delta_self_ns)}</td>
                           <td class="num ${deltaClass(f.delta_wall_ns)}">${fmtSignedDur(f.delta_wall_ns)}</td>
+                          ${dSelfMemCell}
+                          ${dNetMemCell}
                           <td>${esc(f.name)}${loc}</td>
                         </tr>`;
                     })
@@ -3344,6 +3883,7 @@
   // Pin / Unpin Baseline
   els.btnPinBaseline.addEventListener("click", () => {
     if (!state.detail) return;
+    cancelBaselineHydration();
     if (state.baseline && state.baseline.id === state.detail.summary.id) {
       state.baseline = null;
       showToast("Baseline cleared");
@@ -3358,6 +3898,7 @@
   });
 
   els.btnUnpinBaseline.addEventListener("click", () => {
+    cancelBaselineHydration();
     state.baseline = null;
     state.compareData = null;
     state.dirtyTabs.compare = true;
@@ -3374,11 +3915,15 @@
     if (!baseId) return;
     const found = state.traces.find((t) => t.id === baseId);
     if (found) {
+      cancelBaselineHydration();
       state.baseline = makeBaselineFromSummary(found);
       state.compareData = null;
       state.dirtyTabs.compare = true;
       renderTraceList();
       renderDetail();
+      if (!state.baseline.mem_loaded) {
+        hydrateBaselineMemory(baseId);
+      }
     }
   });
 
@@ -3392,6 +3937,7 @@
     const swapBtn = e.target.closest("[data-cmp-swap]");
     if (swapBtn && state.detail && state.baseline) {
       const oldBaseId = state.baseline.id;
+      cancelBaselineHydration();
       state.baseline = makeBaselineSnapshot(state.detail);
       state.compareData = null;
       state.dirtyTabs.compare = true;
@@ -3487,6 +4033,7 @@
       state.compareAbort.abort();
       state.compareAbort = null;
     }
+    cancelBaselineHydration();
     ++state.listSeq;
     ++state.requestSeq;
     ++state.compareSeq;
@@ -3502,9 +4049,10 @@
     state.detail = null;
     state.nodesById.clear();
     state.parentById.clear();
-    state.aggNodes = [];
-    state.aggById.clear();
+    state.aggLayouts = emptyAggLayouts();
+    state.symbolMemBreakdown.clear();
     state.visibleTreeRows = [];
+    applyViewModeUI();
     els.emptyState.innerHTML =
       '<p>Select a request on the left or execute a PHP request with <code>inspector.enabled=1</code>.</p>' +
       '<p class="muted hint-line">Press <kbd>?</kbd> for shortcuts · <kbd>B</kbd> to toggle sidebar.</p>';
@@ -3531,9 +4079,12 @@
     });
   });
 
-  // View mode toggle (Timeline <-> Aggregated Flame)
+  // View mode toggle (Timeline <-> Aggregated Flame) & Flame metric switcher
   els.btnModeTimeline.addEventListener("click", () => setViewMode("timeline"));
   els.btnModeFlame.addEventListener("click", () => setViewMode("flame"));
+  els.btnMetricTime.addEventListener("click", () => setFlameMetric("time"));
+  els.btnMetricGrowth.addEventListener("click", () => setFlameMetric("mem_growth"));
+  els.btnMetricReleased.addEventListener("click", () => setFlameMetric("mem_released"));
 
   // Flame search & color mode
   els.flameSearch.addEventListener("input", () => {
@@ -3586,8 +4137,8 @@
       if (state.nodesById.has(nodeId)) {
         state.selectedSpan = { type: "php", nodeId };
         state.rangeSelect = null;
-        focusSelectedOrRange();
         renderSpanInspector();
+        focusSelectedOrRange();
       }
       return;
     }
@@ -3595,11 +4146,11 @@
     const crumbAgg = e.target.closest("[data-crumb-agg]");
     if (crumbAgg && state.detail) {
       const aggId = Number(crumbAgg.dataset.crumbAgg);
-      if (state.aggById.has(aggId)) {
+      if (activeAggLayout().byId.has(aggId)) {
         state.selectedSpan = { type: "agg", aggId };
         state.rangeSelect = null;
-        focusSelectedOrRange();
         renderSpanInspector();
+        focusSelectedOrRange();
       }
       return;
     }
@@ -3621,7 +4172,7 @@
     } else if (act === "jump-net") {
       activateTab("network");
     } else if (act === "find-in-timeline" && state.selectedSpan && state.selectedSpan.type === "agg") {
-      const a = state.aggById.get(state.selectedSpan.aggId);
+      const a = activeAggLayout().byId.get(state.selectedSpan.aggId);
       const sym = a && state.detail.symbols[String(a.symbol_id)];
       if (sym) {
         jumpToSymbolInTimeline(sym.name, sym.filename || "");
@@ -3632,7 +4183,7 @@
         const n = state.nodesById.get(state.selectedSpan.nodeId);
         sym = n && state.detail.symbols[String(n.symbol_id)];
       } else if (state.selectedSpan && state.selectedSpan.type === "agg") {
-        const a = state.aggById.get(state.selectedSpan.aggId);
+        const a = activeAggLayout().byId.get(state.selectedSpan.aggId);
         sym = a && state.detail.symbols[String(a.symbol_id)];
       }
       if (sym && sym.filename) {
@@ -3682,8 +4233,8 @@
     state.rangeSelect = null;
     state.dirtyTabs.flame = true;
     activateTab("flame");
-    animateZoom(Math.max(0, q.start_ns - pad), Math.min(totalDur, qEnd + pad));
     renderSpanInspector();
+    zoomToSelectedSpan(Math.max(0, q.start_ns - pad), Math.min(totalDur, qEnd + pad));
   });
 
   // Network tab interactions (click group or waterfall row to jump & zoom on Timeline)
@@ -3735,8 +4286,8 @@
     state.rangeSelect = null;
     state.dirtyTabs.flame = true;
     activateTab("flame");
-    animateZoom(Math.max(0, minStart - pad), Math.min(totalDur, maxEnd + pad));
     renderSpanInspector();
+    zoomToSelectedSpan(Math.max(0, minStart - pad), Math.min(totalDur, maxEnd + pad));
   });
 
   els.netWaterfallBody.addEventListener("click", (e) => {
@@ -3758,8 +4309,8 @@
     state.rangeSelect = null;
     state.dirtyTabs.flame = true;
     activateTab("flame");
-    animateZoom(Math.max(0, h.start_ns - pad), Math.min(totalDur, hEnd + pad));
     renderSpanInspector();
+    zoomToSelectedSpan(Math.max(0, h.start_ns - pad), Math.min(totalDur, hEnd + pad));
   });
 
   // Hotspots tab interactions
@@ -3823,8 +4374,8 @@
     activateTab("flame");
     const dur = Math.max(1, n.end_ns - n.start_ns);
     const pad = Math.max(dur * 0.25, 10_000);
-    animateZoom(Math.max(0, n.start_ns - pad), Math.min(activeTotalDurNs(), n.end_ns + pad));
     renderSpanInspector();
+    zoomToSelectedSpan(Math.max(0, n.start_ns - pad), Math.min(activeTotalDurNs(), n.end_ns + pad));
   });
 
   els.btnTreeExpandRoots.addEventListener("click", () => {
@@ -3924,13 +4475,26 @@
     if (hit.agg) {
       const a = hit.agg;
       const s = hit.sym;
-      const pct = ((a.totalWallNs * 100) / activeTotalDurNs()).toFixed(1);
+      const effMetric = effectiveFlameMetric();
+      const pct = ((a.weight * 100) / activeTotalDurNs()).toFixed(1);
       const loc = s.filename ? `${s.filename}:${s.line}` : "(internal)";
+      const hasMem = Boolean(state.detail.analysis && state.detail.analysis.has_memory);
+      const memLines = hasMem
+        ? `<br>net mem: <span class="${memSignClass(a.netMemSigned)}">${fmtSignedBytes(a.netMemSigned)}</span> · self mem: <span class="${memSignClass(a.selfMemSigned)}">${fmtSignedBytes(a.selfMemSigned)}</span> · avg: ${fmtSignedBytes(a.netMemSigned / Math.max(1, a.callCount))}/call` +
+          `<br>subtree growth: <span class="${a.subtreeGrowth > 0 ? "mem-growth" : "delta-neutral"}">${fmtGrowthBytes(a.subtreeGrowth)}</span> · released: <span class="${a.subtreeReleased > 0 ? "mem-released" : "delta-neutral"}">${fmtReleasedBytes(a.subtreeReleased)}</span>`
+        : '<br>memory: <span class="muted">N/A</span>';
+      const headMetric =
+        effMetric === "mem_growth"
+          ? `growth: <span class="${a.weight > 0 ? "mem-growth" : "delta-neutral"}">${fmtGrowthBytes(a.weight)}</span> (${pct}%) · self growth: ${fmtGrowthBytes(a.selfWeight)}`
+          : effMetric === "mem_released"
+            ? `released: <span class="${a.weight > 0 ? "mem-released" : "delta-neutral"}">${fmtReleasedBytes(a.weight)}</span> (${pct}%) · self released: ${fmtReleasedBytes(a.selfWeight)}`
+            : `total wall: ${fmtDur(a.totalWallNs)} (${pct}%) · self: ${fmtDur(a.totalSelfNs)}`;
       els.tooltip.innerHTML =
-        `<strong>${esc(s.name)}</strong> <span class="badge badge-accent">×${a.callCount}</span><br>` +
+        `<strong>${esc(s.name)}</strong> <span class="badge badge-accent">×${a.callCount}</span>${a.unclosed ? ' <span class="badge badge-warn">partial</span>' : ""}<br>` +
         `<span class="muted">${esc(loc)}</span><br>` +
-        `total wall: ${fmtDur(a.totalWallNs)} (${pct}%) · self: ${fmtDur(a.totalSelfNs)}<br>` +
-        `avg: ${fmtDur(a.totalWallNs / Math.max(1, a.callCount))}/call`;
+        `${headMetric}<br>` +
+        `wall: ${fmtDur(a.totalWallNs)} · avg: ${fmtDur(a.totalWallNs / Math.max(1, a.callCount))}/call` +
+        memLines;
     } else if (hit.query) {
       const q = hit.query;
       const loc = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "(unknown origin)";
@@ -3954,12 +4518,17 @@
       const n = hit.node;
       const s = hit.sym;
       const loc = s.filename ? `${s.filename}:${s.line}` : "(internal)";
+      const hasMem = Boolean(state.detail.analysis && state.detail.analysis.has_memory);
+      const memLine = hasMem
+        ? `<br>net mem: <span class="${memSignClass(n.net_memory_bytes)}">${fmtSignedBytes(n.net_memory_bytes)}</span> · self mem: <span class="${memSignClass(n.self_memory_bytes)}">${fmtSignedBytes(n.self_memory_bytes)}</span>`
+        : '<br>memory: <span class="muted">N/A</span>';
       els.tooltip.innerHTML =
-        `<strong>${esc(s.name)}</strong><br>` +
+        `<strong>${esc(s.name)}</strong>${n.unclosed ? ' <span class="badge badge-warn">partial</span>' : ""}<br>` +
         `<span class="muted">${esc(loc)}</span><br>` +
         `wall: ${fmtDur(n.wall_ns)} · active: ${fmtDur(n.active_ns)}<br>` +
         `self: ${fmtDur(n.observed_self_ns)} · susp: ${fmtDur(n.suspended_ns)}` +
-        (n.unobserved_ns > 0 ? `<br>unobserved: ${fmtDur(n.unobserved_ns)}` : "");
+        (n.unobserved_ns > 0 ? `<br>unobserved: ${fmtDur(n.unobserved_ns)}` : "") +
+        memLine;
     }
     els.tooltip.style.left = `${Math.min(window.innerWidth - 380, e.clientX + 14)}px`;
     els.tooltip.style.top = `${Math.min(window.innerHeight - 140, e.clientY + 14)}px`;
@@ -3991,8 +4560,8 @@
     } else {
       state.selectedSpan = { type: "php", nodeId: hit.node.id };
     }
-    focusSelectedOrRange();
     renderSpanInspector();
+    focusSelectedOrRange();
   });
 
   // ---- Minimap Mouse Drag (Pan / Resize / Brush) ----
@@ -4099,7 +4668,9 @@
       const bounds = els.minimap.getBoundingClientRect();
       const plotW = Math.max(1, bounds.width - FLAME_PAD_X * 2);
       const total = activeTotalDurNs();
-      const minSpan = Math.min(total, 1_000);
+      const minSpan = isMemoryFlameMetric(effectiveFlameMetric())
+        ? Math.min(total, 1)
+        : Math.min(total, 1_000);
       const mx = e.clientX - bounds.left;
       const curNs = clamp((mx - FLAME_PAD_X) / plotW, 0, 1) * total;
 
