@@ -47,7 +47,8 @@ bool serialize_trace(const TraceHeader& header_in,
                      std::span<const Event> events,
                      std::vector<uint8_t>& out,
                      std::span<const QueryRecord> queries,
-                     std::span<const HttpRecord> http_requests) noexcept {
+                     std::span<const HttpRecord> http_requests,
+                     std::span<const int64_t> memory_samples) noexcept {
     try {
         const size_t method_len = std::min(method.size(), kMaxStringLen);
         const size_t uri_len = std::min(uri.size(), kMaxStringLen);
@@ -59,10 +60,22 @@ bool serialize_trace(const TraceHeader& header_in,
             http_requests.size() > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
+        if (!memory_samples.empty() && memory_samples.size() != events.size()) {
+            return false;
+        }
+
+        const bool has_memory = !memory_samples.empty();
 
         TraceHeader header = header_in;
         std::memcpy(header.magic, kTraceMagic, sizeof(kTraceMagic));
         header.version = kTraceFormatVersion;
+        if (has_memory) {
+            header.flags = static_cast<uint8_t>(header.flags |
+                                                static_cast<uint8_t>(TraceFlags::HasMemory));
+        } else {
+            header.flags = static_cast<uint8_t>(
+                header.flags & static_cast<uint8_t>(~static_cast<uint8_t>(TraceFlags::HasMemory)));
+        }
         header.symbol_count = static_cast<uint32_t>(sym_list.size());
         header.event_count = static_cast<uint32_t>(events.size());
         header.method_len = static_cast<uint16_t>(method_len);
@@ -90,6 +103,9 @@ bool serialize_trace(const TraceHeader& header_in,
             total_size += std::min(h.path.size(), kMaxStringLen);
             total_size += std::min(h.origin_file.size(), kMaxStringLen);
             total_size += std::min(h.origin_func.size(), kMaxStringLen);
+        }
+        if (has_memory) {
+            total_size += memory_samples.size() * sizeof(int64_t);
         }
 
         out.clear();
@@ -180,6 +196,10 @@ bool serialize_trace(const TraceHeader& header_in,
             append_bytes(out, h.origin_func.data(), func_len);
         }
 
+        if (has_memory) {
+            append_bytes(out, memory_samples.data(), memory_samples.size() * sizeof(int64_t));
+        }
+
         return true;
     } catch (...) {
         out.clear();
@@ -201,6 +221,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         }
         if (header.version != kTraceFormatVersionV1 &&
             header.version != kTraceFormatVersionV2 &&
+            header.version != kTraceFormatVersionV3 &&
             header.version != kTraceFormatVersion) {
             return false;
         }
@@ -311,7 +332,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         }
 
         std::vector<HttpRecord> http_requests;
-        if (header.version >= kTraceFormatVersion) {
+        if (header.version >= kTraceFormatVersionV3) {
             if (bytes.size() - pos < sizeof(uint32_t)) {
                 return false;
             }
@@ -371,6 +392,23 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
             }
         }
 
+        std::vector<int64_t> memory_samples;
+        if (header.version >= kTraceFormatVersion &&
+            (header.flags & static_cast<uint8_t>(TraceFlags::HasMemory)) != 0) {
+            const size_t mem_bytes = static_cast<size_t>(header.event_count) * sizeof(int64_t);
+            if (header.event_count != 0 && mem_bytes / sizeof(int64_t) != header.event_count) {
+                return false;
+            }
+            if (bytes.size() - pos < mem_bytes) {
+                return false;
+            }
+            memory_samples.resize(header.event_count);
+            if (mem_bytes > 0) {
+                std::memcpy(memory_samples.data(), bytes.data() + pos, mem_bytes);
+                pos += mem_bytes;
+            }
+        }
+
         if (pos != bytes.size()) {
             return false;
         }
@@ -382,6 +420,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         out.events = std::move(events);
         out.queries = std::move(queries);
         out.http_requests = std::move(http_requests);
+        out.memory_samples = std::move(memory_samples);
         return true;
     } catch (...) {
         return false;
@@ -395,13 +434,22 @@ bool write_trace_file(std::string_view path,
                       const SymbolTable& symbols,
                       std::span<const Event> events,
                       std::span<const QueryRecord> queries,
-                      std::span<const HttpRecord> http_requests) noexcept {
+                      std::span<const HttpRecord> http_requests,
+                      std::span<const int64_t> memory_samples) noexcept {
     if (path.empty()) {
         return false;
     }
 
     std::vector<uint8_t> payload;
-    if (!serialize_trace(header, method, uri, symbols, events, payload, queries, http_requests)) {
+    if (!serialize_trace(header,
+                         method,
+                         uri,
+                         symbols,
+                         events,
+                         payload,
+                         queries,
+                         http_requests,
+                         memory_samples)) {
         return false;
     }
 

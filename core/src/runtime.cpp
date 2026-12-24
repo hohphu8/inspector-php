@@ -12,15 +12,17 @@
 
 namespace inspector {
 
-bool Runtime::init(uint32_t buffer_capacity) noexcept {
-    if (!buffer_.allocate(buffer_capacity)) {
+bool Runtime::init(uint32_t buffer_capacity, bool memory_enabled) noexcept {
+    if (!buffer_.allocate(buffer_capacity, memory_enabled)) {
         initialized_ = false;
+        memory_enabled_ = false;
         return false;
     }
 
     if (!symbols_.reserve()) {
-        (void)buffer_.allocate(0);
+        (void)buffer_.allocate(0, false);
         initialized_ = false;
+        memory_enabled_ = false;
         return false;
     }
 
@@ -58,12 +60,13 @@ bool Runtime::init(uint32_t buffer_capacity) noexcept {
     current_mode_ = Mode::AlwaysOn;
     request_active_ = false;
     trace_incomplete_ = false;
+    memory_enabled_ = memory_enabled;
     initialized_ = true;
     return true;
 }
 
 void Runtime::shutdown() noexcept {
-    (void)buffer_.allocate(0);
+    (void)buffer_.allocate(0, false);
     symbols_.reset();
     fiber_stacks_.clear();
     fiber_stacks_.shrink_to_fit();
@@ -85,10 +88,27 @@ void Runtime::shutdown() noexcept {
     last_trace_path_.clear();
     request_active_ = false;
     trace_incomplete_ = false;
+    memory_enabled_ = false;
     initialized_ = false;
 }
 
-void Runtime::on_request_begin(bool enabled, Mode mode) noexcept {
+bool Runtime::set_memory_enabled(bool enabled) noexcept {
+    if (!initialized_) {
+        memory_enabled_ = false;
+        return false;
+    }
+    if (enabled == memory_enabled_) {
+        return true;
+    }
+    if (!buffer_.set_memory_enabled(enabled)) {
+        memory_enabled_ = false;
+        return false;
+    }
+    memory_enabled_ = enabled && (buffer_.capacity() == 0 || buffer_.has_memory());
+    return true;
+}
+
+void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_bytes) noexcept {
     if (!initialized_) {
         return;
     }
@@ -139,13 +159,18 @@ void Runtime::on_request_begin(bool enabled, Mode mode) noexcept {
     request_start_ns_ = monotonic_now_ns();
     ++request_count_;
 
-    buffer_.push(Event{
+    const Event begin_ev{
         .timestamp_ns = 0,
         .symbol_id = 0,
         .depth = 0,
         .type = EventType::RequestBegin,
         .flags = static_cast<uint8_t>(EventFlags::None),
-    });
+    };
+    if (memory_enabled_) {
+        buffer_.push_with_memory(begin_ev, start_memory_bytes);
+    } else {
+        buffer_.push(begin_ev);
+    }
 }
 
 void Runtime::on_request_end(const RequestMeta& meta) noexcept {
@@ -162,13 +187,18 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         end_flags |= static_cast<uint8_t>(EventFlags::Truncated);
     }
 
-    buffer_.push(Event{
+    const Event end_ev{
         .timestamp_ns = elapsed,
         .symbol_id = 0,
         .depth = 0,
         .type = EventType::RequestEnd,
         .flags = end_flags,
-    });
+    };
+    if (memory_enabled_) {
+        buffer_.push_with_memory(end_ev, meta.end_memory_bytes);
+    } else {
+        buffer_.push(end_ev);
+    }
 
     const bool truncated = buffer_.truncated();
     const bool has_file_sink = !meta.trace_dir.empty();
@@ -187,6 +217,10 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         }
         if (dropped_http_ > 0) {
             hdr_flags |= static_cast<uint8_t>(TraceFlags::HttpTruncated);
+        }
+        const auto mem_view = buffer_.memory_view();
+        if (!mem_view.empty()) {
+            hdr_flags |= static_cast<uint8_t>(TraceFlags::HasMemory);
         }
 
         TraceHeader header{};
@@ -217,7 +251,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                      symbols_,
                                      buffer_.view(),
                                      queries_,
-                                     http_requests_)) {
+                                     http_requests_,
+                                     mem_view)) {
                     last_trace_path_ = std::move(path);
                 }
             } catch (...) {
@@ -234,7 +269,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                        buffer_.view(),
                                        meta.socket_timeout_ms,
                                        queries_,
-                                       http_requests_)) {
+                                       http_requests_,
+                                       mem_view)) {
                 ++socket_sent_count_;
             } else {
                 ++socket_failed_count_;
@@ -732,7 +768,7 @@ Runtime::FiberStack* Runtime::find_or_create_fiber(uintptr_t ctx) noexcept {
     }
 }
 
-void Runtime::on_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx) noexcept {
+void Runtime::on_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx, int64_t memory_bytes) noexcept {
     if (!is_func_tracing_active() || fiber_stacks_.empty()) {
         return;
     }
@@ -755,13 +791,18 @@ void Runtime::on_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx) noexcept {
     const uint64_t now = monotonic_now_ns();
     const uint64_t elapsed = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
 
-    buffer_.push(Event{
+    const Event sw_ev{
         .timestamp_ns = elapsed,
         .symbol_id = target->fiber_id,
         .depth = clamped_depth,
         .type = EventType::FiberSwitch,
         .flags = static_cast<uint8_t>(EventFlags::None),
-    });
+    };
+    if (memory_enabled_) {
+        buffer_.push_with_memory(sw_ev, memory_bytes);
+    } else {
+        buffer_.push(sw_ev);
+    }
 }
 
 void Runtime::on_fiber_destroy(uintptr_t ctx) noexcept {
@@ -779,7 +820,10 @@ void Runtime::on_fiber_destroy(uintptr_t ctx) noexcept {
     }
 }
 
-void Runtime::on_func_begin(uintptr_t frame_ptr, uint32_t symbol_id, uint8_t flags) noexcept {
+void Runtime::on_func_begin(uintptr_t frame_ptr,
+                            uint32_t symbol_id,
+                            uint8_t flags,
+                            int64_t memory_bytes) noexcept {
     if (!is_func_tracing_active() || fiber_stacks_.empty()) {
         return;
     }
@@ -800,16 +844,23 @@ void Runtime::on_func_begin(uintptr_t frame_ptr, uint32_t symbol_id, uint8_t fla
     const uint64_t now = monotonic_now_ns();
     const uint64_t elapsed = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
 
-    buffer_.push(Event{
+    const Event ev{
         .timestamp_ns = elapsed,
         .symbol_id = symbol_id,
         .depth = clamped_depth,
         .type = EventType::FuncBegin,
         .flags = flags,
-    });
+    };
+    if (memory_enabled_) {
+        buffer_.push_with_memory(ev, memory_bytes);
+    } else {
+        buffer_.push(ev);
+    }
 }
 
-void Runtime::on_func_end(uintptr_t frame_ptr, uint8_t extra_flags) noexcept {
+void Runtime::on_func_end(uintptr_t frame_ptr,
+                          uint8_t extra_flags,
+                          int64_t memory_bytes) noexcept {
     if (!is_func_tracing_active() || fiber_stacks_.empty()) {
         return;
     }
@@ -834,13 +885,18 @@ void Runtime::on_func_end(uintptr_t frame_ptr, uint8_t extra_flags) noexcept {
     const uint64_t now = monotonic_now_ns();
     const uint64_t elapsed = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
 
-    buffer_.push(Event{
+    const Event ev{
         .timestamp_ns = elapsed,
         .symbol_id = frame.symbol_id,
         .depth = clamped_depth,
         .type = EventType::FuncEnd,
         .flags = static_cast<uint8_t>(frame.flags | extra_flags),
-    });
+    };
+    if (memory_enabled_) {
+        buffer_.push_with_memory(ev, memory_bytes);
+    } else {
+        buffer_.push(ev);
+    }
 }
 
 RuntimeStats Runtime::stats() const noexcept {
@@ -854,6 +910,7 @@ RuntimeStats Runtime::stats() const noexcept {
         .dropped_queries = dropped_queries_,
         .http_count = static_cast<uint64_t>(http_requests_.size()),
         .dropped_http = dropped_http_,
+        .memory_sample_count = static_cast<uint64_t>(buffer_.memory_view().size()),
         .socket_sent_count = socket_sent_count_,
         .socket_failed_count = socket_failed_count_,
         .buffer_capacity = static_cast<uint32_t>(buffer_.capacity()),
@@ -862,6 +919,7 @@ RuntimeStats Runtime::stats() const noexcept {
         .active = request_active_,
         .incomplete = trace_incomplete_ || (buffer_.dropped() > 0) || (dropped_queries_ > 0) ||
                       (dropped_http_ > 0),
+        .memory_enabled = memory_enabled_,
         .mode = current_mode_,
     };
 }

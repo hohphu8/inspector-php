@@ -27,6 +27,7 @@ struct RequestMeta {
     std::string_view trace_dir;
     std::string_view socket_path;
     uint64_t peak_memory_bytes = 0;
+    int64_t end_memory_bytes = 0;
     int socket_timeout_ms = 10;
 };
 
@@ -40,6 +41,7 @@ struct RuntimeStats {
     uint64_t dropped_queries = 0;
     uint64_t http_count = 0;
     uint64_t dropped_http = 0;
+    uint64_t memory_sample_count = 0;
     uint64_t socket_sent_count = 0;
     uint64_t socket_failed_count = 0;
     uint32_t buffer_capacity = 0;
@@ -47,6 +49,7 @@ struct RuntimeStats {
     uint32_t pid = 0;
     bool active = false;
     bool incomplete = false;
+    bool memory_enabled = false;
     Mode mode = Mode::AlwaysOn;
 };
 
@@ -82,10 +85,11 @@ public:
 
     Runtime() noexcept = default;
 
-    bool init(uint32_t buffer_capacity) noexcept;
+    bool init(uint32_t buffer_capacity, bool memory_enabled = false) noexcept;
     void shutdown() noexcept;
 
-    void on_request_begin(bool enabled, Mode mode) noexcept;
+    bool set_memory_enabled(bool enabled) noexcept;
+    void on_request_begin(bool enabled, Mode mode, int64_t start_memory_bytes = 0) noexcept;
     void on_request_end(const RequestMeta& meta = {}) noexcept;
 
     [[nodiscard]] uint32_t lookup_symbol(uintptr_t key) const noexcept {
@@ -101,9 +105,16 @@ public:
         return symbols_.intern(key, class_name, func_name, filename, line, flags);
     }
 
-    void on_func_begin(uintptr_t frame_ptr, uint32_t symbol_id, uint8_t flags) noexcept;
-    void on_func_end(uintptr_t frame_ptr, uint8_t extra_flags) noexcept;
-    void on_fiber_switch(uintptr_t from_ctx, uintptr_t to_ctx) noexcept;
+    void on_func_begin(uintptr_t frame_ptr,
+                       uint32_t symbol_id,
+                       uint8_t flags,
+                       int64_t memory_bytes = 0) noexcept;
+    void on_func_end(uintptr_t frame_ptr,
+                     uint8_t extra_flags,
+                     int64_t memory_bytes = 0) noexcept;
+    void on_fiber_switch(uintptr_t from_ctx,
+                         uintptr_t to_ctx,
+                         int64_t memory_bytes = 0) noexcept;
     void on_fiber_destroy(uintptr_t ctx) noexcept;
     void mark_incomplete() noexcept;
 
@@ -147,6 +158,7 @@ public:
     }
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+    [[nodiscard]] bool is_memory_enabled() const noexcept { return memory_enabled_; }
     [[nodiscard]] bool is_request_active() const noexcept { return request_active_; }
     [[nodiscard]] bool is_func_tracing_active() const noexcept {
         return request_active_ && !trace_incomplete_;
@@ -247,6 +259,7 @@ private:
     uint32_t pid_ = 0;
     Mode current_mode_ = Mode::AlwaysOn;
     bool initialized_ = false;
+    bool memory_enabled_ = false;
     bool request_active_ = false;
     bool trace_incomplete_ = false;
 };

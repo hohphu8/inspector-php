@@ -35,6 +35,14 @@ struct FunctionDiffRow {
     uint64_t target_self_ns = 0;
     int64_t delta_self_ns = 0;
 
+    bool has_memory = false;
+    int64_t base_net_memory_bytes = 0;
+    int64_t target_net_memory_bytes = 0;
+    int64_t delta_net_memory_bytes = 0;
+    int64_t base_self_memory_bytes = 0;
+    int64_t target_self_memory_bytes = 0;
+    int64_t delta_self_memory_bytes = 0;
+
     bool base_incomplete = false;
     bool target_incomplete = false;
     DiffStatus status = DiffStatus::Unchanged;
@@ -98,12 +106,21 @@ struct CompareResult {
     bool target_queries_truncated = false;
     bool base_http_truncated = false;
     bool target_http_truncated = false;
+    bool base_has_memory = false;
+    bool target_has_memory = false;
+    bool memory_comparable = false;
+    bool base_has_total_net_memory = false;
+    bool target_has_total_net_memory = false;
+    bool total_net_memory_comparable = false;
     bool mode_mismatch = false;
     uint8_t base_mode = 0;
     uint8_t target_mode = 0;
 
     int64_t delta_duration_ns = 0;
     int64_t delta_peak_memory_bytes = 0;
+    int64_t base_net_memory_bytes = 0;
+    int64_t target_net_memory_bytes = 0;
+    int64_t delta_net_memory_bytes = 0;
     int64_t delta_total_calls = 0;
     int64_t delta_total_queries = 0;
     int64_t delta_total_query_ns = 0;

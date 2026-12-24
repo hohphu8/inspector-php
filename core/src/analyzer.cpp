@@ -9,9 +9,30 @@ namespace {
 
 struct FiberAnalysisState {
     uint64_t active_clock_ns = 0;
+    int64_t active_mem_delta = 0;
     std::vector<uint32_t> open_nodes;
     std::unordered_map<uint32_t, uint32_t> active_symbol_depth;
 };
+
+int64_t sat_add_i64(int64_t a, int64_t b) noexcept {
+    if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    if (b < 0 && a < std::numeric_limits<int64_t>::min() - b) {
+        return std::numeric_limits<int64_t>::min();
+    }
+    return a + b;
+}
+
+int64_t sat_sub_i64(int64_t a, int64_t b) noexcept {
+    if (b < 0 && a > std::numeric_limits<int64_t>::max() + b) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    if (b > 0 && a < std::numeric_limits<int64_t>::min() + b) {
+        return std::numeric_limits<int64_t>::min();
+    }
+    return a - b;
+}
 
 }  // namespace
 
@@ -27,8 +48,11 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         (trace.header.flags & static_cast<uint8_t>(TraceFlags::QueriesTruncated)) != 0;
     const bool http_truncated =
         (trace.header.flags & static_cast<uint8_t>(TraceFlags::HttpTruncated)) != 0;
+    const bool has_memory =
+        !trace.memory_samples.empty() && trace.memory_samples.size() == trace.events.size();
     result.queries_truncated = queries_truncated;
     result.http_truncated = http_truncated;
+    result.has_memory = has_memory;
     result.incomplete =
         header_truncated || header_incomplete || queries_truncated || http_truncated;
 
@@ -38,6 +62,8 @@ AnalysisResult analyze_trace(const TraceData& trace) {
     uint64_t last_ts = 0;
     uint64_t last_observed_ts = 0;
     uint64_t request_end_ts = trace.header.duration_ns;
+    int64_t last_switch_mem = has_memory ? trace.memory_samples[0] : 0;
+    int64_t last_observed_mem = last_switch_mem;
 
     auto current_fiber_active_ns = [&](uint32_t fiber_id, uint64_t ts) -> uint64_t {
         if (fiber_id == active_fiber && ts >= last_switch_ts) {
@@ -46,9 +72,19 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         return fibers[fiber_id].active_clock_ns;
     };
 
+    auto current_fiber_active_mem = [&](uint32_t fiber_id, int64_t mem_now) -> int64_t {
+        if (fiber_id == active_fiber) {
+            return sat_add_i64(fibers[fiber_id].active_mem_delta,
+                               sat_sub_i64(mem_now, last_switch_mem));
+        }
+        return fibers[fiber_id].active_mem_delta;
+    };
+
     result.nodes.reserve(trace.events.size() / 2);
 
-    for (const Event& ev : trace.events) {
+    for (size_t i = 0; i < trace.events.size(); ++i) {
+        const Event& ev = trace.events[i];
+        const int64_t mem_now = has_memory ? trace.memory_samples[i] : 0;
         const uint64_t ts = std::max(ev.timestamp_ns, last_ts);
         last_ts = ts;
         if (ts > request_end_ts) {
@@ -56,12 +92,21 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         }
         if (ev.type != EventType::RequestEnd) {
             last_observed_ts = ts;
+            if (has_memory) {
+                last_observed_mem = mem_now;
+            }
         }
 
         switch (ev.type) {
             case EventType::FiberSwitch: {
                 if (ts >= last_switch_ts) {
                     fibers[active_fiber].active_clock_ns += (ts - last_switch_ts);
+                }
+                if (has_memory) {
+                    fibers[active_fiber].active_mem_delta = sat_add_i64(
+                        fibers[active_fiber].active_mem_delta,
+                        sat_sub_i64(mem_now, last_switch_mem));
+                    last_switch_mem = mem_now;
                 }
                 active_fiber = ev.symbol_id;
                 if (active_fiber >= fibers.size()) {
@@ -92,6 +137,9 @@ AnalysisResult analyze_trace(const TraceData& trace) {
                 node.recursive = is_recursive;
                 node.start_ns = ts;
                 node.start_active_ns = current_fiber_active_ns(active_fiber, ts);
+                if (has_memory) {
+                    node.start_active_mem = current_fiber_active_mem(active_fiber, mem_now);
+                }
 
                 result.nodes.push_back(std::move(node));
                 if (parent_id == kNoParent) {
@@ -138,6 +186,10 @@ AnalysisResult analyze_trace(const TraceData& trace) {
                     node.active_ns = node.wall_ns;
                 }
                 node.suspended_ns = node.wall_ns - node.active_ns;
+                if (has_memory) {
+                    const int64_t end_active_mem = current_fiber_active_mem(active_fiber, mem_now);
+                    node.net_memory_bytes = sat_sub_i64(end_active_mem, node.start_active_mem);
+                }
                 node.flags = static_cast<uint8_t>(node.flags | ev.flags);
                 break;
             }
@@ -154,12 +206,27 @@ AnalysisResult analyze_trace(const TraceData& trace) {
     result.last_observed_ns = last_observed_ts;
     result.unobserved_tail_ns =
         (request_end_ts > last_observed_ts) ? (request_end_ts - last_observed_ts) : 0;
+    const bool has_request_bounds =
+        has_memory && !trace.events.empty() &&
+        trace.events.front().type == EventType::RequestBegin &&
+        trace.events.back().type == EventType::RequestEnd;
+    result.has_total_net_memory = has_request_bounds;
+    if (has_request_bounds) {
+        result.total_net_memory_bytes =
+            sat_sub_i64(trace.memory_samples.back(), trace.memory_samples.front());
+    }
 
-    // Close unclosed frames at the last observed event timestamp rather than
-    // request_end_ts so unobserved time after truncation never inflates self time.
+    // Close unclosed frames at the last observed event timestamp/memory rather than
+    // request_end_ts so unobserved time/allocations after truncation never inflate self metrics.
     if (last_observed_ts >= last_switch_ts) {
         fibers[active_fiber].active_clock_ns += (last_observed_ts - last_switch_ts);
         last_switch_ts = last_observed_ts;
+    }
+    if (has_memory) {
+        fibers[active_fiber].active_mem_delta = sat_add_i64(
+            fibers[active_fiber].active_mem_delta,
+            sat_sub_i64(last_observed_mem, last_switch_mem));
+        last_switch_mem = last_observed_mem;
     }
 
     for (size_t fid = 0; fid < fibers.size(); ++fid) {
@@ -181,6 +248,9 @@ AnalysisResult analyze_trace(const TraceData& trace) {
             }
             node.suspended_ns = node.wall_ns - node.active_ns;
             node.unobserved_ns = (request_end_ts > close_ts) ? (request_end_ts - close_ts) : 0;
+            if (has_memory) {
+                node.net_memory_bytes = sat_sub_i64(fstate.active_mem_delta, node.start_active_mem);
+            }
 
             ++result.unclosed_frames;
             result.balanced = false;
@@ -188,20 +258,28 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         }
     }
 
-    // Compute observed self time (from observed active_ns) and aggregate per-symbol metrics.
+    // Compute observed self time/memory (from observed active metrics) and aggregate per-symbol.
     std::unordered_map<uint32_t, FunctionSummary> by_symbol;
     by_symbol.reserve(trace.symbols.size());
 
     for (CallNode& node : result.nodes) {
         uint64_t children_active_ns = 0;
+        int64_t children_net_mem = 0;
         for (const uint32_t child_id : node.children) {
             children_active_ns += result.nodes[child_id].active_ns;
+            if (has_memory) {
+                children_net_mem = sat_add_i64(children_net_mem, result.nodes[child_id].net_memory_bytes);
+            }
         }
         node.observed_self_ns =
             (node.active_ns >= children_active_ns) ? (node.active_ns - children_active_ns) : 0;
+        if (has_memory) {
+            node.self_memory_bytes = sat_sub_i64(node.net_memory_bytes, children_net_mem);
+        }
 
         FunctionSummary& summary = by_symbol[node.symbol_id];
         summary.symbol_id = node.symbol_id;
+        summary.has_memory = has_memory;
         ++summary.call_count;
         if (node.recursive) {
             ++summary.recursive_calls;
@@ -211,6 +289,10 @@ AnalysisResult analyze_trace(const TraceData& trace) {
             summary.active_ns += node.active_ns;
             summary.suspended_ns += node.suspended_ns;
             summary.unobserved_ns += node.unobserved_ns;
+            if (has_memory) {
+                summary.net_memory_bytes =
+                    sat_add_i64(summary.net_memory_bytes, node.net_memory_bytes);
+            }
         }
         if ((node.flags & static_cast<uint8_t>(EventFlags::Unwound)) != 0) {
             ++summary.unwound_calls;
@@ -222,6 +304,21 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         summary.observed_self_ns += node.observed_self_ns;
         if (node.wall_ns > summary.max_wall_ns) {
             summary.max_wall_ns = node.wall_ns;
+        }
+        if (has_memory) {
+            summary.self_memory_bytes =
+                sat_add_i64(summary.self_memory_bytes, node.self_memory_bytes);
+            if (summary.call_count == 1) {
+                summary.max_net_memory_bytes = node.net_memory_bytes;
+                summary.min_net_memory_bytes = node.net_memory_bytes;
+            } else {
+                if (node.net_memory_bytes > summary.max_net_memory_bytes) {
+                    summary.max_net_memory_bytes = node.net_memory_bytes;
+                }
+                if (node.net_memory_bytes < summary.min_net_memory_bytes) {
+                    summary.min_net_memory_bytes = node.net_memory_bytes;
+                }
+            }
         }
     }
 

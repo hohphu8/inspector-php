@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "inspector/analyzer.hpp"
@@ -1554,7 +1555,7 @@ void test_http_sanitize_analyze_v3_and_compare() {
 
         inspector::TraceData decoded;
         CHECK(inspector::deserialize_trace(bytes, decoded));
-        CHECK(decoded.header.version == 3);
+        CHECK(decoded.header.version == inspector::kTraceFormatVersion);
         CHECK(decoded.http_requests.size() == 4);
         CHECK(decoded.http_requests[0].dns_ns == 1'000'000ULL);
         CHECK(decoded.http_requests[0].ttfb_ns == 10'000'000ULL);
@@ -1812,6 +1813,484 @@ void test_http_sanitize_analyze_v3_and_compare() {
     }
 }
 
+void test_memory_side_buffer_capture() {
+    static_assert(sizeof(inspector::Event) == 16);
+
+    // 1. Memory disabled (default): zero side-buffer allocation and empty memory_view.
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(16, false));
+        CHECK(!rt.is_memory_enabled());
+        CHECK(!rt.buffer().has_memory());
+
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn, 100'000);
+        const uint32_t s1 = rt.intern_symbol(0x101, "App", "work", "/app/a.php", 1, 0);
+        rt.on_func_begin(0xA1, s1, 0, 120'000);
+        rt.on_func_end(0xA1, 0, 180'000);
+        inspector::RequestMeta meta{};
+        meta.end_memory_bytes = 200'000;
+        rt.on_request_end(meta);
+
+        const auto st = rt.stats();
+        CHECK(!st.memory_enabled);
+        CHECK(st.event_count == 4);
+        CHECK(st.memory_sample_count == 0);
+        CHECK(rt.buffer().memory_view().empty());
+        rt.shutdown();
+    }
+
+    // 2. Memory enabled: 1:1 aligned int64_t samples across RequestBegin, FuncBegin/End,
+    //    FiberSwitch, and RequestEnd; truncation drops both event and memory sample together.
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(6, true));
+        CHECK(rt.is_memory_enabled());
+        CHECK(rt.buffer().has_memory());
+
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn, 500'000);
+        const uint32_t s1 = rt.intern_symbol(0x201, "App", "outer", "/app/m.php", 10, 0);
+        const uint32_t s2 = rt.intern_symbol(0x202, "App", "inner", "/app/m.php", 20, 0);
+
+        rt.on_func_begin(0xB1, s1, 0, 510'000);
+        rt.on_fiber_switch(0xF0, 0xF1, 520'000);
+        rt.on_func_begin(0xB2, s2, 0, 620'000);
+        rt.on_func_end(0xB2, 0, 580'000);
+        rt.on_fiber_switch(0xF1, 0xF0, 580'000);
+        // Exceeds capacity 6 -> dropped cleanly without diverging memory_view size.
+        rt.on_func_end(0xB1, 0, 550'000);
+        inspector::RequestMeta meta{};
+        meta.end_memory_bytes = 540'000;
+        rt.on_request_end(meta);
+
+        const auto st = rt.stats();
+        CHECK(st.memory_enabled);
+        CHECK(st.event_count == 6);
+        CHECK(st.memory_sample_count == 6);
+        CHECK(st.dropped_count == 2);
+        CHECK(st.incomplete);
+
+        const auto evs = rt.buffer().view();
+        const auto mem = rt.buffer().memory_view();
+        CHECK(evs.size() == 6);
+        CHECK(mem.size() == 6);
+        CHECK(mem[0] == 500'000);
+        CHECK(mem[1] == 510'000);
+        CHECK(mem[2] == 520'000);
+        CHECK(mem[3] == 620'000);
+        CHECK(mem[4] == 580'000);
+        CHECK(mem[5] == 580'000);
+        rt.shutdown();
+    }
+}
+
+void test_trace_v4_memory_codec_and_compat() {
+    inspector::Runtime rt;
+    CHECK(rt.init(32, true));
+    rt.on_request_begin(true, inspector::Mode::AlwaysOn, 1'000'000);
+    const uint32_t s1 = rt.intern_symbol(0x501, "App", "big", "/app/big.php", 12, 0);
+    rt.on_func_begin(0xE1, s1, 0, 1'010'000);
+    // Include a >8 GiB sample to verify full signed int64_t preservation.
+    rt.on_func_end(0xE1, 0, 10'000'000'000LL);
+    inspector::RequestMeta meta{};
+    meta.end_memory_bytes = 10'000'000'000LL;
+    rt.on_request_end(meta);
+
+    inspector::HttpRecord hr;
+    hr.start_ns = 100;
+    hr.duration_ns = 500;
+    hr.status_code = 200;
+    hr.method = "GET";
+    hr.host = "api.local";
+    hr.path = "/v1/ping";
+    std::vector<inspector::HttpRecord> http_reqs{hr};
+
+    inspector::TraceHeader hdr{};
+    hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+    hdr.pid = 4242;
+    hdr.duration_ns = 10'000;
+
+    // 1. Roundtrip v4 with HasMemory.
+    std::vector<uint8_t> bytes_mem;
+    CHECK(inspector::serialize_trace(hdr,
+                                     "GET",
+                                     "/mem",
+                                     rt.symbols(),
+                                     rt.buffer().view(),
+                                     bytes_mem,
+                                     {},
+                                     http_reqs,
+                                     rt.buffer().memory_view()));
+
+    inspector::TraceData decoded;
+    CHECK(inspector::deserialize_trace(bytes_mem, decoded));
+    CHECK(decoded.header.version == inspector::kTraceFormatVersion);
+    CHECK((decoded.header.flags & static_cast<uint8_t>(inspector::TraceFlags::HasMemory)) != 0);
+    CHECK(decoded.events.size() == 4);
+    CHECK(decoded.memory_samples.size() == 4);
+    CHECK(decoded.memory_samples[0] == 1'000'000);
+    CHECK(decoded.memory_samples[1] == 1'010'000);
+    CHECK(decoded.memory_samples[2] == 10'000'000'000LL);
+    CHECK(decoded.memory_samples[3] == 10'000'000'000LL);
+    CHECK(decoded.http_requests.size() == 1);
+
+    // 2. Reject mismatched memory_samples count in serialize_trace.
+    std::vector<int64_t> bad_samples{1, 2};
+    std::vector<uint8_t> bad_out;
+    CHECK(!inspector::serialize_trace(hdr,
+                                      "GET",
+                                      "/bad",
+                                      rt.symbols(),
+                                      rt.buffer().view(),
+                                      bad_out,
+                                      {},
+                                      http_reqs,
+                                      bad_samples));
+
+    // 3. Reject truncated memory section or trailing bytes in deserialize_trace.
+    {
+        auto trunc = bytes_mem;
+        trunc.resize(trunc.size() - 4);
+        inspector::TraceData tmp;
+        CHECK(!inspector::deserialize_trace(trunc, tmp));
+
+        auto extra = bytes_mem;
+        extra.push_back(0xAA);
+        CHECK(!inspector::deserialize_trace(extra, tmp));
+    }
+
+    // 4. Roundtrip v4 without memory clears HasMemory even if caller passed it in header_in.
+    {
+        inspector::TraceHeader hdr_flagged = hdr;
+        hdr_flagged.flags = static_cast<uint8_t>(inspector::TraceFlags::HasMemory);
+        std::vector<uint8_t> bytes_nomem;
+        CHECK(inspector::serialize_trace(hdr_flagged,
+                                         "GET",
+                                         "/nomem",
+                                         rt.symbols(),
+                                         rt.buffer().view(),
+                                         bytes_nomem,
+                                         {},
+                                         http_reqs));
+        inspector::TraceData dec_nomem;
+        CHECK(inspector::deserialize_trace(bytes_nomem, dec_nomem));
+        CHECK(dec_nomem.header.version == inspector::kTraceFormatVersion);
+        CHECK((dec_nomem.header.flags & static_cast<uint8_t>(inspector::TraceFlags::HasMemory)) == 0);
+        CHECK(dec_nomem.memory_samples.empty());
+        CHECK(dec_nomem.http_requests.size() == 1);
+
+        // 5. Backward-compatible v3 decode: patch version=3 (and set bit 4 to verify v3 ignores it).
+        auto bytes_v3 = bytes_nomem;
+        inspector::TraceHeader h3{};
+        std::memcpy(&h3, bytes_v3.data(), sizeof(h3));
+        h3.version = inspector::kTraceFormatVersionV3;
+        h3.flags = static_cast<uint8_t>(inspector::TraceFlags::HasMemory);
+        std::memcpy(bytes_v3.data(), &h3, sizeof(h3));
+        inspector::TraceData dec_v3;
+        CHECK(inspector::deserialize_trace(bytes_v3, dec_v3));
+        CHECK(dec_v3.header.version == inspector::kTraceFormatVersionV3);
+        CHECK(dec_v3.http_requests.size() == 1);
+        CHECK(dec_v3.memory_samples.empty());
+    }
+
+    rt.shutdown();
+}
+
+void test_memory_analyzer_and_compare() {
+    auto find_hs = [](const inspector::AnalysisResult& an,
+                      uint32_t sym_id) -> const inspector::FunctionSummary* {
+        for (const auto& hs : an.hotspots) {
+            if (hs.symbol_id == sym_id) {
+                return &hs;
+            }
+        }
+        return nullptr;
+    };
+
+    // 1. Nested calls, alloc-in-A / free-in-B, exception unwind, and generator suspend/resume.
+    {
+        inspector::TraceData tr;
+        tr.header.version = inspector::kTraceFormatVersion;
+        tr.header.flags = static_cast<uint8_t>(inspector::TraceFlags::HasMemory);
+        tr.header.duration_ns = 10'000;
+        tr.symbols = {
+            inspector::Symbol{1, 1, 0, "parent", "/app/m.php"},
+            inspector::Symbol{2, 2, 0, "allocA", "/app/m.php"},
+            inspector::Symbol{3, 3, 0, "freeB", "/app/m.php"},
+            inspector::Symbol{4, 4, 0, "unwoundFn", "/app/m.php"},
+            inspector::Symbol{5, 5, 0, "genStep", "/app/m.php"},
+        };
+        auto add = [&](uint64_t ts, uint32_t sym, uint16_t depth, inspector::EventType type,
+                       uint8_t flags, int64_t mem) {
+            tr.events.push_back(inspector::Event{ts, sym, depth, type, flags});
+            tr.memory_samples.push_back(mem);
+        };
+
+        add(0, 0, 0, inspector::EventType::RequestBegin, 0, 1000);
+        add(100, 1, 0, inspector::EventType::FuncBegin, 0, 1000);
+        // allocA retains +1000
+        add(200, 2, 1, inspector::EventType::FuncBegin, 0, 1100);
+        add(300, 2, 1, inspector::EventType::FuncEnd, 0, 2100);
+        // freeB releases -1000
+        add(400, 3, 1, inspector::EventType::FuncBegin, 0, 2100);
+        add(500, 3, 1, inspector::EventType::FuncEnd, 0, 1100);
+        // unwoundFn allocates +500 then throws (Unwound)
+        add(600, 4, 1, inspector::EventType::FuncBegin, 0, 1100);
+        add(700, 4, 1, inspector::EventType::FuncEnd,
+            static_cast<uint8_t>(inspector::EventFlags::Unwound), 1600);
+        // Generator step 1: +200
+        add(800, 5, 1, inspector::EventType::FuncBegin, 0, 1600);
+        add(900, 5, 1, inspector::EventType::FuncEnd, 0, 1800);
+        // Caller allocates +4096 between generator yields (must NOT be attributed to genStep!)
+        // Generator step 2: +300
+        add(1000, 5, 1, inspector::EventType::FuncBegin, 0, 5896);
+        add(1100, 5, 1, inspector::EventType::FuncEnd, 0, 6196);
+        // parent ends at 6296 (+100 self after genStep + 100 before allocA + 4096 between yields = +4296 self)
+        add(1200, 1, 0, inspector::EventType::FuncEnd, 0, 6296);
+        add(1300, 0, 0, inspector::EventType::RequestEnd, 0, 6296);
+
+        const auto an = inspector::analyze_trace(tr);
+        CHECK(an.has_memory);
+        CHECK(an.balanced);
+        CHECK(an.total_net_memory_bytes == 5296);
+
+        const auto* hs_parent = find_hs(an, 1);
+        const auto* hs_allocA = find_hs(an, 2);
+        const auto* hs_freeB = find_hs(an, 3);
+        const auto* hs_unwound = find_hs(an, 4);
+        const auto* hs_gen = find_hs(an, 5);
+        CHECK(hs_parent && hs_allocA && hs_freeB && hs_unwound && hs_gen);
+
+        CHECK(hs_allocA->net_memory_bytes == 1000);
+        CHECK(hs_allocA->self_memory_bytes == 1000);
+        CHECK(hs_freeB->net_memory_bytes == -1000);
+        CHECK(hs_freeB->self_memory_bytes == -1000);
+        CHECK(hs_freeB->max_net_memory_bytes == -1000);
+        CHECK(hs_freeB->min_net_memory_bytes == -1000);
+        CHECK(hs_unwound->unwound_calls == 1);
+        CHECK(hs_unwound->net_memory_bytes == 500);
+        CHECK(hs_gen->call_count == 2);
+        CHECK(hs_gen->net_memory_bytes == 500);
+        CHECK(hs_gen->self_memory_bytes == 500);
+        CHECK(hs_gen->min_net_memory_bytes == 200);
+        CHECK(hs_gen->max_net_memory_bytes == 300);
+        CHECK(hs_parent->net_memory_bytes == 5296);
+        CHECK(hs_parent->self_memory_bytes == 4296);
+    }
+
+    // 2. Recursion: net_memory_bytes must NOT double-count recursive frames; self_memory_bytes sums all.
+    {
+        inspector::TraceData tr;
+        tr.header.version = inspector::kTraceFormatVersion;
+        tr.header.flags = static_cast<uint8_t>(inspector::TraceFlags::HasMemory);
+        tr.header.duration_ns = 1000;
+        tr.symbols = {inspector::Symbol{1, 10, 0, "rec", "/app/r.php"}};
+        auto add = [&](uint64_t ts, uint32_t sym, uint16_t d, inspector::EventType t, int64_t m) {
+            tr.events.push_back(inspector::Event{ts, sym, d, t, 0});
+            tr.memory_samples.push_back(m);
+        };
+        add(0, 0, 0, inspector::EventType::RequestBegin, 1000);
+        add(10, 1, 0, inspector::EventType::FuncBegin, 1000);
+        add(20, 1, 1, inspector::EventType::FuncBegin, 1100);
+        add(30, 1, 2, inspector::EventType::FuncBegin, 1200);
+        add(40, 1, 2, inspector::EventType::FuncEnd, 1300);  // inner net=+100, self=+100
+        add(50, 1, 1, inspector::EventType::FuncEnd, 1300);  // mid   net=+200, self=+100
+        add(60, 1, 0, inspector::EventType::FuncEnd, 1300);  // outer net=+300, self=+100
+        add(70, 0, 0, inspector::EventType::RequestEnd, 1300);
+
+        const auto an = inspector::analyze_trace(tr);
+        const auto* hs = find_hs(an, 1);
+        CHECK(hs != nullptr);
+        CHECK(hs->call_count == 3);
+        CHECK(hs->recursive_calls == 2);
+        CHECK(hs->net_memory_bytes == 300);
+        CHECK(hs->self_memory_bytes == 300);
+        CHECK(hs->min_net_memory_bytes == 100);
+        CHECK(hs->max_net_memory_bytes == 300);
+    }
+
+    // 3. Fiber switch with +1 MiB allocation in main while Fiber is suspended -> Fiber net=0, self=0.
+    {
+        inspector::TraceData tr;
+        tr.header.version = inspector::kTraceFormatVersion;
+        tr.header.flags = static_cast<uint8_t>(inspector::TraceFlags::HasMemory);
+        tr.header.duration_ns = 10'000;
+        tr.symbols = {
+            inspector::Symbol{1, 10, 0, "mainDriver", "/app/f.php"},
+            inspector::Symbol{2, 20, 0, "fiberBody", "/app/f.php"},
+        };
+        auto add = [&](uint64_t ts, uint32_t sym, uint16_t d, inspector::EventType t, int64_t m) {
+            tr.events.push_back(inspector::Event{ts, sym, d, t, 0});
+            tr.memory_samples.push_back(m);
+        };
+        constexpr int64_t k1MiB = 1024LL * 1024LL;
+        add(0, 0, 0, inspector::EventType::RequestBegin, 500'000);
+        add(100, 1, 0, inspector::EventType::FuncBegin, 500'000);
+        add(200, 1, 0, inspector::EventType::FiberSwitch, 500'000);  // switch -> fiber 1
+        add(250, 2, 0, inspector::EventType::FuncBegin, 500'000);
+        // Fiber allocates +4096 then suspends
+        add(400, 0, 0, inspector::EventType::FiberSwitch, 504'096);  // switch -> main (fiber 0)
+        // Main allocates +1 MiB while fiber 1 is suspended
+        add(600, 1, 0, inspector::EventType::FiberSwitch, 504'096 + k1MiB);  // resume fiber 1
+        // Fiber frees its 4096 bytes and ends
+        add(700, 2, 0, inspector::EventType::FuncEnd, 500'000 + k1MiB);
+        add(750, 0, 0, inspector::EventType::FiberSwitch, 500'000 + k1MiB);  // back to main
+        add(900, 1, 0, inspector::EventType::FuncEnd, 500'000 + k1MiB);
+        add(1000, 0, 0, inspector::EventType::RequestEnd, 500'000 + k1MiB);
+
+        const auto an = inspector::analyze_trace(tr);
+        CHECK(an.has_memory);
+        CHECK(an.total_net_memory_bytes == k1MiB);
+        const auto* hs_main = find_hs(an, 1);
+        const auto* hs_fiber = find_hs(an, 2);
+        CHECK(hs_main != nullptr && hs_fiber != nullptr);
+        CHECK(hs_fiber->net_memory_bytes == 0);
+        CHECK(hs_fiber->self_memory_bytes == 0);
+        CHECK(hs_main->net_memory_bytes == k1MiB);
+        CHECK(hs_main->self_memory_bytes == k1MiB);
+    }
+
+    // 4. Truncation: unclosed frame closes at last_observed_mem, NOT at unobserved RequestEnd spike.
+    {
+        inspector::TraceData tr;
+        tr.header.version = inspector::kTraceFormatVersion;
+        tr.header.flags = static_cast<uint8_t>(inspector::TraceFlags::HasMemory) |
+                          static_cast<uint8_t>(inspector::TraceFlags::Truncated);
+        tr.header.dropped_events = 50;
+        tr.header.duration_ns = 100'000;
+        tr.symbols = {
+            inspector::Symbol{1, 10, 0, "outerUnclosed", "/app/t.php"},
+            inspector::Symbol{2, 20, 0, "innerDone", "/app/t.php"},
+        };
+        auto add = [&](uint64_t ts, uint32_t sym, uint16_t d, inspector::EventType t, int64_t m) {
+            tr.events.push_back(inspector::Event{ts, sym, d, t, 0});
+            tr.memory_samples.push_back(m);
+        };
+        add(0, 0, 0, inspector::EventType::RequestBegin, 10'000);
+        add(1000, 1, 0, inspector::EventType::FuncBegin, 10'000);
+        add(2000, 2, 1, inspector::EventType::FuncBegin, 10'500);
+        add(3000, 2, 1, inspector::EventType::FuncEnd, 11'500);
+        // Unobserved +50 MiB spike happens before RequestEnd while outerUnclosed is still open.
+        add(100'000, 0, 0, inspector::EventType::RequestEnd, 11'500 + 50LL * 1024 * 1024);
+
+        const auto an = inspector::analyze_trace(tr);
+        CHECK(an.has_memory);
+        CHECK(an.incomplete);
+        CHECK(an.unclosed_frames == 1);
+        const auto* hs_outer = find_hs(an, 1);
+        const auto* hs_inner = find_hs(an, 2);
+        CHECK(hs_outer != nullptr && hs_inner != nullptr);
+        CHECK(hs_outer->incomplete);
+        CHECK(hs_outer->net_memory_bytes == 1'500);
+        CHECK(hs_outer->self_memory_bytes == 500);
+        CHECK(hs_inner->net_memory_bytes == 1'000);
+        CHECK(hs_inner->self_memory_bytes == 1'000);
+    }
+
+    // 5. Compare: memory vs memory (exact signed deltas) and memory vs non-memory (not comparable).
+    {
+        auto make_mem_trace = [](int64_t alloc_bytes, bool with_mem) {
+            inspector::TraceData tr;
+            tr.header.version = inspector::kTraceFormatVersion;
+            tr.header.flags =
+                with_mem ? static_cast<uint8_t>(inspector::TraceFlags::HasMemory) : 0;
+            tr.header.duration_ns = 2000;
+            tr.symbols = {inspector::Symbol{1, 10, 0, "buildPayload", "/app/p.php"}};
+            tr.events = {
+                {0, 0, 0, inspector::EventType::RequestBegin, 0},
+                {100, 1, 0, inspector::EventType::FuncBegin, 0},
+                {1900, 1, 0, inspector::EventType::FuncEnd, 0},
+                {2000, 0, 0, inspector::EventType::RequestEnd, 0},
+            };
+            if (with_mem) {
+                tr.memory_samples = {100'000, 100'000, 100'000 + alloc_bytes, 100'000 + alloc_bytes};
+            }
+            return tr;
+        };
+
+        const auto base_m = make_mem_trace(500'000, true);
+        const auto target_m = make_mem_trace(100'000, true);
+        const auto target_nomem = make_mem_trace(100'000, false);
+
+        const auto cmp_ok = inspector::compare_traces(base_m,
+                                                      inspector::analyze_trace(base_m),
+                                                      target_m,
+                                                      inspector::analyze_trace(target_m));
+        CHECK(cmp_ok.base_has_memory);
+        CHECK(cmp_ok.target_has_memory);
+        CHECK(cmp_ok.memory_comparable);
+        CHECK(cmp_ok.base_has_total_net_memory);
+        CHECK(cmp_ok.target_has_total_net_memory);
+        CHECK(cmp_ok.total_net_memory_comparable);
+        CHECK(cmp_ok.base_net_memory_bytes == 500'000);
+        CHECK(cmp_ok.target_net_memory_bytes == 100'000);
+        CHECK(cmp_ok.delta_net_memory_bytes == -400'000);
+        CHECK(cmp_ok.functions.size() == 1);
+        CHECK(cmp_ok.functions[0].has_memory);
+        CHECK(cmp_ok.functions[0].delta_net_memory_bytes == -400'000);
+        CHECK(cmp_ok.functions[0].delta_self_memory_bytes == -400'000);
+
+        const auto cmp_mixed = inspector::compare_traces(base_m,
+                                                         inspector::analyze_trace(base_m),
+                                                         target_nomem,
+                                                         inspector::analyze_trace(target_nomem));
+        CHECK(cmp_mixed.base_has_memory);
+        CHECK(!cmp_mixed.target_has_memory);
+        CHECK(!cmp_mixed.memory_comparable);
+        CHECK(cmp_mixed.base_has_total_net_memory);
+        CHECK(!cmp_mixed.target_has_total_net_memory);
+        CHECK(!cmp_mixed.total_net_memory_comparable);
+        CHECK(cmp_mixed.functions.size() == 1);
+        CHECK(!cmp_mixed.functions[0].has_memory);
+
+        // Missing RequestEnd (e.g., buffer overflow dropped RequestEnd, or capacity=1):
+        // span-level memory stays observable, but request total and total delta are unavailable.
+        auto trunc_no_end = base_m;
+        trunc_no_end.header.flags |= static_cast<uint8_t>(inspector::TraceFlags::Truncated);
+        trunc_no_end.header.dropped_events = 1;
+        trunc_no_end.events.pop_back();
+        trunc_no_end.memory_samples.pop_back();
+        const auto an_no_end = inspector::analyze_trace(trunc_no_end);
+        CHECK(an_no_end.has_memory);
+        CHECK(!an_no_end.has_total_net_memory);
+        CHECK(an_no_end.total_net_memory_bytes == 0);
+
+        const auto cmp_fwd_no_end =
+            inspector::compare_traces(base_m, inspector::analyze_trace(base_m), trunc_no_end, an_no_end);
+        CHECK(cmp_fwd_no_end.memory_comparable);
+        CHECK(cmp_fwd_no_end.base_has_total_net_memory);
+        CHECK(!cmp_fwd_no_end.target_has_total_net_memory);
+        CHECK(!cmp_fwd_no_end.total_net_memory_comparable);
+
+        const auto cmp_rev_no_end =
+            inspector::compare_traces(trunc_no_end, an_no_end, base_m, inspector::analyze_trace(base_m));
+        CHECK(cmp_rev_no_end.memory_comparable);
+        CHECK(!cmp_rev_no_end.base_has_total_net_memory);
+        CHECK(cmp_rev_no_end.target_has_total_net_memory);
+        CHECK(!cmp_rev_no_end.total_net_memory_comparable);
+
+        // Capacity=1: only RequestBegin survived -> has_memory=true, has_total_net_memory=false.
+        auto cap1 = base_m;
+        cap1.header.flags |= static_cast<uint8_t>(inspector::TraceFlags::Truncated);
+        cap1.header.dropped_events = 3;
+        cap1.events.resize(1);
+        cap1.memory_samples.resize(1);
+        const auto an_cap1 = inspector::analyze_trace(cap1);
+        CHECK(an_cap1.has_memory);
+        CHECK(!an_cap1.has_total_net_memory);
+
+        // SQL-only truncation keeps RequestBegin and RequestEnd -> total_net_memory stays comparable.
+        auto sql_trunc = target_m;
+        sql_trunc.header.flags |= static_cast<uint8_t>(inspector::TraceFlags::QueriesTruncated);
+        const auto an_sql_trunc = inspector::analyze_trace(sql_trunc);
+        CHECK(an_sql_trunc.has_memory);
+        CHECK(an_sql_trunc.has_total_net_memory);
+        const auto cmp_sql_trunc =
+            inspector::compare_traces(base_m, inspector::analyze_trace(base_m), sql_trunc, an_sql_trunc);
+        CHECK(cmp_sql_trunc.total_net_memory_comparable);
+        CHECK(cmp_sql_trunc.delta_net_memory_bytes == -400'000);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1830,6 +2309,9 @@ int main() {
     test_compare_traces();
     test_pdo_prepare_error_and_buffer_overflow_incomplete();
     test_http_sanitize_analyze_v3_and_compare();
+    test_memory_side_buffer_capture();
+    test_trace_v4_memory_codec_and_compat();
+    test_memory_analyzer_and_compare();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }
