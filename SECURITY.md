@@ -2,7 +2,7 @@
 
 ## Scope and threat model
 
-`inspector-php` is designed as a **local-first development tool**.
+`inspectord` is designed as a **local-first development tool**.
 
 - `inspectord` binds to `127.0.0.1:9090` by default and does not implement authentication or TLS. Do not expose the HTTP/SSE port to untrusted networks.
 - Captured traces contain function names, file paths, request URIs, and raw PDO SQL strings (including literal values before fingerprinting) stored locally in SQLite or `.itrace` files.

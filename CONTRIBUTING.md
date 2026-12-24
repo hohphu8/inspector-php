@@ -1,4 +1,4 @@
-# Contributing to inspector-php
+# Contributing to inspectord
 
 Contributions, bug reports, benchmarks, and edge-case reproductions are welcome.
 

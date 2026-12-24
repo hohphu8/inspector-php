@@ -152,7 +152,7 @@ function percentile(array $vals, float $p): float {
     return $vals[$lo] + ($vals[$hi] - $vals[$lo]) * ($idx - $lo);
 }
 
-echo "=== inspector-php CK05 PHP benchmarks ({$php}, alternating-order, warmup={$warmup}, runs={$runs}) ===\n";
+echo "=== inspectord CK05 PHP benchmarks ({$php}, alternating-order, warmup={$warmup}, runs={$runs}) ===\n";
 
 $configNames = array_keys($configs);
 

@@ -195,7 +195,7 @@ void bench_trace_codec() {
 }  // namespace
 
 int main() {
-    std::printf("=== inspector-php C++ core microbenchmarks ===\n");
+    std::printf("=== inspectord C++ core microbenchmarks ===\n");
     bench_symbol_lookup();
     bench_event_buffer_push();
     bench_runtime_begin_end_pair();

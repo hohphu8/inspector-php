@@ -1553,7 +1553,7 @@ void HttpServer::handle_http_client(int fd) {
             send_http_response(fd, 200, "OK", mime, content);
         } else if (std::strcmp(rel, "index.html") == 0) {
             constexpr const char kFallback[] =
-                "<!doctype html><html><body><h1>inspector-php</h1>"
+                "<!doctype html><html><body><h1>inspectord</h1>"
                 "<p>UI directory not found. Pass --ui-dir &lt;path-to-ui&gt; or query /api/traces.</p>"
                 "</body></html>";
             send_http_response(fd, 200, "OK", mime, kFallback);
