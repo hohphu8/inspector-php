@@ -18,6 +18,7 @@
 
 #include "inspector/analyzer.hpp"
 #include "inspector/clock.hpp"
+#include "inspector/diagnosis.hpp"
 #include "inspector/runtime.hpp"
 #include "inspector/socket_transport.hpp"
 #include "inspector/trace_format.hpp"
@@ -1385,6 +1386,249 @@ void test_mysqli_driver_api_chrome_trace_and_compare() {
     remove_db_files(db_path);
 }
 
+void test_diagnosis_api_and_cli_parity() {
+    const std::string db_path =
+        "/tmp/inspectord_diag_api_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    auto extract_http_body = [](const std::string& resp) -> std::string {
+        const size_t sep = resp.find("\r\n\r\n");
+        CHECK(sep != std::string::npos);
+        return resp.substr(sep + 4);
+    };
+
+    // Trace 1: clean fast trace (0 diagnostics).
+    const auto raw_clean = build_sample_payload(7301, "/diag-clean");
+
+    // Trace 2: multi-domain trace (SQL N+1 + SQL error + HTTP 500 + PHP high self + Memory growth).
+    std::vector<uint8_t> raw_rich;
+    {
+        inspector::SymbolTable syms;
+        const uint32_t s_ctrl =
+            syms.intern(0xA01, "App\\Ctrl", "index", "/app/Ctrl.php", 10, 0);
+        const uint32_t s_work =
+            syms.intern(0xA02, "App\\Svc", "heavy\"Work", "/app/Svc.php", 25, 0);
+
+        std::vector<inspector::Event> evs = {
+            inspector::Event{0, 0, 0, inspector::EventType::RequestBegin, 0},
+            inspector::Event{1'000'000ULL, s_ctrl, 0, inspector::EventType::FuncBegin, 0},
+            inspector::Event{2'000'000ULL, s_work, 1, inspector::EventType::FuncBegin, 0},
+            inspector::Event{112'000'000ULL, s_work, 1, inspector::EventType::FuncEnd, 0},
+            inspector::Event{295'000'000ULL, s_ctrl, 0, inspector::EventType::FuncEnd, 0},
+            inspector::Event{300'000'000ULL, 0, 0, inspector::EventType::RequestEnd, 0},
+        };
+        std::vector<int64_t> mem = {
+            1'000'000LL,
+            1'000'000LL,
+            1'000'000LL,
+            21'000'000LL,  // +20 MiB in heavy"Work
+            21'000'000LL,
+            21'000'000LL,
+        };
+        std::vector<inspector::QueryRecord> qs;
+        for (int i = 0; i < 6; ++i) {
+            qs.push_back(inspector::QueryRecord{
+                .start_ns = 120'000'000ULL + static_cast<uint64_t>(i) * 15'000'000ULL,
+                .duration_ns = 12'000'000ULL,
+                .origin_line = 30,
+                .op = inspector::QueryOp::Execute,
+                .flags = static_cast<uint8_t>(inspector::QueryFlags::DriverMySQLi),
+                .sql = "SELECT * FROM items WHERE user_id = " + std::to_string(i + 1),
+                .origin_file = "/app/Ctrl.php",
+                .origin_func = "App\\Ctrl::index",
+            });
+        }
+        qs.push_back(inspector::QueryRecord{
+            .start_ns = 220'000'000ULL,
+            .duration_ns = 2'000'000ULL,
+            .origin_line = 45,
+            .op = inspector::QueryOp::Prepare,
+            .flags = static_cast<uint8_t>(inspector::QueryFlags::Error),
+            .sql = "SELECT * FROM missing_tbl",
+            .origin_file = "/app/Ctrl.php",
+            .origin_func = "App\\Ctrl::index",
+        });
+
+        std::vector<inspector::HttpRecord> hs = {
+            inspector::HttpRecord{
+                .start_ns = 230'000'000ULL,
+                .duration_ns = 50'000'000ULL,
+                .dns_ns = 1'000'000ULL,
+                .connect_ns = 2'000'000ULL,
+                .tls_ns = 3'000'000ULL,
+                .ttfb_ns = 43'000'000ULL,
+                .download_ns = 1'000'000ULL,
+                .upload_bytes = 64,
+                .download_bytes = 128,
+                .origin_line = 52,
+                .status_code = 502,
+                .curl_errno = 0,
+                .redirect_count = 0,
+                .flags = static_cast<uint8_t>(inspector::HttpFlags::Error),
+                .method = "POST",
+                .host = "api.billing.test",
+                .path = "/v1/charges",
+                .origin_file = "/app/Ctrl.php",
+                .origin_func = "App\\Ctrl::index",
+            },
+        };
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.pid = 7302;
+        hdr.duration_ns = 300'000'000ULL;
+        hdr.peak_memory_bytes = 24ULL * 1024 * 1024;
+        CHECK(inspector::serialize_trace(hdr, "POST", "/diag-rich", syms, evs, raw_rich, qs, hs, mem));
+    }
+
+    // Trace 3: truncated trace.
+    std::vector<uint8_t> raw_trunc;
+    {
+        inspector::Runtime rt;
+        CHECK(rt.init(3, false));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t s = rt.intern_symbol(0xA03, "App\\T", "run", "/app/T.php", 5, 0);
+        rt.on_func_begin(0x1, s, 0);
+        rt.on_func_end(0x1, 0);
+        rt.on_request_end(inspector::RequestMeta{});
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.flags = static_cast<uint8_t>(inspector::TraceFlags::Truncated);
+        hdr.pid = 7303;
+        hdr.duration_ns = 20'000'000ULL;
+        hdr.dropped_events = rt.buffer().dropped();
+        CHECK(inspector::serialize_trace(
+            hdr, "GET", "/diag-trunc", rt.symbols(), rt.buffer().view(), raw_trunc));
+        rt.shutdown();
+    }
+
+    inspectord::Storage writer;
+    CHECK(writer.open(db_path));
+
+    inspector::TraceData t_clean;
+    inspector::TraceData t_rich;
+    inspector::TraceData t_trunc;
+    CHECK(inspector::deserialize_trace(raw_clean, t_clean));
+    CHECK(inspector::deserialize_trace(raw_rich, t_rich));
+    CHECK(inspector::deserialize_trace(raw_trunc, t_trunc));
+
+    const auto an_clean = inspector::analyze_trace(t_clean);
+    const auto an_rich = inspector::analyze_trace(t_rich);
+    const auto an_trunc = inspector::analyze_trace(t_trunc);
+
+    CHECK(writer.insert_trace(t_clean, an_clean, raw_clean) == 1);
+    CHECK(writer.insert_trace(t_rich, an_rich, raw_rich) == 2);
+    CHECK(writer.insert_trace(t_trunc, an_trunc, raw_trunc) == 3);
+
+    // Trace 4: corrupt raw_trace BLOB and Trace 5: empty raw_trace BLOB -> both must return 500.
+    {
+        sqlite3* raw_db = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK);
+        const char* sqls[2] = {
+            "INSERT INTO traces (pid, mode, flags, method, uri, wall_start_ns, duration_ns, "
+            "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, balanced, "
+            "incomplete, fiber_switches, raw_trace) "
+            "VALUES (7304, 0, 0, 'GET', '/corrupt', 0, 100, 0, 0, 0, 0, 0, 1, 0, 0, X'42414421');",
+            "INSERT INTO traces (pid, mode, flags, method, uri, wall_start_ns, duration_ns, "
+            "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, balanced, "
+            "incomplete, fiber_switches, raw_trace) "
+            "VALUES (7305, 0, 0, 'GET', '/empty-blob', 0, 100, 0, 0, 0, 0, 0, 1, 0, 0, X'');",
+        };
+        for (const char* sql : sqls) {
+            sqlite3_stmt* ins = nullptr;
+            CHECK(sqlite3_prepare_v2(raw_db, sql, -1, &ins, nullptr) == SQLITE_OK);
+            CHECK(sqlite3_step(ins) == SQLITE_DONE);
+            sqlite3_finalize(ins);
+        }
+        sqlite3_close(raw_db);
+    }
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    // 1. Clean trace diagnosis matches core diagnosis_to_json byte-for-byte.
+    const std::string resp_clean = http_request_local(
+        port, "GET /api/traces/1/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_clean.find("200 OK") != std::string::npos);
+    CHECK(resp_clean.find("Content-Type: application/json") != std::string::npos);
+    const std::string body_clean = extract_http_body(resp_clean);
+    const std::string exp_clean =
+        inspector::diagnosis_to_json(inspector::diagnose_trace(t_clean, an_clean), false);
+    CHECK(body_clean == exp_clean);
+    CHECK(body_clean.find("\"primary_bottleneck\":\"none\"") != std::string::npos);
+    CHECK(body_clean.find("\"diagnostics\":[]") != std::string::npos);
+
+    // 2. Rich multi-domain trace diagnosis matches core diagnosis_to_json byte-for-byte.
+    const std::string resp_rich = http_request_local(
+        port, "GET /api/traces/2/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_rich.find("200 OK") != std::string::npos);
+    const std::string body_rich = extract_http_body(resp_rich);
+    const std::string exp_rich =
+        inspector::diagnosis_to_json(inspector::diagnose_trace(t_rich, an_rich), false);
+    CHECK(body_rich == exp_rich);
+    CHECK(body_rich.find("\"rule_id\":\"db.n_plus_one\"") != std::string::npos);
+    CHECK(body_rich.find("\"rule_id\":\"db.sql_error\"") != std::string::npos);
+    CHECK(body_rich.find("\"rule_id\":\"http.error\"") != std::string::npos);
+    CHECK(body_rich.find("\"rule_id\":\"php.high_self_time\"") != std::string::npos);
+    CHECK(body_rich.find("\"rule_id\":\"mem.hotspot\"") != std::string::npos);
+    CHECK(body_rich.find("heavy\\\"Work") != std::string::npos);
+
+    // 3. Truncated trace diagnosis sets incomplete_trace=true and emits req.truncated_trace.
+    const std::string resp_trunc = http_request_local(
+        port, "GET /api/traces/3/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_trunc.find("200 OK") != std::string::npos);
+    const std::string body_trunc = extract_http_body(resp_trunc);
+    const std::string exp_trunc =
+        inspector::diagnosis_to_json(inspector::diagnose_trace(t_trunc, an_trunc), false);
+    CHECK(body_trunc == exp_trunc);
+    CHECK(body_trunc.find("\"incomplete_trace\":true") != std::string::npos);
+    CHECK(body_trunc.find("\"rule_id\":\"req.truncated_trace\"") != std::string::npos);
+
+    // 4. Error responses: corrupt/empty BLOB (500), missing (404), invalid IDs (400), unknown subpath (404).
+    const std::string resp_corrupt = http_request_local(
+        port, "GET /api/traces/4/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_corrupt.find("500 Internal Server Error") != std::string::npos);
+
+    const std::string resp_empty_blob = http_request_local(
+        port, "GET /api/traces/5/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_empty_blob.find("500 Internal Server Error") != std::string::npos);
+
+    const std::string resp_missing = http_request_local(
+        port, "GET /api/traces/999/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_missing.find("404 Not Found") != std::string::npos);
+
+    const std::string resp_bad_id = http_request_local(
+        port, "GET /api/traces/abc/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_bad_id.find("400 Bad Request") != std::string::npos);
+
+    const std::string resp_zero_id = http_request_local(
+        port, "GET /api/traces/0/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_zero_id.find("400 Bad Request") != std::string::npos);
+
+    const std::string resp_overflow_id = http_request_local(
+        port,
+        "GET /api/traces/9223372036854775808/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_overflow_id.find("400 Bad Request") != std::string::npos);
+
+    const std::string resp_unknown_sub = http_request_local(
+        port, "GET /api/traces/1/unknown HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_unknown_sub.find("404 Not Found") != std::string::npos);
+
+    const std::string resp_post = http_request_local(
+        port, "POST /api/traces/1/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(resp_post.find("404 Not Found") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    writer.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -1401,6 +1645,7 @@ int main() {
     test_http_outbound_storage_api_and_compare();
     test_memory_v4_api_chrome_trace_and_compare();
     test_mysqli_driver_api_chrome_trace_and_compare();
+    test_diagnosis_api_and_cli_parity();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

@@ -3183,6 +3183,124 @@ void test_diagnosis_engine_ck18_1() {
     }
 }
 
+void test_diagnosis_json_serialization() {
+    using namespace inspector;
+    // 1. Clean empty diagnosis serializes to valid compact and pretty JSON.
+    {
+        TraceData t;
+        t.header.version = kTraceFormatVersion;
+        t.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        t.header.duration_ns = 3'000'000ULL;
+        const auto an = analyze_trace(t);
+        const auto diag = diagnose_trace(t, an);
+
+        const std::string compact = diagnosis_to_json(diag, false);
+        const std::string pretty = diagnosis_to_json(diag, true);
+        CHECK(compact.find('\n') == std::string::npos);
+        CHECK(pretty.find('\n') != std::string::npos);
+        CHECK(compact.find("\"primary_bottleneck\":\"none\"") != std::string::npos);
+        CHECK(compact.find("\"total_diagnostics\":0") != std::string::npos);
+        CHECK(compact.find("\"diagnostics\":[]") != std::string::npos);
+        CHECK(pretty.find("\"primary_bottleneck\": \"none\"") != std::string::npos);
+        CHECK(pretty.find("\"diagnostics\": []") != std::string::npos);
+    }
+
+    // 2. Escaping, nullable numeric_value, INT64 extremes, and NaN/Inf/-0.0 safety.
+    {
+        DiagnosisResult r;
+        r.summary.primary_bottleneck = BottleneckKind::Database;
+        r.summary.confidence = DiagnosticConfidence::Medium;
+        r.summary.total_diagnostics = 1;
+        r.summary.critical_count = 1;
+        r.summary.max_impact_score = 91;
+        r.summary.headline = "Quote \"here\" \\ slash\nline2\t\b\f\r\x07";
+        r.summary.incomplete_trace = true;
+        r.summary.breakdown.request_wall_ns = 100'000'000ULL;
+        r.summary.breakdown.database_pct = std::numeric_limits<double>::quiet_NaN();
+        r.summary.breakdown.network_pct = std::numeric_limits<double>::infinity();
+        r.summary.breakdown.io_overlap_pct = -0.0;
+        r.summary.breakdown.php_other_pct = 12.3456;
+
+        Diagnostic d;
+        d.rule_id = "db.n_plus_one";
+        d.group_key = "db.n_plus_one:k";
+        d.severity = DiagnosticSeverity::Critical;
+        d.category = DiagnosticCategory::Database;
+        d.confidence = DiagnosticConfidence::Medium;
+        d.impact_score = 91;
+        d.title = "N+1 \"queries\"";
+        d.description = "Desc \\ path";
+        d.recommendation = "Fix\nit";
+        d.origin_file = "/app/\"weird\"\\file.php";
+        d.origin_func = "App\\Ctrl::index";
+        d.origin_line = 42;
+        d.truncated_evidence = true;
+        d.evidence.push_back(DiagnosticEvidence{
+            .key = "min_i64",
+            .value = "min",
+            .numeric_value = std::numeric_limits<int64_t>::min(),
+            .has_numeric = true,
+            .unit = "bytes",
+        });
+        d.evidence.push_back(DiagnosticEvidence{
+            .key = "max_i64",
+            .value = "max",
+            .numeric_value = std::numeric_limits<int64_t>::max(),
+            .has_numeric = true,
+            .unit = "bytes",
+        });
+        d.evidence.push_back(DiagnosticEvidence{
+            .key = "driver",
+            .value = "pdo",
+            .numeric_value = 0,
+            .has_numeric = false,
+            .unit = "",
+        });
+        d.related_nodes = {1, 2};
+        d.related_queries = {0, 3, 4};
+        d.related_http = {};
+        d.related_symbols = {7};
+        r.diagnostics.push_back(std::move(d));
+
+        const std::string js = diagnosis_to_json(r, false);
+        CHECK(js.find("\\\"here\\\" \\\\ slash\\nline2\\t\\b\\f\\r\\u0007") != std::string::npos);
+        CHECK(js.find("\"database_pct\":0.000") != std::string::npos);
+        CHECK(js.find("\"network_pct\":0.000") != std::string::npos);
+        CHECK(js.find("\"io_overlap_pct\":0.000") != std::string::npos);
+        CHECK(js.find("-0.000") == std::string::npos);
+        CHECK(js.find("\"php_other_pct\":12.346") != std::string::npos);
+        CHECK(js.find("\"numeric_value\":-9223372036854775808,\"has_numeric\":true") !=
+              std::string::npos);
+        CHECK(js.find("\"numeric_value\":9223372036854775807,\"has_numeric\":true") !=
+              std::string::npos);
+        CHECK(js.find("\"key\":\"driver\",\"value\":\"pdo\",\"numeric_value\":null,\"has_numeric\":false") !=
+              std::string::npos);
+        CHECK(js.find("\"related_nodes\":[1,2]") != std::string::npos);
+        CHECK(js.find("\"related_queries\":[0,3,4]") != std::string::npos);
+        CHECK(js.find("\"related_http\":[]") != std::string::npos);
+        CHECK(js.find("\"related_symbols\":[7]") != std::string::npos);
+        CHECK(js.find("\"truncated_evidence\":true") != std::string::npos);
+    }
+
+    // 3. UTF-8 validation: valid multi-byte UTF-8 passes through intact while truncated,
+    //    overlong, surrogate, or invalid bytes are replaced with \ufffd.
+    {
+        DiagnosisResult r;
+        r.summary.headline =
+            std::string("lire\xC3\x89t\xC3\xA9 \xC4\x91 \xF0\x9F\x9A\x80|") +
+            std::string("\xC4", 1) + "|" +           // truncated 2-byte (cut 'đ')
+            std::string("\xE2\x82", 2) + "|" +       // truncated 3-byte
+            std::string("\xF0\x9F\x98", 3) + "|" +   // truncated 4-byte
+            std::string("\xC0\xAF", 2) + "|" +       // overlong
+            std::string("\xED\xA0\x80", 3) + "|" +   // UTF-16 surrogate
+            std::string("\x80\xFF", 2);              // lone continuation + invalid leader
+        const std::string js = diagnosis_to_json(r, false);
+        CHECK(js.find("lire\xC3\x89t\xC3\xA9 \xC4\x91 \xF0\x9F\x9A\x80") != std::string::npos);
+        CHECK(js.find("|\\ufffd|\\ufffd|\\ufffd|\\ufffd\\ufffd|\\ufffd\\ufffd\\ufffd|\\ufffd\\ufffd\"") !=
+              std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3206,6 +3324,7 @@ int main() {
     test_memory_analyzer_and_compare();
     test_mysqli_driver_flags_ops_v4_and_compare();
     test_diagnosis_engine_ck18_1();
+    test_diagnosis_json_serialization();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }
