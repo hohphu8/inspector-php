@@ -4,7 +4,7 @@
 extern zend_module_entry inspector_module_entry;
 #define phpext_inspector_ptr &inspector_module_entry
 
-#define PHP_INSPECTOR_VERSION "0.1.0-dev"
+#define PHP_INSPECTOR_VERSION "0.1.0"
 
 #if defined(ZTS) && defined(COMPILE_DL_INSPECTOR)
 ZEND_TSRMLS_CACHE_EXTERN()

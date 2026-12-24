@@ -6,8 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-24
+
 ### Added
 
+- **CK18 (Automated Bottleneck Analysis, Insights Tab, and Compare Insights)**:
+  - Deterministic 17-rule C++20 diagnosis engine (`core/include/inspector/diagnosis.hpp`, `core/src/diagnosis.cpp`) covering PHP execution (blocking-I/O-adjusted self/inclusive time, recursion, excessive calls), Database (N+1, duplicates, slow queries, SQL errors with read/write and CTE/batch safety), Network (timeouts, HTTP/transport errors, repeated calls, sequential vs async union wall-clock), Memory (CK16 observer-boundary growth, hotspots, and churn with saturating `int64_t` math), and domain-scoped truncation downgrades.
+  - Shared UTF-8-validating, `LC_NUMERIC`-independent JSON serializer (`core/include/inspector/json.hpp`, `diagnosis_to_json()`), on-demand `GET /api/traces/{id}/diagnosis`, and `inspector-dump <trace> --insights [--json]` with strict API/CLI parity (`028-diagnosis-api-cli-parity.phpt`).
+  - Web UI `Insights` tab (shortcut `7`) with severity badge, race-safe async loading, wall-clock breakdown bars with explicit SQL/HTTP overlap callout, category/severity filters, Copy JSON, and deep links to Timeline, Database, Network, Call Tree, Hotspots, and Memory Flame Graph.
+  - Compare Insights engine (`compare_diagnoses()` in `core/src/compare.cpp`) with uncapped hotspot comparison, PHP/Memory/SQL/HTTP line-shift and PHP 8.4 nested-closure resilience, domain-scoped truncation/memory/mode/`.itrace` v1-v2 comparability guards, exposed across `GET /api/compare`, `inspector-dump --compare`, Web UI `Compare` tab, and Laravel 13 SQL + HTTP verification (`docs/ck18.md`).
 - **CK17 (MySQLi Instrumentation - OOP and Procedural)**:
   - `QueryFlags::DriverMySQLi` (`1 << 1`) and `QueryOp::{RealQuery, ExecuteQuery, MultiQuery}` within `.itrace` v4 (zero format bump; 16-byte `Event`, 64-byte `TraceHeader`, and 32-byte `QueryRecordHeader` unchanged), sharing SQL fingerprinting, N+1 detection, and Compare with PDO.
   - Zend Observer hooks for OOP `mysqli` / `mysqli_stmt` (`query`, `real_query`, `execute_query`, `multi_query`, `next_result`, `close`, `prepare`, `stmt::__construct`, `stmt::prepare`, `stmt::execute`, `stmt::close`) and procedural `mysqli_*` (including `mysqli_execute` alias) using Zend weakref statement & batch tracking (`g_mysqli_stmts`, `g_mysqli_multi_batches`) with zero compile/link dependency on `ext/mysqli`, zero bound-value leakage, weak-typed `Stringable` SQL resolution, late `multi_query` error propagation via `next_result()`, and full support for `MYSQLI_REPORT_OFF` / `MYSQLI_REPORT_STRICT`, re-prepare, handle reuse, Fibers, error handlers, and `memory_enabled=0/1`.
@@ -60,3 +67,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Standalone C++20 core (`Event` 16B, pre-allocated `EventBuffer`, open-addressed `SymbolTable`, shadow call stack, Fiber-aware tracing).
   - PHP 8.4 NTS extension (`inspector.so`) with `always_on`, `deep`, and `observer_only` modes.
   - `.itrace` codec, atomic file sink, `TraceAnalyzer` (`wall`, `active`, `suspended`, `observed_self`, `unobserved`), `inspector-dump` CLI, and overhead benchmarks.
+
+[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/hohphu8/inspectord/releases/tag/v0.1.0
