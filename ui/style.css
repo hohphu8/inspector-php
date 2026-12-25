@@ -2222,3 +2222,89 @@ input[type="search"]:focus {
   background: rgba(148, 163, 184, 0.16);
   color: #cbd5e1;
 }
+
+.badge-trig-prop {
+  background: rgba(14, 165, 233, 0.2);
+  color: #7dd3fc;
+  border: 1px solid rgba(14, 165, 233, 0.4);
+}
+
+/* ---- Distributed Tracing View (CK24) ---- */
+
+.badge-svc {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+}
+
+.dist-root {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.dist-head-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.dist-tp-code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  background: rgba(15, 23, 42, 0.72);
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  word-break: break-all;
+}
+
+.dist-bar-track {
+  position: relative;
+  height: 16px;
+  min-width: 180px;
+  background: rgba(15, 23, 42, 0.55);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.dist-bar {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  min-width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.dist-bar.err {
+  background: var(--err);
+}
+
+.dist-bar.orphan {
+  background: var(--warn);
+}
+
+.dist-row-current {
+  background: rgba(59, 130, 246, 0.14) !important;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.dist-indent {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dist-tree-guide {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+}

@@ -10,11 +10,13 @@
 #include <cstring>
 #include <ctime>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "inspector/error.hpp"
 #include "inspector/http.hpp"
 #include "inspector/query.hpp"
 #include "inspector/redis.hpp"
+#include "inspector/trace_context.hpp"
 
 namespace inspectord {
 
@@ -62,6 +64,10 @@ CREATE TABLE IF NOT EXISTS traces (
     top_self_ns       INTEGER NOT NULL DEFAULT 0,
     pinned            INTEGER NOT NULL DEFAULT 0,
     trigger_flags     INTEGER NOT NULL DEFAULT 0,
+    trace_id          TEXT    NOT NULL DEFAULT '',
+    span_id           TEXT    NOT NULL DEFAULT '',
+    parent_span_id    TEXT    NOT NULL DEFAULT '',
+    service_name      TEXT    NOT NULL DEFAULT '',
     raw_trace         BLOB    NOT NULL,
     created_at        INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER))
 );
@@ -207,9 +213,10 @@ bool Storage::open(const std::string& db_path) {
     // v7 adds redis_count, redis_time_ns, and redis_errors for CK21 Redis instrumentation.
     // v8 adds traces.endpoint and domain stats tables (SQL/HTTP/Redis) for CK22 Performance Trends.
     // v9 adds traces.trigger_flags for CK23 trigger-based profiling.
+    // v10 adds traces.trace_id, span_id, parent_span_id, service_name for CK24 distributed tracing.
     constexpr int kQueryHttpBackfillVersion = 4;
     constexpr int kTrendsBackfillVersion = 8;
-    constexpr int kCurrentSchemaVersion = 9;
+    constexpr int kCurrentSchemaVersion = 10;
 
     int user_version = 0;
     {
@@ -275,10 +282,20 @@ bool Storage::open(const std::string& db_path) {
                        "ALTER TABLE traces ADD COLUMN endpoint TEXT NOT NULL DEFAULT '';") ||
         !ensure_column("trigger_flags",
                        "ALTER TABLE traces ADD COLUMN trigger_flags INTEGER NOT NULL DEFAULT 0;") ||
+        !ensure_column("trace_id",
+                       "ALTER TABLE traces ADD COLUMN trace_id TEXT NOT NULL DEFAULT '';") ||
+        !ensure_column("span_id",
+                       "ALTER TABLE traces ADD COLUMN span_id TEXT NOT NULL DEFAULT '';") ||
+        !ensure_column("parent_span_id",
+                       "ALTER TABLE traces ADD COLUMN parent_span_id TEXT NOT NULL DEFAULT '';") ||
+        !ensure_column("service_name",
+                       "ALTER TABLE traces ADD COLUMN service_name TEXT NOT NULL DEFAULT '';") ||
         !exec_sql("CREATE INDEX IF NOT EXISTS idx_traces_pinned_created "
                   "ON traces(pinned, created_at, id);") ||
         !exec_sql("CREATE INDEX IF NOT EXISTS idx_traces_created_endpoint "
-                  "ON traces(created_at DESC, endpoint);")) {
+                  "ON traces(created_at DESC, endpoint);") ||
+        !exec_sql("CREATE INDEX IF NOT EXISTS idx_traces_trace_id "
+                  "ON traces(trace_id, wall_start_ns, id);")) {
         close();
         return false;
     }
@@ -762,8 +779,9 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
         "fiber_switches, query_count, query_time_ns, n_plus_one_count, query_errors, "
         "http_count, http_time_ns, http_errors, http_repeated_count, "
         "error_count, uncaught_count, redis_count, redis_time_ns, redis_errors, "
-        "top_symbol, top_self_ns, trigger_flags, raw_trace"
-        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33);";
+        "top_symbol, top_self_ns, trigger_flags, trace_id, span_id, parent_span_id, "
+        "service_name, raw_trace"
+        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37);";
 
     constexpr const char* kInsertFnSql =
         "INSERT INTO trace_functions ("
@@ -874,8 +892,18 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
         sqlite3_bind_int64(s, 29, static_cast<sqlite3_int64>(analysis.redis_analysis.error_count));
         sqlite3_bind_text(s, 30, top_symbol.data(), static_cast<int>(top_symbol.size()), SQLITE_TRANSIENT);
         sqlite3_bind_int64(s, 31, static_cast<sqlite3_int64>(top_self_ns));
+        const std::string tid_str =
+            inspector::format_trace_id(trace.trace_context.trace_id_hi, trace.trace_context.trace_id_lo);
+        const std::string sid_str = inspector::format_span_id(trace.trace_context.span_id);
+        const std::string pid_str = inspector::format_span_id(trace.trace_context.parent_span_id);
+        const std::string& svc_str = trace.trace_context.service_name;
+
         sqlite3_bind_int64(s, 32, static_cast<sqlite3_int64>(trace.trigger_flags));
-        sqlite3_bind_blob(s, 33, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(s, 33, tid_str.data(), static_cast<int>(tid_str.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(s, 34, sid_str.data(), static_cast<int>(sid_str.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(s, 35, pid_str.data(), static_cast<int>(pid_str.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(s, 36, svc_str.data(), static_cast<int>(svc_str.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_blob(s, 37, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
 
         if (sqlite3_step(s) != SQLITE_DONE) {
             (void)exec_sql("ROLLBACK;");
@@ -1041,6 +1069,14 @@ StoredTraceSummary read_summary_row(sqlite3_stmt* s) {
     row.pinned = sqlite3_column_int(s, 32) != 0;
     row.created_at = sqlite3_column_int64(s, 33);
     row.trigger_flags = static_cast<uint32_t>(sqlite3_column_int64(s, 34));
+    const auto* tid = reinterpret_cast<const char*>(sqlite3_column_text(s, 35));
+    const auto* sid = reinterpret_cast<const char*>(sqlite3_column_text(s, 36));
+    const auto* psid = reinterpret_cast<const char*>(sqlite3_column_text(s, 37));
+    const auto* svc = reinterpret_cast<const char*>(sqlite3_column_text(s, 38));
+    row.trace_id = tid != nullptr ? tid : "";
+    row.span_id = sid != nullptr ? sid : "";
+    row.parent_span_id = psid != nullptr ? psid : "";
+    row.service_name = svc != nullptr ? svc : "";
     return row;
 }
 
@@ -1087,7 +1123,8 @@ std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
                                                      bool pinned_only,
                                                      bool errors_only,
                                                      bool redis_only,
-                                                     bool triggered_only) const {
+                                                     bool triggered_only,
+                                                     std::string_view trace_id_filter) const {
     std::vector<StoredTraceSummary> out;
     if (db_ == nullptr) {
         return out;
@@ -1099,7 +1136,8 @@ std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
         "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
         "query_errors, http_count, http_time_ns, http_errors, http_repeated_count, "
         "error_count, uncaught_count, redis_count, redis_time_ns, redis_errors, "
-        "top_symbol, top_self_ns, pinned, created_at, trigger_flags "
+        "top_symbol, top_self_ns, pinned, created_at, trigger_flags, "
+        "trace_id, span_id, parent_span_id, service_name "
         "FROM traces "
         "WHERE (?2 = '' OR instr(lower(uri), lower(?2)) > 0) "
         "  AND (?3 <= 0 OR id > ?3) "
@@ -1107,6 +1145,7 @@ std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
         "  AND (?5 = 0 OR error_count > 0) "
         "  AND (?6 = 0 OR redis_count > 0) "
         "  AND (?7 = 0 OR trigger_flags != 0) "
+        "  AND (?8 = '' OR trace_id = ?8) "
         "ORDER BY id DESC LIMIT ?1;";
 
     StmtGuard stmt;
@@ -1126,6 +1165,11 @@ std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
     sqlite3_bind_int(s, 5, errors_only ? 1 : 0);
     sqlite3_bind_int(s, 6, redis_only ? 1 : 0);
     sqlite3_bind_int(s, 7, triggered_only ? 1 : 0);
+    sqlite3_bind_text(s,
+                      8,
+                      trace_id_filter.empty() ? "" : trace_id_filter.data(),
+                      static_cast<int>(trace_id_filter.size()),
+                      SQLITE_TRANSIENT);
 
     while (sqlite3_step(s) == SQLITE_ROW) {
         out.push_back(read_summary_row(s));
@@ -1145,7 +1189,8 @@ bool Storage::get_trace_summary(int64_t trace_id, StoredTraceSummary& out) const
         "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
         "query_errors, http_count, http_time_ns, http_errors, http_repeated_count, "
         "error_count, uncaught_count, redis_count, redis_time_ns, redis_errors, "
-        "top_symbol, top_self_ns, pinned, created_at, trigger_flags "
+        "top_symbol, top_self_ns, pinned, created_at, trigger_flags, "
+        "trace_id, span_id, parent_span_id, service_name "
         "FROM traces WHERE id = ?1;";
 
     StmtGuard stmt;
@@ -1804,7 +1849,8 @@ TrendsResult Storage::get_trends(const TrendsQuery& query) const {
         "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
         "query_errors, http_count, http_time_ns, http_errors, http_repeated_count, "
         "error_count, uncaught_count, redis_count, redis_time_ns, redis_errors, "
-        "top_symbol, top_self_ns, pinned, created_at, trigger_flags "
+        "top_symbol, top_self_ns, pinned, created_at, trigger_flags, "
+        "trace_id, span_id, parent_span_id, service_name "
         "FROM traces "
         "WHERE (?1 <= 0 OR created_at >= ?1) "
         "  AND created_at <= ?2 "
@@ -2341,6 +2387,253 @@ TrendsResult Storage::get_trends(const TrendsQuery& query) const {
     }
 
     tx.commit();
+    return res;
+}
+
+DistributedTraceResult Storage::get_distributed_trace(std::string_view trace_id,
+                                                      size_t max_spans) const {
+    DistributedTraceResult res;
+    res.trace_id = std::string(trace_id);
+    if (db_ == nullptr || trace_id.empty()) {
+        res.ok = (db_ != nullptr);
+        return res;
+    }
+
+    const size_t cap = std::clamp<size_t>(max_spans == 0 ? 512 : max_spans, 1, 2048);
+
+    struct RawEntry {
+        StoredTraceSummary summary;
+        std::vector<DistributedOutboundLink> outbound;
+    };
+    std::vector<RawEntry> entries;
+
+    {
+        constexpr const char* kSql =
+            "SELECT id, pid, mode, flags, method, uri, endpoint, wall_start_ns, duration_ns, "
+            "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
+            "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
+            "query_errors, http_count, http_time_ns, http_errors, http_repeated_count, "
+            "error_count, uncaught_count, redis_count, redis_time_ns, redis_errors, "
+            "top_symbol, top_self_ns, pinned, created_at, trigger_flags, "
+            "trace_id, span_id, parent_span_id, service_name, raw_trace "
+            "FROM traces WHERE trace_id = ?1 "
+            "ORDER BY wall_start_ns ASC, id ASC LIMIT ?2;";
+
+        StmtGuard stmt;
+        if (sqlite3_prepare_v2(db_, kSql, -1, stmt.put(), nullptr) != SQLITE_OK) {
+            res.ok = false;
+            return res;
+        }
+        sqlite3_stmt* s = stmt.get();
+        sqlite3_bind_text(
+            s, 1, trace_id.data(), static_cast<int>(trace_id.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s, 2, static_cast<sqlite3_int64>(cap + 1));
+
+        int step_rc = SQLITE_OK;
+        while ((step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+            if (entries.size() >= cap) {
+                res.truncated = true;
+                break;
+            }
+            RawEntry e;
+            e.summary = read_summary_row(s);
+            if (e.summary.http_count > 0) {
+                const auto* blob = static_cast<const uint8_t*>(sqlite3_column_blob(s, 39));
+                const int blob_sz = sqlite3_column_bytes(s, 39);
+                if (blob != nullptr && blob_sz > 0) {
+                    inspector::TraceData td;
+                    if (inspector::deserialize_trace(
+                            std::span<const uint8_t>(blob, static_cast<size_t>(blob_sz)), td)) {
+                        for (size_t hi = 0; hi < td.http_requests.size(); ++hi) {
+                            const auto& h = td.http_requests[hi];
+                            if (h.child_span_id == 0) {
+                                continue;
+                            }
+                            DistributedOutboundLink link;
+                            link.http_index = static_cast<uint32_t>(hi);
+                            link.child_span_id = inspector::format_span_id(h.child_span_id);
+                            link.method = h.method;
+                            link.host = h.host;
+                            link.path = h.path;
+                            link.start_ns = h.start_ns;
+                            link.duration_ns = h.duration_ns;
+                            link.status_code = h.status_code;
+                            link.error =
+                                (h.flags & static_cast<uint8_t>(inspector::HttpFlags::Error)) != 0;
+                            e.outbound.push_back(std::move(link));
+                        }
+                    }
+                }
+            }
+            entries.push_back(std::move(e));
+        }
+        if (step_rc != SQLITE_DONE && step_rc != SQLITE_ROW) {
+            res.ok = false;
+            return res;
+        }
+    }
+
+    if (entries.empty()) {
+        res.found = false;
+        return res;
+    }
+    res.found = true;
+
+    const size_t n = entries.size();
+    std::unordered_map<std::string, size_t> span_to_idx;
+    struct HttpSpanRef {
+        size_t entry_idx = 0;
+        size_t outbound_idx = 0;
+    };
+    std::unordered_map<std::string, HttpSpanRef> http_child_to_ref;
+    span_to_idx.reserve(n);
+
+    uint64_t min_start = UINT64_MAX;
+    uint64_t max_end = 0;
+    std::unordered_set<std::string> seen_services;
+
+    for (size_t i = 0; i < n; ++i) {
+        const auto& sum = entries[i].summary;
+        if (!sum.span_id.empty()) {
+            span_to_idx.emplace(sum.span_id, i);
+        }
+        for (size_t oi = 0; oi < entries[i].outbound.size(); ++oi) {
+            const auto& lnk = entries[i].outbound[oi];
+            if (!lnk.child_span_id.empty()) {
+                http_child_to_ref.emplace(lnk.child_span_id, HttpSpanRef{i, oi});
+            }
+        }
+        min_start = std::min(min_start, sum.wall_start_ns);
+        const uint64_t end_ns =
+            (UINT64_MAX - sum.wall_start_ns < sum.duration_ns) ? UINT64_MAX
+                                                               : (sum.wall_start_ns + sum.duration_ns);
+        max_end = std::max(max_end, end_ns);
+
+        const std::string svc = sum.service_name.empty() ? "php" : sum.service_name;
+        if (seen_services.insert(svc).second) {
+            res.services.push_back(svc);
+        }
+        if (row_has_any_error(sum)) {
+            ++res.error_spans;
+        }
+        res.total_queries += sum.query_count;
+        res.total_http += sum.http_count;
+        res.total_redis += sum.redis_count;
+    }
+
+    res.min_wall_start_ns = (min_start == UINT64_MAX) ? 0 : min_start;
+    res.max_wall_end_ns = max_end;
+    res.total_duration_ns =
+        (max_end >= res.min_wall_start_ns) ? (max_end - res.min_wall_start_ns) : 0;
+    res.service_count = static_cast<uint32_t>(res.services.size());
+
+    // Build parent-child adjacency (HTTP child_span_id link takes precedence over direct span_id).
+    std::vector<int64_t> parent_idx(n, -1);
+    std::vector<int32_t> parent_http_idx(n, -1);
+    std::vector<std::string> link_types(n, "root");
+    std::vector<bool> is_orphan(n, false);
+
+    for (size_t i = 0; i < n; ++i) {
+        const std::string& psid = entries[i].summary.parent_span_id;
+        if (psid.empty()) {
+            link_types[i] = "root";
+            continue;
+        }
+        if (auto hit = http_child_to_ref.find(psid);
+            hit != http_child_to_ref.end() && hit->second.entry_idx != i) {
+            const size_t p = hit->second.entry_idx;
+            const size_t oi = hit->second.outbound_idx;
+            parent_idx[i] = static_cast<int64_t>(p);
+            parent_http_idx[i] = static_cast<int32_t>(entries[p].outbound[oi].http_index);
+            if (entries[p].outbound[oi].child_trace_id == 0) {
+                entries[p].outbound[oi].child_trace_id = entries[i].summary.id;
+            }
+            link_types[i] = "http_span";
+        } else if (auto sit = span_to_idx.find(psid);
+                   sit != span_to_idx.end() && sit->second != i) {
+            parent_idx[i] = static_cast<int64_t>(sit->second);
+            link_types[i] = "direct_span";
+        } else {
+            is_orphan[i] = true;
+            link_types[i] = "orphan";
+        }
+    }
+
+    // Break any cycle from forged/corrupted parent_span_id headers cleanly.
+    std::vector<uint8_t> color(n, 0);  // 0=unvisited, 1=visiting, 2=done
+    for (size_t i = 0; i < n; ++i) {
+        if (color[i] != 0) {
+            continue;
+        }
+        std::vector<size_t> chain;
+        int64_t cur = static_cast<int64_t>(i);
+        while (cur >= 0 && color[static_cast<size_t>(cur)] == 0) {
+            color[static_cast<size_t>(cur)] = 1;
+            chain.push_back(static_cast<size_t>(cur));
+            cur = parent_idx[static_cast<size_t>(cur)];
+        }
+        if (cur >= 0 && color[static_cast<size_t>(cur)] == 1) {
+            // Detach the cycle entry point so the forest is guaranteed acyclic.
+            const size_t cyc = static_cast<size_t>(cur);
+            parent_idx[cyc] = -1;
+            parent_http_idx[cyc] = -1;
+            is_orphan[cyc] = true;
+            link_types[cyc] = "orphan";
+        }
+        for (size_t idx : chain) {
+            color[idx] = 2;
+        }
+    }
+
+    std::vector<std::vector<size_t>> children(n);
+    std::vector<size_t> roots;
+    for (size_t i = 0; i < n; ++i) {
+        if (parent_idx[i] >= 0) {
+            children[static_cast<size_t>(parent_idx[i])].push_back(i);
+        } else {
+            roots.push_back(i);
+            if (is_orphan[i]) {
+                ++res.orphan_count;
+            } else {
+                ++res.root_count;
+            }
+        }
+    }
+
+    std::vector<int64_t> entry_trace_ids(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        entry_trace_ids[i] = entries[i].summary.id;
+    }
+
+    // Iterative DFS preorder into res.spans (entries are already sorted by wall_start_ns, id).
+    res.spans.reserve(n);
+    std::vector<std::pair<size_t, uint32_t>> stack;
+    for (size_t ri = roots.size(); ri > 0; --ri) {
+        stack.emplace_back(roots[ri - 1], 0U);
+    }
+    while (!stack.empty()) {
+        const auto [u, depth] = stack.back();
+        stack.pop_back();
+
+        DistributedSpanNode node;
+        node.summary = std::move(entries[u].summary);
+        node.parent_trace_id = (parent_idx[u] >= 0) ? entry_trace_ids[static_cast<size_t>(parent_idx[u])] : 0;
+        node.parent_http_index = parent_http_idx[u];
+        node.depth = depth;
+        node.rel_start_ns = (node.summary.wall_start_ns >= res.min_wall_start_ns)
+                                ? (node.summary.wall_start_ns - res.min_wall_start_ns)
+                                : 0;
+        node.orphan = is_orphan[u];
+        node.link_type = std::move(link_types[u]);
+        node.outbound_links = std::move(entries[u].outbound);
+        res.spans.push_back(std::move(node));
+
+        const auto& kids = children[u];
+        for (size_t ki = kids.size(); ki > 0; --ki) {
+            stack.emplace_back(kids[ki - 1], depth + 1);
+        }
+    }
+
     return res;
 }
 

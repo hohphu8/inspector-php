@@ -174,6 +174,18 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
         const std::string reasons = inspector::format_trigger_reasons(data.trigger_flags);
         std::printf("Trigger:  %s\n", reasons.c_str());
     }
+    if (data.trace_context.has_trace_id()) {
+        const std::string tid = inspector::format_trace_id(data.trace_context.trace_id_hi,
+                                                           data.trace_context.trace_id_lo);
+        const std::string sid = inspector::format_span_id(data.trace_context.span_id);
+        const std::string psid = inspector::format_span_id(data.trace_context.parent_span_id);
+        std::printf("Trace ID: %s (span=%s, parent=%s%s%s)\n",
+                    tid.c_str(),
+                    sid.empty() ? "-" : sid.c_str(),
+                    psid.empty() ? "root" : psid.c_str(),
+                    data.trace_context.service_name.empty() ? "" : ", service=",
+                    data.trace_context.service_name.c_str());
+    }
 }
 
 void print_errors(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
@@ -277,7 +289,8 @@ void print_http(const inspector::TraceData& data, const inspector::AnalysisResul
         for (const auto& h : data.http_requests) {
             const bool is_async =
                 (h.flags & static_cast<uint8_t>(inspector::HttpFlags::Async)) != 0;
-            std::printf("%-10.3f %-10.3f %-6s %-6u %-6s %-8.3f %s%s\n",
+            const std::string csid = inspector::format_span_id(h.child_span_id);
+            std::printf("%-10.3f %-10.3f %-6s %-6u %-6s %-8.3f %s%s%s%s\n",
                         static_cast<double>(h.start_ns) / 1'000'000.0,
                         static_cast<double>(h.duration_ns) / 1'000'000.0,
                         is_async ? "async" : "sync",
@@ -285,7 +298,9 @@ void print_http(const inspector::TraceData& data, const inspector::AnalysisResul
                         h.method.c_str(),
                         static_cast<double>(h.ttfb_ns) / 1'000'000.0,
                         h.host.c_str(),
-                        h.path.c_str());
+                        h.path.c_str(),
+                        csid.empty() ? "" : "  span=",
+                        csid.c_str());
         }
     }
 }

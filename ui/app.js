@@ -152,6 +152,14 @@
     storageCleaning: false,
     storageFetchTimer: null,
 
+    // Distributed Tracing (CK24)
+    distributedData: null,
+    distributedTraceId: "",
+    distributedLoading: false,
+    distributedError: "",
+    distributedAbort: null,
+    distributedSeq: 0,
+
     // Performance Trends dashboard (CK22)
     trendsOpen: false,
     trendsWindow: ["15m", "1h", "6h", "24h", "7d", "all"].includes(initialPrefs.trendsWindow)
@@ -272,8 +280,10 @@
     tabInsightsBadge: document.getElementById("tab-insights-badge"),
     tabErrBadge: document.getElementById("tab-err-badge"),
     tabRedisBadge: document.getElementById("tab-redis-badge"),
+    tabDistBadge: document.getElementById("tab-dist-badge"),
     compareRoot: document.getElementById("compare-root"),
     insightsRoot: document.getElementById("insights-root"),
+    distRoot: document.getElementById("dist-root"),
     errSummary: document.getElementById("err-summary"),
     errAlerts: document.getElementById("err-alerts"),
     errListBody: document.getElementById("err-list-body"),
@@ -706,6 +716,7 @@
       if (state.trendsOpen) {
         loadTrends(true);
       }
+      if (state.detail?.summary?.trace_id) loadDistributed(state.detail.summary.trace_id);
       showToast(added > 0 ? `Live stream resumed (+${added} traces)` : "Live stream resumed");
     } else {
       if (state.trendsFetchTimer) {
@@ -1182,6 +1193,14 @@
   }
 
   function clearDetailState() {
+    if (state.distributedAbort) state.distributedAbort.abort();
+    state.distributedAbort = null;
+    ++state.distributedSeq;
+    state.distributedData = null;
+    state.distributedTraceId = "";
+    state.distributedError = "";
+    state.distributedLoading = false;
+    updateDistributedBadge();
     if (state.activeAbort) {
       state.activeAbort.abort();
       state.activeAbort = null;
@@ -1339,6 +1358,9 @@
         if (r === "sampled") {
           return '<span class="badge badge-trig-sampled" title="Selected by head sampling">sampled</span>';
         }
+        if (r === "propagated") {
+          return '<span class="badge badge-trig-prop" title="Triggered via incoming W3C traceparent sampled flag">prop</span>';
+        }
         return "";
       })
       .filter(Boolean)
@@ -1398,6 +1420,9 @@
             : "";
         const trigBadges = renderTriggerBadgesHtml(t.trigger_reasons, true);
         const trigHtml = trigBadges ? ` ${trigBadges}` : "";
+        const svcHtml = t.service_name
+          ? ` <span class="badge badge-svc" title="Service: ${esc(t.service_name)}">${esc(t.service_name)}</span>`
+          : "";
         const pctNum = clamp((t.duration_ns * 100) / maxDur, 2, 100);
         const barCls =
           t.n_plus_one_count > 0 ||
@@ -1421,7 +1446,7 @@
             <div class="trace-row-top">
               <span class="method-tag">${esc(t.method)}</span>
               <span class="uri-text" title="${esc(t.uri)}">${esc(t.uri)}</span>
-              ${baseBadge}${trigHtml}
+              ${svcHtml}${baseBadge}${trigHtml}
               <button class="${pinBtnCls}" data-pin-id="${t.id}" data-pinned="${t.pinned ? "1" : "0"}" title="${pinTitle}">${pinLabel}</button>
             </div>
             <div class="trace-row-sub">
@@ -1674,12 +1699,17 @@
       state.diagnosisAbort.abort();
       state.diagnosisAbort = null;
     }
+    if (state.distributedAbort) {
+      state.distributedAbort.abort();
+      state.distributedAbort = null;
+    }
     cancelZoomAnim();
     const controller = new AbortController();
     state.activeAbort = controller;
     const seq = ++state.requestSeq;
     ++state.compareSeq;
     ++state.diagnosisSeq;
+    ++state.distributedSeq;
 
     state.selectedId = id;
     state.pendingDetailPin = null;
@@ -1690,6 +1720,11 @@
     state.diagnosisData = null;
     state.diagnosisError = "";
     state.diagnosisLoading = false;
+    state.distributedData = null;
+    state.distributedTraceId = "";
+    state.distributedError = "";
+    state.distributedLoading = false;
+    updateDistributedBadge();
     state.insightsCategoryFilter = "all";
     state.insightsSeverityFilter = "all";
     state.compareInsightFilter = "all";
@@ -1757,10 +1792,16 @@
         insights: true,
         errors: true,
         redis: true,
+        distributed: true,
       };
 
       recomputeFlameSearch();
       loadDiagnosis(id);
+      if (detail.summary && detail.summary.trace_id) {
+        loadDistributed(detail.summary.trace_id);
+      } else {
+        updateDistributedBadge();
+      }
       renderDetail();
     } catch (err) {
       if (err && err.name === "AbortError") return;
@@ -1826,6 +1867,11 @@
         renderRedis();
         state.dirtyTabs.redis = false;
       }
+    } else if (state.activeTab === "distributed") {
+      if (state.dirtyTabs.distributed) {
+        renderDistributed();
+        state.dirtyTabs.distributed = false;
+      }
     }
   }
 
@@ -1877,8 +1923,10 @@
       Array.isArray(s.trigger_reasons) && s.trigger_reasons.length > 0
         ? ` · trigger=${s.trigger_reasons.join(",")}`
         : "";
+    const svcSummary = s.service_name ? ` · service=${s.service_name}` : "";
+    const tidSummary = s.trace_id ? ` · trace=${s.trace_id.slice(0, 8)}...` : "";
     els.dMeta.textContent =
-      `#${s.id} · pid=${s.pid} · mode=${s.mode} · events=${s.event_count} (dropped=${s.dropped_events}) · fiber_switches=${a.fiber_switches}${trigSummary}`;
+      `#${s.id} · pid=${s.pid} · mode=${s.mode} · events=${s.event_count} (dropped=${s.dropped_events}) · fiber_switches=${a.fiber_switches}${svcSummary}${tidSummary}${trigSummary}`;
     els.btnPerfetto.href = `/api/traces/${s.id}/chrome-trace`;
 
     const statusBadge = a.incomplete
@@ -6297,6 +6345,9 @@
         // Storage describes the whole database, independent of sidebar filters.
         scheduleStorageFetch();
         scheduleTrendsFetch();
+        if (t.trace_id && state.detail?.summary?.trace_id === t.trace_id) {
+          loadDistributed(t.trace_id);
+        }
         const filter = els.filterUri.value.trim().toLowerCase();
         if (filter && !t.uri.toLowerCase().includes(filter)) {
           return;
@@ -6348,6 +6399,7 @@
           // Clear also publishes a storage snapshot with just_deleted=0.
           fetchTraces(false, true);
           scheduleTrendsFetch();
+          if (state.detail?.summary?.trace_id) loadDistributed(state.detail.summary.trace_id);
         }
       } catch (_) {
         // Ignore malformed event payloads.
@@ -7477,6 +7529,7 @@
     if (state.activeTab === "insights" && state.diagnosisError && state.detail) {
       loadDiagnosis(state.detail.summary.id);
     }
+    if (state.detail?.summary?.trace_id) loadDistributed(state.detail.summary.trace_id);
     showToast("Refreshed traces");
   });
 
@@ -8576,6 +8629,10 @@
       activateTab("redis");
       return;
     }
+    if (key === "g" || key === "G") {
+      activateTab("distributed");
+      return;
+    }
 
     if (key === "j" || key === "ArrowDown") {
       e.preventDefault();
@@ -8603,6 +8660,9 @@
       }
       if (state.activeTab === "insights" && state.diagnosisError && state.detail) {
         loadDiagnosis(state.detail.summary.id);
+      }
+      if (state.activeTab === "distributed" && state.detail && state.detail.summary.trace_id) {
+        loadDistributed(state.detail.summary.trace_id);
       }
       showToast("Refreshed traces");
       return;
@@ -8652,6 +8712,244 @@
     state.dirtyTabs.tree = true;
     renderActiveTab();
   });
+
+  function updateDistributedBadge() {
+    if (!els.tabDistBadge) return;
+    const d = state.distributedData;
+    if (d && Array.isArray(d.spans) && d.spans.length > 0) {
+      els.tabDistBadge.textContent = String(d.spans.length);
+      els.tabDistBadge.className =
+        d.error_spans > 0
+          ? "badge badge-err"
+          : d.orphan_count > 0
+            ? "badge badge-warn"
+            : d.spans.length > 1
+              ? "badge badge-svc"
+              : "badge badge-muted";
+    } else {
+      els.tabDistBadge.textContent = "";
+      els.tabDistBadge.className = "badge badge-muted hidden";
+    }
+  }
+
+  async function loadDistributed(traceId) {
+    if (!traceId) {
+      state.distributedData = null;
+      state.distributedTraceId = "";
+      state.distributedError = "";
+      state.distributedLoading = false;
+      updateDistributedBadge();
+      if (state.activeTab === "distributed") renderDistributed();
+      return;
+    }
+    if (state.distributedAbort) {
+      state.distributedAbort.abort();
+    }
+    const controller = new AbortController();
+    state.distributedAbort = controller;
+    const seq = ++state.distributedSeq;
+    state.distributedTraceId = traceId;
+    state.distributedLoading = true;
+    state.distributedError = "";
+    if (state.activeTab === "distributed") renderDistributed();
+
+    try {
+      const resp = await fetch(`/api/distributed/${encodeURIComponent(traceId)}`, {
+        signal: controller.signal,
+      });
+      if (seq !== state.distributedSeq) return;
+      if (!resp.ok) {
+        state.distributedData = null;
+        state.distributedError = `HTTP ${resp.status}`;
+        state.distributedLoading = false;
+        updateDistributedBadge();
+        if (state.activeTab === "distributed") renderDistributed();
+        return;
+      }
+      const data = await resp.json();
+      if (seq !== state.distributedSeq) return;
+      state.distributedData = data;
+      state.distributedError = "";
+      state.distributedLoading = false;
+      updateDistributedBadge();
+      if (state.activeTab === "distributed") renderDistributed();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (seq !== state.distributedSeq) return;
+      state.distributedData = null;
+      state.distributedError = "Failed to load distributed trace";
+      state.distributedLoading = false;
+      updateDistributedBadge();
+      if (state.activeTab === "distributed") renderDistributed();
+    } finally {
+      if (state.distributedAbort === controller) {
+        state.distributedAbort = null;
+      }
+    }
+  }
+
+  function renderDistributed() {
+    if (!els.distRoot) return;
+    if (!state.detail || !state.detail.summary) {
+      els.distRoot.innerHTML =
+        '<div class="compare-empty">Select a trace to view distributed call flow.</div>';
+      return;
+    }
+    const s = state.detail.summary;
+    if (!s.trace_id) {
+      els.distRoot.innerHTML =
+        '<div class="compare-empty">This trace has no W3C <code>trace_id</code> (captured with an older format or <code>inspector.distributed_tracing=0</code>).</div>';
+      return;
+    }
+    if (state.distributedLoading && !state.distributedData) {
+      els.distRoot.innerHTML = '<div class="compare-empty">Loading distributed trace...</div>';
+      return;
+    }
+    if (state.distributedError) {
+      els.distRoot.innerHTML = `<div class="compare-empty">Failed to load distributed trace (${esc(state.distributedError)}). <button class="btn btn-sm" data-dist-retry="1">Retry</button></div>`;
+      return;
+    }
+    const dist = state.distributedData;
+    if (!dist || !Array.isArray(dist.spans) || dist.spans.length === 0) {
+      els.distRoot.innerHTML =
+        '<div class="compare-empty">No distributed spans found for this trace ID.</div>';
+      return;
+    }
+
+    const totalNs = Math.max(1, dist.total_duration_ns || 1);
+    const tpStr = s.span_id ? `00-${s.trace_id}-${s.span_id}-01` : s.trace_id;
+    const noticeParts = [];
+    if (dist.orphan_count > 0) {
+      noticeParts.push(
+        `${dist.orphan_count} span(s) reference an upstream parent_span_id not stored in this daemon (unprofiled gateway or external caller).`
+      );
+    }
+    if (dist.truncated) {
+      noticeParts.push("Distributed trace truncated at daemon span cap.");
+    }
+    const noticeHtml =
+      noticeParts.length > 0
+        ? `<div class="db-alert warn">${esc(noticeParts.join(" "))}</div>`
+        : "";
+
+    const rowsHtml = dist.spans
+      .map((sp) => {
+        const sum = sp.summary;
+        const isCurrent = sum.id === s.id;
+        const svc = sum.service_name || "php";
+        const leftPct = clamp(((sp.rel_start_ns || 0) * 100) / totalNs, 0, 99);
+        const widthPct = clamp(((sum.duration_ns || 0) * 100) / totalNs, 1, 100 - leftPct);
+        const hasErr =
+          (sum.error_count || 0) > 0 ||
+          (sum.query_errors || 0) > 0 ||
+          (sum.http_errors || 0) > 0 ||
+          (sum.redis_errors || 0) > 0;
+        const barCls = hasErr ? "dist-bar err" : sp.orphan ? "dist-bar orphan" : "dist-bar";
+        const padPx = Math.min(sp.depth || 0, 8) * 16;
+        const guide =
+          (sp.depth || 0) > 0 ? '<span class="dist-tree-guide">&#x2514;&#x2500;</span>' : "";
+        const linkBadge =
+          sp.link_type === "http_span"
+            ? '<span class="badge badge-ok" title="Linked via outbound HTTP child_span_id">http</span>'
+            : sp.link_type === "direct_span"
+              ? '<span class="badge badge-svc" title="Linked via parent span_id">span</span>'
+              : sp.link_type === "orphan"
+                ? '<span class="badge badge-warn" title="Parent span not stored locally">orphan</span>'
+                : '<span class="badge badge-muted">root</span>';
+        const curBadge = isCurrent ? ' <span class="badge badge-accent">current</span>' : "";
+        const ioMeta = [
+          sum.query_count > 0 ? `${sum.query_count} SQL` : "",
+          sum.http_count > 0 ? `${sum.http_count} HTTP` : "",
+          (sum.redis_count || 0) > 0 ? `${sum.redis_count} Redis` : "",
+          hasErr ? "ERR" : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+
+        return `
+          <tr class="${isCurrent ? "dist-row-current" : ""}">
+            <td class="num"><a href="#" data-dist-open-id="${sum.id}">#${sum.id}</a></td>
+            <td>
+              <div class="dist-indent" style="padding-left:${padPx}px">
+                ${guide}
+                <span class="badge badge-svc">${esc(svc)}</span>
+                <span class="method-tag">${esc(sum.method)}</span>
+                <span class="uri-text" title="${esc(sum.uri)}">${esc(sum.uri)}</span>
+                ${curBadge}
+              </div>
+            </td>
+            <td>${linkBadge}</td>
+            <td class="muted">${esc(ioMeta || "-")}</td>
+            <td class="num">${fmtMs(sum.duration_ns)} ms</td>
+            <td>
+              <div class="dist-bar-track" title="offset +${fmtMs(sp.rel_start_ns || 0)} ms · dur ${fmtMs(sum.duration_ns)} ms">
+                <div class="${barCls}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%"></div>
+              </div>
+            </td>
+            <td><button class="btn btn-sm" data-dist-open-id="${sum.id}">${isCurrent ? "Viewing" : "Open"}</button></td>
+          </tr>`;
+      })
+      .join("");
+
+    els.distRoot.innerHTML = `
+      <div class="dist-head-bar">
+        <div>
+          <span class="muted">W3C traceparent:</span>
+          <code class="dist-tp-code">${esc(tpStr)}</code>
+        </div>
+        <div class="detail-actions">
+          <button class="btn btn-sm" data-dist-copy="${esc(tpStr)}">Copy traceparent</button>
+          <button class="btn btn-sm" data-dist-retry="1">Refresh</button>
+        </div>
+      </div>
+      <div class="net-summary">
+        <div class="kpi"><span class="kpi-label">Services</span><span class="kpi-value">${dist.service_count}</span></div>
+        <div class="kpi"><span class="kpi-label">Spans / Requests</span><span class="kpi-value">${dist.spans.length}</span></div>
+        <div class="kpi"><span class="kpi-label">Total Wall Time</span><span class="kpi-value">${fmtMs(dist.total_duration_ns)} ms</span></div>
+        <div class="kpi"><span class="kpi-label">Error Spans</span><span class="kpi-value ${dist.error_spans > 0 ? "err-text" : ""}">${dist.error_spans}</span></div>
+        <div class="kpi"><span class="kpi-label">SQL / HTTP / Redis</span><span class="kpi-value">${dist.total_queries} / ${dist.total_http} / ${dist.total_redis}</span></div>
+      </div>
+      ${noticeHtml}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th class="num">ID</th>
+              <th>Service &amp; Endpoint</th>
+              <th>Link</th>
+              <th>I/O</th>
+              <th class="num">Duration</th>
+              <th class="wf-col">Distributed Timeline</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>`;
+  }
+
+  if (els.distRoot) {
+    els.distRoot.addEventListener("click", (e) => {
+      const openBtn = e.target.closest("[data-dist-open-id]");
+      if (openBtn) {
+        e.preventDefault();
+        const tid = Number(openBtn.dataset.distOpenId);
+        if (tid > 0 && tid !== state.selectedId) {
+          selectTrace(tid);
+        }
+        return;
+      }
+      const copyBtn = e.target.closest("[data-dist-copy]");
+      if (copyBtn) {
+        copyText(copyBtn.dataset.distCopy || "", "Copied traceparent");
+        return;
+      }
+      const retryBtn = e.target.closest("[data-dist-retry]");
+      if (retryBtn && state.detail && state.detail.summary && state.detail.summary.trace_id) {
+        loadDistributed(state.detail.summary.trace_id);
+      }
+    });
+  }
 
   applySidebarState();
   applyViewModeUI();

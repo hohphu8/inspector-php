@@ -49,6 +49,10 @@ struct StoredTraceSummary {
     bool pinned = false;
     int64_t created_at = 0;
     uint32_t trigger_flags = 0;
+    std::string trace_id;
+    std::string span_id;
+    std::string parent_span_id;
+    std::string service_name;
 };
 
 struct RetentionPolicy {
@@ -250,6 +254,49 @@ struct TrendsResult {
     std::vector<StoredTraceSummary> recent_traces;
 };
 
+struct DistributedOutboundLink {
+    uint32_t http_index = 0;
+    std::string child_span_id;
+    std::string method;
+    std::string host;
+    std::string path;
+    uint64_t start_ns = 0;
+    uint64_t duration_ns = 0;
+    uint16_t status_code = 0;
+    bool error = false;
+    int64_t child_trace_id = 0;  // 0 if downstream trace not stored
+};
+
+struct DistributedSpanNode {
+    StoredTraceSummary summary;
+    int64_t parent_trace_id = 0;
+    int32_t parent_http_index = -1;
+    uint32_t depth = 0;
+    uint64_t rel_start_ns = 0;
+    bool orphan = false;
+    std::string link_type;  // "root" | "http_span" | "direct_span" | "orphan"
+    std::vector<DistributedOutboundLink> outbound_links;
+};
+
+struct DistributedTraceResult {
+    bool ok = true;
+    bool found = false;
+    bool truncated = false;
+    std::string trace_id;
+    uint64_t min_wall_start_ns = 0;
+    uint64_t max_wall_end_ns = 0;
+    uint64_t total_duration_ns = 0;
+    uint32_t service_count = 0;
+    uint32_t root_count = 0;
+    uint32_t orphan_count = 0;
+    uint32_t error_spans = 0;
+    uint64_t total_queries = 0;
+    uint64_t total_http = 0;
+    uint64_t total_redis = 0;
+    std::vector<std::string> services;
+    std::vector<DistributedSpanNode> spans;
+};
+
 [[nodiscard]] std::string normalize_trace_endpoint(std::string_view method, std::string_view uri);
 
 class Storage {
@@ -278,7 +325,10 @@ public:
                                                             bool pinned_only = false,
                                                             bool errors_only = false,
                                                             bool redis_only = false,
-                                                            bool triggered_only = false) const;
+                                                            bool triggered_only = false,
+                                                            std::string_view trace_id_filter = {}) const;
+    [[nodiscard]] DistributedTraceResult get_distributed_trace(std::string_view trace_id,
+                                                               size_t max_spans = 512) const;
     [[nodiscard]] bool get_trace_summary(int64_t trace_id, StoredTraceSummary& out) const;
     [[nodiscard]] std::vector<StoredFunctionRow> list_functions(int64_t trace_id) const;
     [[nodiscard]] bool get_trace_blob(int64_t trace_id, std::vector<uint8_t>& out) const;

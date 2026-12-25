@@ -1169,8 +1169,8 @@ void test_memory_v4_api_chrome_trace_and_compare() {
     int64_t id_v3_bit4 = 0;
     std::vector<uint8_t> raw_v3_bit4 = raw_nomem;
     {
-        CHECK(raw_v3_bit4.size() >= 12);
-        raw_v3_bit4.resize(raw_v3_bit4.size() - 12);  // drop v5 error_count=0, v6 redis_count=0, v7 trigger_flags=0
+        CHECK(raw_v3_bit4.size() >= 52);
+        raw_v3_bit4.resize(raw_v3_bit4.size() - 52);  // drop v5..v8 empty sections (12B + 40B TraceContextRecordHeader)
         inspector::TraceHeader h3{};
         std::memcpy(&h3, raw_v3_bit4.data(), sizeof(h3));
         h3.version = inspector::kTraceFormatVersionV3;
@@ -2018,7 +2018,7 @@ void test_retention_pin_vacuum_and_migration() {
         sqlite3_stmt* vs = nullptr;
         CHECK(sqlite3_prepare_v2(chk, "PRAGMA user_version;", -1, &vs, nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(vs) == SQLITE_ROW);
-        CHECK(sqlite3_column_int(vs, 0) == 9);
+        CHECK(sqlite3_column_int(vs, 0) == 10);
         sqlite3_finalize(vs);
         sqlite3_close(chk);
     }
@@ -3009,6 +3009,162 @@ void test_trends_v8_migration_percentiles_and_api() {
     remove_db_files(db_path);
 }
 
+void test_distributed_tracing_v10_and_api() {
+    const std::string db_path =
+        "/tmp/inspectord_ck24_dist_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+
+    auto make_dist_trace = [](const char* method,
+                              const char* uri,
+                              uint64_t wall_start_ns,
+                              uint64_t dur_ns,
+                              uint64_t tid_hi,
+                              uint64_t tid_lo,
+                              uint64_t span_id,
+                              uint64_t parent_span_id,
+                              const char* svc,
+                              uint64_t out_http_child_span_id) -> std::vector<uint8_t> {
+        inspector::Runtime rt;
+        CHECK(rt.init(64));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t sym = rt.intern_symbol(0x101, "Svc", "handle", "/app/Svc.php", 10, 0);
+        rt.on_func_begin(0xA1, sym, 0);
+        if (out_http_child_span_id != 0) {
+            rt.on_curl_exec_begin(0xB1, 1, "/app/Svc.php", 20, "Svc::handle");
+            inspector::HttpExecResult h{};
+            h.method = "POST";
+            h.raw_url = "http://billing.internal/charge";
+            h.status_code = 200;
+            h.child_span_id = out_http_child_span_id;
+            rt.on_curl_exec_end(0xB1, h);
+        }
+        rt.on_func_end(0xA1, 0);
+        rt.on_request_end();
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.pid = 8001;
+        hdr.wall_start_ns = wall_start_ns;
+        hdr.duration_ns = dur_ns;
+        hdr.peak_memory_bytes = 2ULL * 1024 * 1024;
+
+        inspector::TraceContext tc{};
+        tc.trace_id_hi = tid_hi;
+        tc.trace_id_lo = tid_lo;
+        tc.span_id = span_id;
+        tc.parent_span_id = parent_span_id;
+        tc.trace_flags = 0x01;
+        tc.service_name = svc;
+
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(hdr,
+                                         method,
+                                         uri,
+                                         rt.symbols(),
+                                         rt.buffer().view(),
+                                         raw,
+                                         rt.queries(),
+                                         rt.http_requests(),
+                                         {},
+                                         {},
+                                         {},
+                                         0,
+                                         &tc));
+        rt.shutdown();
+        return raw;
+    };
+
+    const uint64_t tid_hi = 0x4bf92f3577b34da6ULL;
+    const uint64_t tid_lo = 0xa3ce929d0e0e4736ULL;
+    const std::string tid_hex = inspector::format_trace_id(tid_hi, tid_lo);
+
+    // Gateway (root) -> calls Billing via HTTP child_span_id=0x2222, and Inventory via direct span_id=0x1111.
+    // Plus an orphan span D referencing missing parent 0x9999.
+    const auto raw_gw = make_dist_trace(
+        "POST", "/checkout", 1'000'000'000ULL, 120'000'000ULL, tid_hi, tid_lo, 0x1111, 0, "gateway", 0x2222);
+    const auto raw_bill = make_dist_trace(
+        "POST", "/charge", 1'015'000'000ULL, 60'000'000ULL, tid_hi, tid_lo, 0x3333, 0x2222, "billing", 0);
+    const auto raw_inv = make_dist_trace(
+        "GET", "/stock", 1'080'000'000ULL, 30'000'000ULL, tid_hi, tid_lo, 0x4444, 0x1111, "inventory", 0);
+    const auto raw_orphan = make_dist_trace(
+        "GET", "/async-hook", 1'130'000'000ULL, 10'000'000ULL, tid_hi, tid_lo, 0x5555, 0x9999, "worker", 0);
+
+    auto ingest = [&](const std::vector<uint8_t>& raw) -> int64_t {
+        inspector::TraceData td;
+        CHECK(inspector::deserialize_trace(raw, td));
+        return storage.insert_trace(td, inspector::analyze_trace(td), raw);
+    };
+    const int64_t id_gw = ingest(raw_gw);
+    const int64_t id_bill = ingest(raw_bill);
+    const int64_t id_inv = ingest(raw_inv);
+    const int64_t id_orph = ingest(raw_orphan);
+    CHECK(id_gw > 0 && id_bill > 0 && id_inv > 0 && id_orph > 0);
+
+    // Cycle safety check (separate trace_id where two spans point to each other).
+    const uint64_t cyc_hi = 0x1111222233334444ULL;
+    const uint64_t cyc_lo = 0x5555666677778888ULL;
+    const std::string cyc_hex = inspector::format_trace_id(cyc_hi, cyc_lo);
+    CHECK(ingest(make_dist_trace("GET", "/c1", 2'000'000'000ULL, 10'000'000ULL, cyc_hi, cyc_lo, 0xaaaa, 0xbbbb, "svc-a", 0)) > 0);
+    CHECK(ingest(make_dist_trace("GET", "/c2", 2'001'000'000ULL, 10'000'000ULL, cyc_hi, cyc_lo, 0xbbbb, 0xaaaa, "svc-b", 0)) > 0);
+
+    const auto dist = storage.get_distributed_trace(tid_hex);
+    CHECK(dist.ok && dist.found && !dist.truncated);
+    CHECK(dist.spans.size() == 4);
+    CHECK(dist.service_count == 4);
+    CHECK(dist.root_count == 1 && dist.orphan_count == 1);
+    CHECK(dist.total_duration_ns == 140'000'000ULL);
+    CHECK(dist.spans[0].summary.id == id_gw && dist.spans[0].depth == 0 && dist.spans[0].link_type == "root");
+    CHECK(dist.spans[0].outbound_links.size() == 1 && dist.spans[0].outbound_links[0].child_trace_id == id_bill);
+    CHECK(dist.spans[1].summary.id == id_bill && dist.spans[1].depth == 1 &&
+          dist.spans[1].parent_trace_id == id_gw && dist.spans[1].link_type == "http_span" &&
+          dist.spans[1].parent_http_index == 0);
+    CHECK(dist.spans[2].summary.id == id_inv && dist.spans[2].depth == 1 &&
+          dist.spans[2].parent_trace_id == id_gw && dist.spans[2].link_type == "direct_span");
+    CHECK(dist.spans[3].summary.id == id_orph && dist.spans[3].depth == 0 && dist.spans[3].orphan);
+
+    const auto cyc_dist = storage.get_distributed_trace(cyc_hex);
+    CHECK(cyc_dist.ok && cyc_dist.found && cyc_dist.spans.size() == 2);
+
+    // HTTP API checks: /api/traces?trace_id=... and /api/distributed/{trace_id}
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    const std::string filt = http_request_local(
+        port, "GET /api/traces?trace_id=" + tid_hex + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(filt.find("200 OK") != std::string::npos);
+    CHECK(filt.find("\"service_name\":\"gateway\"") != std::string::npos);
+    CHECK(filt.find("\"service_name\":\"svc-a\"") == std::string::npos);
+
+    const std::string dist_resp = http_request_local(
+        port, "GET /api/distributed/" + tid_hex + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(dist_resp.find("200 OK") != std::string::npos);
+    CHECK(dist_resp.find("\"link_type\":\"http_span\"") != std::string::npos);
+    CHECK(dist_resp.find("\"link_type\":\"direct_span\"") != std::string::npos);
+    CHECK(dist_resp.find("\"orphan\":true") != std::string::npos);
+
+    const std::string bad_resp = http_request_local(
+        port, "GET /api/distributed/not-valid-hex HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(bad_resp.find("400 Bad Request") != std::string::npos);
+
+    const std::string miss_resp = http_request_local(
+        port,
+        "GET /api/distributed/ffffffffffffffffffffffffffffffff HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(miss_resp.find("404 Not Found") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    storage.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -3031,6 +3187,7 @@ int main() {
     test_errors_v5_api_chrome_trace_and_compare();
     test_redis_v6_api_chrome_trace_and_compare();
     test_trends_v8_migration_percentiles_and_api();
+    test_distributed_tracing_v10_and_api();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

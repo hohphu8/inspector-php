@@ -24,6 +24,7 @@
 #include "inspector/diagnosis.hpp"
 #include "inspector/event.hpp"
 #include "inspector/json.hpp"
+#include "inspector/trace_context.hpp"
 #include "inspector/trace_format.hpp"
 #include "inspector/trigger.hpp"
 
@@ -143,9 +144,101 @@ std::string summary_to_json(const StoredTraceSummary& t) {
             append_json_string(out, reasons[i]);
         }
     }
-    out.append("],\"created_at\":");
+    out.append("],\"trace_id\":");
+    append_json_string(out, t.trace_id);
+    out.append(",\"span_id\":");
+    append_json_string(out, t.span_id);
+    out.append(",\"parent_span_id\":");
+    append_json_string(out, t.parent_span_id);
+    out.append(",\"service_name\":");
+    append_json_string(out, t.service_name);
+    out.append(",\"created_at\":");
     out.append(std::to_string(t.created_at));
     out.push_back('}');
+    return out;
+}
+
+std::string build_distributed_json(const DistributedTraceResult& dist) {
+    std::string out;
+    out.reserve(1024 + dist.spans.size() * 512);
+    out.append("{\"trace_id\":");
+    append_json_string(out, dist.trace_id);
+    out.append(",\"truncated\":");
+    out.append(dist.truncated ? "true" : "false");
+    out.append(",\"span_count\":");
+    out.append(std::to_string(dist.spans.size()));
+    out.append(",\"service_count\":");
+    out.append(std::to_string(dist.service_count));
+    out.append(",\"root_count\":");
+    out.append(std::to_string(dist.root_count));
+    out.append(",\"orphan_count\":");
+    out.append(std::to_string(dist.orphan_count));
+    out.append(",\"error_spans\":");
+    out.append(std::to_string(dist.error_spans));
+    out.append(",\"total_queries\":");
+    out.append(std::to_string(dist.total_queries));
+    out.append(",\"total_http\":");
+    out.append(std::to_string(dist.total_http));
+    out.append(",\"total_redis\":");
+    out.append(std::to_string(dist.total_redis));
+    out.append(",\"min_wall_start_ns\":");
+    out.append(std::to_string(dist.min_wall_start_ns));
+    out.append(",\"max_wall_end_ns\":");
+    out.append(std::to_string(dist.max_wall_end_ns));
+    out.append(",\"total_duration_ns\":");
+    out.append(std::to_string(dist.total_duration_ns));
+    out.append(",\"services\":[");
+    for (size_t i = 0; i < dist.services.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        append_json_string(out, dist.services[i]);
+    }
+    out.append("],\"spans\":[");
+    for (size_t i = 0; i < dist.spans.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        const auto& sp = dist.spans[i];
+        out.append("{\"summary\":");
+        out.append(summary_to_json(sp.summary));
+        out.append(",\"parent_trace_id\":");
+        out.append(std::to_string(sp.parent_trace_id));
+        out.append(",\"parent_http_index\":");
+        out.append(std::to_string(sp.parent_http_index));
+        out.append(",\"depth\":");
+        out.append(std::to_string(sp.depth));
+        out.append(",\"rel_start_ns\":");
+        out.append(std::to_string(sp.rel_start_ns));
+        out.append(",\"orphan\":");
+        out.append(sp.orphan ? "true" : "false");
+        out.append(",\"link_type\":");
+        append_json_string(out, sp.link_type);
+        out.append(",\"outbound_links\":[");
+        for (size_t li = 0; li < sp.outbound_links.size(); ++li) {
+            if (li > 0) out.push_back(',');
+            const auto& lnk = sp.outbound_links[li];
+            out.append("{\"http_index\":");
+            out.append(std::to_string(lnk.http_index));
+            out.append(",\"child_span_id\":");
+            append_json_string(out, lnk.child_span_id);
+            out.append(",\"method\":");
+            append_json_string(out, lnk.method);
+            out.append(",\"host\":");
+            append_json_string(out, lnk.host);
+            out.append(",\"path\":");
+            append_json_string(out, lnk.path);
+            out.append(",\"start_ns\":");
+            out.append(std::to_string(lnk.start_ns));
+            out.append(",\"duration_ns\":");
+            out.append(std::to_string(lnk.duration_ns));
+            out.append(",\"status_code\":");
+            out.append(std::to_string(lnk.status_code));
+            out.append(",\"error\":");
+            out.append(lnk.error ? "true" : "false");
+            out.append(",\"child_trace_id\":");
+            out.append(std::to_string(lnk.child_trace_id));
+            out.push_back('}');
+        }
+        out.append("]}");
+    }
+    out.append("]}");
     return out;
 }
 
@@ -700,6 +793,8 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::ConnectionReused)) != 0 ? "true" : "false");
         out.append(",\"async\":");
         out.append((h.flags & static_cast<uint8_t>(inspector::HttpFlags::Async)) != 0 ? "true" : "false");
+        out.append(",\"child_span_id\":");
+        append_json_string(out, inspector::format_span_id(h.child_span_id));
         out.push_back('}');
     }
 
@@ -2685,9 +2780,16 @@ void HttpServer::handle_http_client(int fd) {
         const bool redis_only = (redis_s == "1" || redis_s == "true");
         const std::string trig_s = get_query_param(query, "triggered");
         const bool triggered_only = (trig_s == "1" || trig_s == "true");
+        const std::string trace_id_filter = get_query_param(query, "trace_id");
 
-        const auto traces = storage_.list_traces(
-            limit, uri_filter, after_id, pinned_only, errors_only, redis_only, triggered_only);
+        const auto traces = storage_.list_traces(limit,
+                                                 uri_filter,
+                                                 after_id,
+                                                 pinned_only,
+                                                 errors_only,
+                                                 redis_only,
+                                                 triggered_only,
+                                                 trace_id_filter);
         std::string body = "{\"traces\":[";
         for (size_t i = 0; i < traces.size(); ++i) {
             if (i > 0) {
@@ -2696,6 +2798,44 @@ void HttpServer::handle_http_client(int fd) {
             body.append(summary_to_json(traces[i]));
         }
         body.append("]}");
+        send_http_response(fd, 200, "OK", "application/json", body);
+        ::close(fd);
+        return;
+    }
+
+    if (method == "GET" && path.starts_with("/api/distributed/")) {
+        const std::string_view tid_part = path.substr(17);
+        uint64_t tid_hi = 0;
+        uint64_t tid_lo = 0;
+        if (!inspector::parse_trace_id_hex(tid_part, tid_hi, tid_lo)) {
+            send_http_response(fd,
+                               400,
+                               "Bad Request",
+                               "application/json",
+                               "{\"error\":\"invalid trace_id (expected 32 lowercase hex chars)\"}");
+            ::close(fd);
+            return;
+        }
+        const DistributedTraceResult dist = storage_.get_distributed_trace(tid_part);
+        if (!dist.ok) {
+            send_http_response(fd,
+                               500,
+                               "Internal Server Error",
+                               "application/json",
+                               "{\"error\":\"failed to query distributed trace\"}");
+            ::close(fd);
+            return;
+        }
+        if (!dist.found) {
+            send_http_response(fd,
+                               404,
+                               "Not Found",
+                               "application/json",
+                               "{\"error\":\"distributed trace not found\"}");
+            ::close(fd);
+            return;
+        }
+        const std::string body = build_distributed_json(dist);
         send_http_response(fd, 200, "OK", "application/json", body);
         ::close(fd);
         return;

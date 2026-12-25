@@ -394,6 +394,11 @@ int main(int argc, char** argv) {
             summary.redis_time_ns = analysis.redis_analysis.total_redis_ns;
             summary.redis_errors = static_cast<uint32_t>(analysis.redis_analysis.error_count);
             summary.trigger_flags = trace.trigger_flags;
+            summary.trace_id = inspector::format_trace_id(
+                trace.trace_context.trace_id_hi, trace.trace_context.trace_id_lo);
+            summary.span_id = inspector::format_span_id(trace.trace_context.span_id);
+            summary.parent_span_id = inspector::format_span_id(trace.trace_context.parent_span_id);
+            summary.service_name = trace.trace_context.service_name;
             summary.pinned = false;
             summary.created_at = static_cast<int64_t>(std::time(nullptr));
             http_server.notify_trace(summary);
