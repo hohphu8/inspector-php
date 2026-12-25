@@ -62,7 +62,7 @@ void append_json_i64_or_null(std::string& out, bool present, int64_t v) {
 
 std::string summary_to_json(const StoredTraceSummary& t) {
     std::string out;
-    out.reserve(256 + t.method.size() + t.uri.size() + t.top_symbol.size());
+    out.reserve(288 + t.method.size() + t.uri.size() + t.endpoint.size() + t.top_symbol.size());
     out.append("{\"id\":");
     out.append(std::to_string(t.id));
     out.append(",\"pid\":");
@@ -78,6 +78,8 @@ std::string summary_to_json(const StoredTraceSummary& t) {
     append_json_string(out, t.method);
     out.append(",\"uri\":");
     append_json_string(out, t.uri);
+    out.append(",\"endpoint\":");
+    append_json_string(out, t.endpoint);
     out.append(",\"wall_start_ns\":");
     out.append(std::to_string(t.wall_start_ns));
     out.append(",\"duration_ns\":");
@@ -1732,6 +1734,383 @@ bool parse_positive_id(std::string_view s, int64_t& out_id) noexcept {
     return true;
 }
 
+bool parse_trends_window(std::string_view s, int64_t& out_seconds) noexcept {
+    if (s.empty()) {
+        out_seconds = 3600;
+        return true;
+    }
+    if (s == "15m") {
+        out_seconds = 900;
+        return true;
+    }
+    if (s == "1h") {
+        out_seconds = 3600;
+        return true;
+    }
+    if (s == "6h") {
+        out_seconds = 21600;
+        return true;
+    }
+    if (s == "24h" || s == "1d") {
+        out_seconds = 86400;
+        return true;
+    }
+    if (s == "7d") {
+        out_seconds = 604800;
+        return true;
+    }
+    if (s == "30d") {
+        out_seconds = 2592000;
+        return true;
+    }
+    if (s == "all") {
+        out_seconds = 0;
+        return true;
+    }
+    for (const unsigned char c : s) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    int64_t v = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    constexpr int64_t kMaxWindowSec = 315360000;  // 10 years
+    if (ec != std::errc{} || ptr != s.data() + s.size() || v < 0 || v > kMaxWindowSec) {
+        return false;
+    }
+    out_seconds = v;
+    return true;
+}
+
+bool is_valid_trends_sort(std::string_view s) noexcept {
+    return s.empty() || s == "p95" || s == "p50" || s == "p99" || s == "avg" || s == "count" ||
+           s == "total_time" || s == "errors" || s == "n1";
+}
+
+bool parse_clamped_positive_size(std::string_view s,
+                                 size_t min_v,
+                                 size_t max_v,
+                                 size_t& out_v) noexcept {
+    if (s.empty()) {
+        return true;
+    }
+    for (const unsigned char c : s) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    uint64_t v = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size() || v == 0) {
+        return false;
+    }
+    if (v < min_v) {
+        out_v = min_v;
+    } else if (v > max_v) {
+        out_v = max_v;
+    } else {
+        out_v = static_cast<size_t>(v);
+    }
+    return true;
+}
+
+std::string build_trends_json(const TrendsResult& r) {
+    std::string out;
+    out.reserve(2048 + r.buckets.size() * 140 + r.endpoints.size() * 240 +
+                r.top_sql.size() * 220 + r.top_http.size() * 180 + r.top_redis.size() * 180);
+
+    out.append("{\"window_seconds\":");
+    out.append(std::to_string(r.window_seconds));
+    out.append(",\"truncated\":");
+    out.append(r.truncated ? "true" : "false");
+    out.append(",\"scan_limit\":");
+    out.append(std::to_string(r.scan_limit));
+    out.append(",\"since_ts\":");
+    out.append(std::to_string(r.since_ts));
+    out.append(",\"until_ts\":");
+    out.append(std::to_string(r.until_ts));
+    out.append(",\"endpoint_filter\":");
+    append_json_string(out, r.endpoint_filter);
+    out.append(",\"sort_by\":");
+    append_json_string(out, r.sort_by);
+
+    const auto& ov = r.overview;
+    out.append(",\"overview\":{\"total_requests\":");
+    out.append(std::to_string(ov.total_requests));
+    out.append(",\"unique_endpoints\":");
+    out.append(std::to_string(ov.unique_endpoints));
+    out.append(",\"p50_ns\":");
+    out.append(std::to_string(ov.p50_ns));
+    out.append(",\"p95_ns\":");
+    out.append(std::to_string(ov.p95_ns));
+    out.append(",\"p99_ns\":");
+    out.append(std::to_string(ov.p99_ns));
+    out.append(",\"avg_ns\":");
+    out.append(std::to_string(ov.avg_ns));
+    out.append(",\"max_ns\":");
+    out.append(std::to_string(ov.max_ns));
+    out.append(",\"min_ns\":");
+    out.append(std::to_string(ov.min_ns));
+    out.append(",\"avg_memory_bytes\":");
+    out.append(std::to_string(ov.avg_memory_bytes));
+    out.append(",\"max_memory_bytes\":");
+    out.append(std::to_string(ov.max_memory_bytes));
+    out.append(",\"error_requests\":");
+    out.append(std::to_string(ov.error_requests));
+    out.append(",\"error_rate_pct\":");
+    append_json_double(out, ov.error_rate_pct);
+    out.append(",\"n_plus_one_requests\":");
+    out.append(std::to_string(ov.n_plus_one_requests));
+    out.append(",\"total_queries\":");
+    out.append(std::to_string(ov.total_queries));
+    out.append(",\"total_http\":");
+    out.append(std::to_string(ov.total_http));
+    out.append(",\"total_redis\":");
+    out.append(std::to_string(ov.total_redis));
+    out.append(",\"has_trend\":");
+    out.append(ov.has_trend ? "true" : "false");
+    out.append(",\"prev_p50_ns\":");
+    if (ov.has_trend) {
+        out.append(std::to_string(ov.prev_p50_ns));
+    } else {
+        out.append("null");
+    }
+    out.append(",\"curr_p50_ns\":");
+    if (ov.has_trend) {
+        out.append(std::to_string(ov.curr_p50_ns));
+    } else {
+        out.append("null");
+    }
+    out.append(",\"trend_p50_pct\":");
+    if (ov.has_trend) {
+        append_json_double(out, ov.trend_p50_pct);
+    } else {
+        out.append("null");
+    }
+
+    out.append("},\"buckets\":[");
+    for (size_t i = 0; i < r.buckets.size(); ++i) {
+        const auto& b = r.buckets[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"bucket_start\":");
+        out.append(std::to_string(b.bucket_start));
+        out.append(",\"bucket_end\":");
+        out.append(std::to_string(b.bucket_end));
+        out.append(",\"count\":");
+        out.append(std::to_string(b.count));
+        out.append(",\"p50_ns\":");
+        out.append(std::to_string(b.p50_ns));
+        out.append(",\"p95_ns\":");
+        out.append(std::to_string(b.p95_ns));
+        out.append(",\"avg_ns\":");
+        out.append(std::to_string(b.avg_ns));
+        out.append(",\"error_count\":");
+        out.append(std::to_string(b.error_count));
+        out.append(",\"n_plus_one_count\":");
+        out.append(std::to_string(b.n_plus_one_count));
+        out.append(",\"avg_query_ns\":");
+        out.append(std::to_string(b.avg_query_ns));
+        out.append(",\"avg_http_ns\":");
+        out.append(std::to_string(b.avg_http_ns));
+        out.append(",\"avg_redis_ns\":");
+        out.append(std::to_string(b.avg_redis_ns));
+        out.push_back('}');
+    }
+
+    out.append("],\"endpoints\":[");
+    for (size_t i = 0; i < r.endpoints.size(); ++i) {
+        const auto& e = r.endpoints[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"endpoint\":");
+        append_json_string(out, e.endpoint);
+        out.append(",\"method\":");
+        append_json_string(out, e.method);
+        out.append(",\"request_count\":");
+        out.append(std::to_string(e.request_count));
+        out.append(",\"total_ns\":");
+        out.append(std::to_string(e.total_ns));
+        out.append(",\"p50_ns\":");
+        out.append(std::to_string(e.p50_ns));
+        out.append(",\"p95_ns\":");
+        out.append(std::to_string(e.p95_ns));
+        out.append(",\"p99_ns\":");
+        out.append(std::to_string(e.p99_ns));
+        out.append(",\"avg_ns\":");
+        out.append(std::to_string(e.avg_ns));
+        out.append(",\"max_ns\":");
+        out.append(std::to_string(e.max_ns));
+        out.append(",\"min_ns\":");
+        out.append(std::to_string(e.min_ns));
+        out.append(",\"avg_memory_bytes\":");
+        out.append(std::to_string(e.avg_memory_bytes));
+        out.append(",\"avg_queries\":");
+        append_json_double(out, e.avg_queries);
+        out.append(",\"avg_http\":");
+        append_json_double(out, e.avg_http);
+        out.append(",\"avg_redis\":");
+        append_json_double(out, e.avg_redis);
+        out.append(",\"n_plus_one_requests\":");
+        out.append(std::to_string(e.n_plus_one_requests));
+        out.append(",\"sql_error_requests\":");
+        out.append(std::to_string(e.sql_error_requests));
+        out.append(",\"http_error_requests\":");
+        out.append(std::to_string(e.http_error_requests));
+        out.append(",\"redis_error_requests\":");
+        out.append(std::to_string(e.redis_error_requests));
+        out.append(",\"error_requests\":");
+        out.append(std::to_string(e.error_requests));
+        out.append(",\"error_rate_pct\":");
+        append_json_double(out, e.error_rate_pct);
+        out.append(",\"has_trend\":");
+        out.append(e.has_trend ? "true" : "false");
+        out.append(",\"trend_p50_pct\":");
+        if (e.has_trend) {
+            append_json_double(out, e.trend_p50_pct);
+        } else {
+            out.append("null");
+        }
+        out.append(",\"last_trace_id\":");
+        out.append(std::to_string(e.last_trace_id));
+        out.append(",\"slowest_trace_id\":");
+        out.append(std::to_string(e.slowest_trace_id));
+        out.append(",\"last_seen_at\":");
+        out.append(std::to_string(e.last_seen_at));
+        out.push_back('}');
+    }
+
+    out.append("],\"top_sql\":[");
+    for (size_t i = 0; i < r.top_sql.size(); ++i) {
+        const auto& q = r.top_sql[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"fingerprint\":");
+        append_json_string(out, q.fingerprint);
+        out.append(",\"driver\":");
+        append_json_string(out, q.driver);
+        out.append(",\"origin_file\":");
+        append_json_string(out, q.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(q.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, q.origin_func);
+        out.append(",\"total_executions\":");
+        out.append(std::to_string(q.total_executions));
+        out.append(",\"request_count\":");
+        out.append(std::to_string(q.request_count));
+        out.append(",\"n_plus_one_requests\":");
+        out.append(std::to_string(q.n_plus_one_requests));
+        out.append(",\"error_count\":");
+        out.append(std::to_string(q.error_count));
+        out.append(",\"total_ns\":");
+        out.append(std::to_string(q.total_ns));
+        out.append(",\"max_ns\":");
+        out.append(std::to_string(q.max_ns));
+        out.append(",\"avg_ns\":");
+        out.append(std::to_string(q.avg_ns));
+        out.append(",\"sample_trace_id\":");
+        out.append(std::to_string(q.sample_trace_id));
+        out.push_back('}');
+    }
+
+    out.append("],\"top_http\":[");
+    for (size_t i = 0; i < r.top_http.size(); ++i) {
+        const auto& h = r.top_http[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"method\":");
+        append_json_string(out, h.method);
+        out.append(",\"host\":");
+        append_json_string(out, h.host);
+        out.append(",\"endpoint\":");
+        append_json_string(out, h.endpoint);
+        out.append(",\"total_calls\":");
+        out.append(std::to_string(h.total_calls));
+        out.append(",\"request_count\":");
+        out.append(std::to_string(h.request_count));
+        out.append(",\"error_count\":");
+        out.append(std::to_string(h.error_count));
+        out.append(",\"error_rate_pct\":");
+        append_json_double(out, h.error_rate_pct);
+        out.append(",\"repeated_requests\":");
+        out.append(std::to_string(h.repeated_requests));
+        out.append(",\"total_ns\":");
+        out.append(std::to_string(h.total_ns));
+        out.append(",\"max_ns\":");
+        out.append(std::to_string(h.max_ns));
+        out.append(",\"avg_ns\":");
+        out.append(std::to_string(h.avg_ns));
+        out.append(",\"sample_trace_id\":");
+        out.append(std::to_string(h.sample_trace_id));
+        out.push_back('}');
+    }
+
+    out.append("],\"top_redis\":[");
+    for (size_t i = 0; i < r.top_redis.size(); ++i) {
+        const auto& rd = r.top_redis[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"command\":");
+        append_json_string(out, rd.command);
+        out.append(",\"key_pattern\":");
+        append_json_string(out, rd.key_pattern);
+        out.append(",\"client\":");
+        append_json_string(out, rd.client);
+        out.append(",\"total_calls\":");
+        out.append(std::to_string(rd.total_calls));
+        out.append(",\"request_count\":");
+        out.append(std::to_string(rd.request_count));
+        out.append(",\"error_count\":");
+        out.append(std::to_string(rd.error_count));
+        out.append(",\"repeated_requests\":");
+        out.append(std::to_string(rd.repeated_requests));
+        out.append(",\"hit_count\":");
+        out.append(std::to_string(rd.hit_count));
+        out.append(",\"miss_count\":");
+        out.append(std::to_string(rd.miss_count));
+        out.append(",\"hit_rate_pct\":");
+        if (rd.hit_rate_pct >= 0.0) {
+            append_json_double(out, rd.hit_rate_pct);
+        } else {
+            out.append("null");
+        }
+        out.append(",\"total_ns\":");
+        out.append(std::to_string(rd.total_ns));
+        out.append(",\"max_ns\":");
+        out.append(std::to_string(rd.max_ns));
+        out.append(",\"avg_ns\":");
+        out.append(std::to_string(rd.avg_ns));
+        out.append(",\"sample_trace_id\":");
+        out.append(std::to_string(rd.sample_trace_id));
+        out.push_back('}');
+    }
+
+    out.append("],\"slowest_traces\":[");
+    for (size_t i = 0; i < r.slowest_traces.size(); ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append(summary_to_json(r.slowest_traces[i]));
+    }
+
+    out.append("],\"recent_traces\":[");
+    for (size_t i = 0; i < r.recent_traces.size(); ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append(summary_to_json(r.recent_traces[i]));
+    }
+
+    out.append("]}");
+    return out;
+}
+
 }  // namespace
 
 HttpServer::~HttpServer() {
@@ -2162,6 +2541,65 @@ void HttpServer::handle_http_client(int fd) {
             ::close(fd);
             return;
         }
+    }
+
+    if (method == "GET" && path == "/api/trends") {
+        TrendsQuery tq;
+        const std::string window_s = get_query_param(query, "window");
+        if (!parse_trends_window(window_s, tq.window_seconds)) {
+            send_http_response(
+                fd,
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"invalid window (expected 15m, 1h, 6h, 24h, 7d, 30d, all, or seconds)\"}");
+            ::close(fd);
+            return;
+        }
+        const std::string sort_s = get_query_param(query, "sort");
+        if (!is_valid_trends_sort(sort_s)) {
+            send_http_response(
+                fd,
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"invalid sort (expected p95, p50, p99, avg, count, total_time, errors, or n1)\"}");
+            ::close(fd);
+            return;
+        }
+        if (!sort_s.empty()) {
+            tq.sort_by = sort_s;
+        }
+        const std::string limit_s = get_query_param(query, "limit");
+        if (!parse_clamped_positive_size(limit_s, 1, 200, tq.limit)) {
+            send_http_response(
+                fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid limit\"}");
+            ::close(fd);
+            return;
+        }
+        const std::string buckets_s = get_query_param(query, "buckets");
+        if (!parse_clamped_positive_size(buckets_s, 4, 120, tq.bucket_count)) {
+            send_http_response(
+                fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid buckets\"}");
+            ::close(fd);
+            return;
+        }
+        tq.endpoint_filter = get_query_param(query, "endpoint");
+
+        const TrendsResult result = storage_.get_trends(tq);
+        if (!result.ok) {
+            send_http_response(fd,
+                               500,
+                               "Internal Server Error",
+                               "application/json",
+                               "{\"error\":\"failed to compute trends\"}");
+            ::close(fd);
+            return;
+        }
+        const std::string body = build_trends_json(result);
+        send_http_response(fd, 200, "OK", "application/json", body);
+        ::close(fd);
+        return;
     }
 
     if (method == "GET" && path == "/api/compare") {
