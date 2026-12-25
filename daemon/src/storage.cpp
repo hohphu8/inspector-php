@@ -4,9 +4,17 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <unordered_map>
+
+#include "inspector/error.hpp"
+#include "inspector/http.hpp"
+#include "inspector/query.hpp"
+#include "inspector/redis.hpp"
 
 namespace inspectord {
 
@@ -26,6 +34,7 @@ CREATE TABLE IF NOT EXISTS traces (
     flags             INTEGER NOT NULL,
     method            TEXT    NOT NULL,
     uri               TEXT    NOT NULL,
+    endpoint          TEXT    NOT NULL DEFAULT '',
     wall_start_ns     INTEGER NOT NULL,
     duration_ns       INTEGER NOT NULL,
     peak_memory_bytes INTEGER NOT NULL,
@@ -79,6 +88,58 @@ CREATE TABLE IF NOT EXISTS trace_functions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_trace_functions_trace ON trace_functions(trace_id);
+
+CREATE TABLE IF NOT EXISTS trace_query_stats (
+    trace_id          INTEGER NOT NULL REFERENCES traces(id) ON DELETE CASCADE,
+    fingerprint       TEXT    NOT NULL,
+    driver            TEXT    NOT NULL DEFAULT 'pdo',
+    origin_file       TEXT    NOT NULL DEFAULT '',
+    origin_line       INTEGER NOT NULL DEFAULT 0,
+    origin_func       TEXT    NOT NULL DEFAULT '',
+    exec_count        INTEGER NOT NULL,
+    total_ns          INTEGER NOT NULL,
+    max_ns            INTEGER NOT NULL,
+    error_count       INTEGER NOT NULL DEFAULT 0,
+    is_n_plus_one     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_tqs_trace ON trace_query_stats(trace_id);
+
+CREATE TABLE IF NOT EXISTS trace_http_stats (
+    trace_id          INTEGER NOT NULL REFERENCES traces(id) ON DELETE CASCADE,
+    method            TEXT    NOT NULL,
+    host              TEXT    NOT NULL,
+    endpoint          TEXT    NOT NULL,
+    origin_file       TEXT    NOT NULL DEFAULT '',
+    origin_line       INTEGER NOT NULL DEFAULT 0,
+    origin_func       TEXT    NOT NULL DEFAULT '',
+    exec_count        INTEGER NOT NULL,
+    total_ns          INTEGER NOT NULL,
+    max_ns            INTEGER NOT NULL,
+    error_count       INTEGER NOT NULL DEFAULT 0,
+    is_repeated       INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_ths_trace ON trace_http_stats(trace_id);
+
+CREATE TABLE IF NOT EXISTS trace_redis_stats (
+    trace_id          INTEGER NOT NULL REFERENCES traces(id) ON DELETE CASCADE,
+    command           TEXT    NOT NULL,
+    key_pattern       TEXT    NOT NULL DEFAULT '',
+    client            TEXT    NOT NULL DEFAULT 'unknown',
+    origin_file       TEXT    NOT NULL DEFAULT '',
+    origin_line       INTEGER NOT NULL DEFAULT 0,
+    origin_func       TEXT    NOT NULL DEFAULT '',
+    exec_count        INTEGER NOT NULL,
+    total_ns          INTEGER NOT NULL,
+    max_ns            INTEGER NOT NULL,
+    error_count       INTEGER NOT NULL DEFAULT 0,
+    hit_count         INTEGER NOT NULL DEFAULT 0,
+    miss_count        INTEGER NOT NULL DEFAULT 0,
+    is_repeated       INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_trs_trace ON trace_redis_stats(trace_id);
 )SQL";
 
 const inspector::Symbol* find_symbol(const inspector::TraceData& data, uint32_t id) noexcept {
@@ -143,8 +204,9 @@ bool Storage::open(const std::string& db_path) {
     // v5 adds pinned column + idx_traces_pinned_created for CK19 retention and auto-cleanup.
     // v6 adds error_count and uncaught_count for CK20 exception & PHP error instrumentation.
     // v7 adds redis_count, redis_time_ns, and redis_errors for CK21 Redis instrumentation.
+    // v8 adds traces.endpoint and domain stats tables (SQL/HTTP/Redis) for CK22 Performance Trends.
     constexpr int kQueryHttpBackfillVersion = 4;
-    constexpr int kCurrentSchemaVersion = 7;
+    constexpr int kCurrentSchemaVersion = 8;
 
     int user_version = 0;
     {
@@ -206,8 +268,12 @@ bool Storage::open(const std::string& db_path) {
                        "ALTER TABLE traces ADD COLUMN redis_time_ns INTEGER NOT NULL DEFAULT 0;") ||
         !ensure_column("redis_errors",
                        "ALTER TABLE traces ADD COLUMN redis_errors INTEGER NOT NULL DEFAULT 0;") ||
+        !ensure_column("endpoint",
+                       "ALTER TABLE traces ADD COLUMN endpoint TEXT NOT NULL DEFAULT '';") ||
         !exec_sql("CREATE INDEX IF NOT EXISTS idx_traces_pinned_created "
-                  "ON traces(pinned, created_at, id);")) {
+                  "ON traces(pinned, created_at, id);") ||
+        !exec_sql("CREATE INDEX IF NOT EXISTS idx_traces_created_endpoint "
+                  "ON traces(created_at DESC, endpoint);")) {
         close();
         return false;
     }
@@ -300,9 +366,10 @@ bool Storage::open(const std::string& db_path) {
                     }
                     char ver_sql[64];
                     std::snprintf(
-                        ver_sql, sizeof(ver_sql), "PRAGMA user_version = %d;", kCurrentSchemaVersion);
+                        ver_sql, sizeof(ver_sql), "PRAGMA user_version = %d;", kQueryHttpBackfillVersion);
                     if (ok && exec_sql(ver_sql) && exec_sql("COMMIT;")) {
                         migrated = true;
+                        user_version = kQueryHttpBackfillVersion;
                         if (corrupt_blobs > 0) {
                             std::fprintf(
                                 stderr,
@@ -319,10 +386,274 @@ bool Storage::open(const std::string& db_path) {
             close();
             return false;
         }
-    } else if (user_version < kCurrentSchemaVersion) {
-        char ver_sql[64];
-        std::snprintf(ver_sql, sizeof(ver_sql), "PRAGMA user_version = %d;", kCurrentSchemaVersion);
-        if (!exec_sql(ver_sql)) {
+    }
+
+    if (user_version < kCurrentSchemaVersion) {
+        bool migrated_v8 = false;
+        {
+            StmtGuard sel;
+            StmtGuard upd_ep;
+            StmtGuard del_q;
+            StmtGuard del_h;
+            StmtGuard del_r;
+            StmtGuard ins_q;
+            StmtGuard ins_h;
+            StmtGuard ins_r;
+
+            constexpr const char* kSelSql =
+                "SELECT id, method, uri, raw_trace FROM traces "
+                "WHERE id > ?1 ORDER BY id ASC LIMIT 128;";
+            constexpr const char* kUpdEpSql = "UPDATE traces SET endpoint = ?1 WHERE id = ?2;";
+            constexpr const char* kDelQSql = "DELETE FROM trace_query_stats WHERE trace_id = ?1;";
+            constexpr const char* kDelHSql = "DELETE FROM trace_http_stats WHERE trace_id = ?1;";
+            constexpr const char* kDelRSql = "DELETE FROM trace_redis_stats WHERE trace_id = ?1;";
+            constexpr const char* kInsQSql =
+                "INSERT INTO trace_query_stats (trace_id, fingerprint, driver, origin_file, "
+                "origin_line, origin_func, exec_count, total_ns, max_ns, error_count, is_n_plus_one) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);";
+            constexpr const char* kInsHSql =
+                "INSERT INTO trace_http_stats (trace_id, method, host, endpoint, origin_file, "
+                "origin_line, origin_func, exec_count, total_ns, max_ns, error_count, is_repeated) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);";
+            constexpr const char* kInsRSql =
+                "INSERT INTO trace_redis_stats (trace_id, command, key_pattern, client, origin_file, "
+                "origin_line, origin_func, exec_count, total_ns, max_ns, error_count, hit_count, "
+                "miss_count, is_repeated) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);";
+
+            if (sqlite3_prepare_v2(db_, kSelSql, -1, sel.put(), nullptr) == SQLITE_OK &&
+                sqlite3_prepare_v2(db_, kUpdEpSql, -1, upd_ep.put(), nullptr) == SQLITE_OK &&
+                sqlite3_prepare_v2(db_, kDelQSql, -1, del_q.put(), nullptr) == SQLITE_OK &&
+                sqlite3_prepare_v2(db_, kDelHSql, -1, del_h.put(), nullptr) == SQLITE_OK &&
+                sqlite3_prepare_v2(db_, kDelRSql, -1, del_r.put(), nullptr) == SQLITE_OK &&
+                sqlite3_prepare_v2(db_, kInsQSql, -1, ins_q.put(), nullptr) == SQLITE_OK &&
+                sqlite3_prepare_v2(db_, kInsHSql, -1, ins_h.put(), nullptr) == SQLITE_OK &&
+                sqlite3_prepare_v2(db_, kInsRSql, -1, ins_r.put(), nullptr) == SQLITE_OK &&
+                exec_sql("BEGIN IMMEDIATE;")) {
+                struct V8Row {
+                    int64_t id = 0;
+                    std::string endpoint;
+                    inspector::QueryAnalysis qa;
+                    inspector::HttpAnalysis ha;
+                    inspector::RedisAnalysis ra;
+                };
+                std::vector<V8Row> batch;
+                batch.reserve(128);
+                int64_t last_id = 0;
+                bool ok = true;
+
+                while (ok) {
+                    batch.clear();
+                    sqlite3_reset(sel.get());
+                    sqlite3_clear_bindings(sel.get());
+                    sqlite3_bind_int64(sel.get(), 1, last_id);
+                    int step_rc = SQLITE_OK;
+                    while ((step_rc = sqlite3_step(sel.get())) == SQLITE_ROW) {
+                        V8Row r;
+                        r.id = sqlite3_column_int64(sel.get(), 0);
+                        last_id = r.id;
+                        const auto* m =
+                            reinterpret_cast<const char*>(sqlite3_column_text(sel.get(), 1));
+                        const auto* u =
+                            reinterpret_cast<const char*>(sqlite3_column_text(sel.get(), 2));
+                        r.endpoint =
+                            normalize_trace_endpoint(m != nullptr ? m : "", u != nullptr ? u : "");
+                        const auto* blob =
+                            static_cast<const uint8_t*>(sqlite3_column_blob(sel.get(), 3));
+                        const int blob_sz = sqlite3_column_bytes(sel.get(), 3);
+                        if (blob != nullptr && blob_sz > 0) {
+                            inspector::TraceData tr;
+                            if (inspector::deserialize_trace(
+                                    std::span<const uint8_t>(blob, static_cast<size_t>(blob_sz)),
+                                    tr)) {
+                                r.qa = inspector::analyze_queries(tr.queries);
+                                r.ha = inspector::analyze_http(tr.http_requests);
+                                r.ra = inspector::analyze_redis(tr.redis_commands);
+                            }
+                        }
+                        batch.push_back(std::move(r));
+                    }
+                    if (step_rc != SQLITE_DONE) {
+                        ok = false;
+                        break;
+                    }
+                    if (batch.empty()) {
+                        break;
+                    }
+
+                    for (const auto& r : batch) {
+                        sqlite3_reset(upd_ep.get());
+                        sqlite3_clear_bindings(upd_ep.get());
+                        sqlite3_bind_text(upd_ep.get(),
+                                          1,
+                                          r.endpoint.data(),
+                                          static_cast<int>(r.endpoint.size()),
+                                          SQLITE_TRANSIENT);
+                        sqlite3_bind_int64(upd_ep.get(), 2, r.id);
+                        if (sqlite3_step(upd_ep.get()) != SQLITE_DONE) {
+                            ok = false;
+                            break;
+                        }
+
+                        for (sqlite3_stmt* ds : {del_q.get(), del_h.get(), del_r.get()}) {
+                            sqlite3_reset(ds);
+                            sqlite3_clear_bindings(ds);
+                            sqlite3_bind_int64(ds, 1, r.id);
+                            if (sqlite3_step(ds) != SQLITE_DONE) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
+
+                        for (const auto& g : r.qa.groups) {
+                            const char* drv =
+                                inspector::query_group_driver_str(g.has_pdo, g.has_mysqli);
+                            sqlite3_reset(ins_q.get());
+                            sqlite3_clear_bindings(ins_q.get());
+                            sqlite3_bind_int64(ins_q.get(), 1, r.id);
+                            sqlite3_bind_text(ins_q.get(),
+                                              2,
+                                              g.fingerprint.data(),
+                                              static_cast<int>(g.fingerprint.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_text(ins_q.get(), 3, drv, -1, SQLITE_TRANSIENT);
+                            sqlite3_bind_text(ins_q.get(),
+                                              4,
+                                              g.origin_file.data(),
+                                              static_cast<int>(g.origin_file.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_int64(
+                                ins_q.get(), 5, static_cast<sqlite3_int64>(g.origin_line));
+                            sqlite3_bind_text(ins_q.get(),
+                                              6,
+                                              g.origin_func.data(),
+                                              static_cast<int>(g.origin_func.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_int64(
+                                ins_q.get(), 7, static_cast<sqlite3_int64>(g.count));
+                            sqlite3_bind_int64(
+                                ins_q.get(), 8, static_cast<sqlite3_int64>(g.total_ns));
+                            sqlite3_bind_int64(
+                                ins_q.get(), 9, static_cast<sqlite3_int64>(g.max_ns));
+                            sqlite3_bind_int64(
+                                ins_q.get(), 10, static_cast<sqlite3_int64>(g.error_count));
+                            sqlite3_bind_int(ins_q.get(), 11, g.is_n_plus_one ? 1 : 0);
+                            if (sqlite3_step(ins_q.get()) != SQLITE_DONE) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
+
+                        for (const auto& g : r.ha.groups) {
+                            sqlite3_reset(ins_h.get());
+                            sqlite3_clear_bindings(ins_h.get());
+                            sqlite3_bind_int64(ins_h.get(), 1, r.id);
+                            sqlite3_bind_text(ins_h.get(),
+                                              2,
+                                              g.method.data(),
+                                              static_cast<int>(g.method.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_text(ins_h.get(),
+                                              3,
+                                              g.host.data(),
+                                              static_cast<int>(g.host.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_text(ins_h.get(),
+                                              4,
+                                              g.endpoint.data(),
+                                              static_cast<int>(g.endpoint.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_text(ins_h.get(),
+                                              5,
+                                              g.origin_file.data(),
+                                              static_cast<int>(g.origin_file.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_int64(
+                                ins_h.get(), 6, static_cast<sqlite3_int64>(g.origin_line));
+                            sqlite3_bind_text(ins_h.get(),
+                                              7,
+                                              g.origin_func.data(),
+                                              static_cast<int>(g.origin_func.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_int64(
+                                ins_h.get(), 8, static_cast<sqlite3_int64>(g.count));
+                            sqlite3_bind_int64(
+                                ins_h.get(), 9, static_cast<sqlite3_int64>(g.total_ns));
+                            sqlite3_bind_int64(
+                                ins_h.get(), 10, static_cast<sqlite3_int64>(g.max_ns));
+                            sqlite3_bind_int64(
+                                ins_h.get(), 11, static_cast<sqlite3_int64>(g.error_count));
+                            sqlite3_bind_int(ins_h.get(), 12, g.is_repeated ? 1 : 0);
+                            if (sqlite3_step(ins_h.get()) != SQLITE_DONE) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
+
+                        for (const auto& g : r.ra.groups) {
+                            const char* cli = inspector::redis_client_str(g.client);
+                            sqlite3_reset(ins_r.get());
+                            sqlite3_clear_bindings(ins_r.get());
+                            sqlite3_bind_int64(ins_r.get(), 1, r.id);
+                            sqlite3_bind_text(ins_r.get(),
+                                              2,
+                                              g.command.data(),
+                                              static_cast<int>(g.command.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_text(ins_r.get(),
+                                              3,
+                                              g.key_pattern.data(),
+                                              static_cast<int>(g.key_pattern.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_text(ins_r.get(), 4, cli, -1, SQLITE_TRANSIENT);
+                            sqlite3_bind_text(ins_r.get(),
+                                              5,
+                                              g.origin_file.data(),
+                                              static_cast<int>(g.origin_file.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_int64(
+                                ins_r.get(), 6, static_cast<sqlite3_int64>(g.origin_line));
+                            sqlite3_bind_text(ins_r.get(),
+                                              7,
+                                              g.origin_func.data(),
+                                              static_cast<int>(g.origin_func.size()),
+                                              SQLITE_TRANSIENT);
+                            sqlite3_bind_int64(
+                                ins_r.get(), 8, static_cast<sqlite3_int64>(g.count));
+                            sqlite3_bind_int64(
+                                ins_r.get(), 9, static_cast<sqlite3_int64>(g.total_ns));
+                            sqlite3_bind_int64(
+                                ins_r.get(), 10, static_cast<sqlite3_int64>(g.max_ns));
+                            sqlite3_bind_int64(
+                                ins_r.get(), 11, static_cast<sqlite3_int64>(g.error_count));
+                            sqlite3_bind_int64(
+                                ins_r.get(), 12, static_cast<sqlite3_int64>(g.hit_count));
+                            sqlite3_bind_int64(
+                                ins_r.get(), 13, static_cast<sqlite3_int64>(g.miss_count));
+                            sqlite3_bind_int(ins_r.get(), 14, g.is_repeated ? 1 : 0);
+                            if (sqlite3_step(ins_r.get()) != SQLITE_DONE) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
+                    }
+                }
+
+                char ver_sql[64];
+                std::snprintf(
+                    ver_sql, sizeof(ver_sql), "PRAGMA user_version = %d;", kCurrentSchemaVersion);
+                if (ok && exec_sql(ver_sql) && exec_sql("COMMIT;")) {
+                    migrated_v8 = true;
+                } else {
+                    (void)exec_sql("ROLLBACK;");
+                }
+            }
+        }
+        if (!migrated_v8) {
             close();
             return false;
         }
@@ -355,6 +686,36 @@ bool Storage::exec_sql(const char* sql) const {
     return true;
 }
 
+std::string normalize_trace_endpoint(std::string_view method, std::string_view uri) {
+    std::string m;
+    m.reserve(std::min<size_t>(method.size(), 16));
+    for (unsigned char c : method) {
+        if (m.size() >= 16) break;
+        if (c >= 'a' && c <= 'z') {
+            m.push_back(static_cast<char>(c - 'a' + 'A'));
+        } else if (c >= 0x21 && c <= 0x7E) {
+            m.push_back(static_cast<char>(c));
+        }
+    }
+    if (m.empty()) {
+        m = "GET";
+    }
+
+    // Strip query string and fragment before normalizing path segments.
+    const size_t q = uri.find_first_of("?#");
+    std::string_view path = (q == std::string_view::npos) ? uri : uri.substr(0, q);
+    if (path.empty()) {
+        path = "/";
+    }
+    const std::string norm_path = inspector::normalize_http_path(path);
+    std::string out;
+    out.reserve(m.size() + 1 + norm_path.size());
+    out.append(m);
+    out.push_back(' ');
+    out.append(norm_path);
+    return inspector::truncate_utf8(out, 256);
+}
+
 int64_t Storage::insert_trace(const inspector::TraceData& trace,
                               const inspector::AnalysisResult& analysis,
                               std::span<const uint8_t> raw_bytes) {
@@ -381,13 +742,13 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
 
     constexpr const char* kInsertTraceSql =
         "INSERT INTO traces ("
-        "pid, mode, flags, method, uri, wall_start_ns, duration_ns, peak_memory_bytes, "
+        "pid, mode, flags, method, uri, endpoint, wall_start_ns, duration_ns, peak_memory_bytes, "
         "symbol_count, event_count, dropped_events, total_calls, balanced, incomplete, "
         "fiber_switches, query_count, query_time_ns, n_plus_one_count, query_errors, "
         "http_count, http_time_ns, http_errors, http_repeated_count, "
         "error_count, uncaught_count, redis_count, redis_time_ns, redis_errors, "
         "top_symbol, top_self_ns, raw_trace"
-        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31);";
+        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32);";
 
     constexpr const char* kInsertFnSql =
         "INSERT INTO trace_functions ("
@@ -396,16 +757,41 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
         "observed_self_ns, max_wall_ns, incomplete"
         ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);";
 
+    constexpr const char* kInsertQStatSql =
+        "INSERT INTO trace_query_stats (trace_id, fingerprint, driver, origin_file, "
+        "origin_line, origin_func, exec_count, total_ns, max_ns, error_count, is_n_plus_one) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);";
+
+    constexpr const char* kInsertHStatSql =
+        "INSERT INTO trace_http_stats (trace_id, method, host, endpoint, origin_file, "
+        "origin_line, origin_func, exec_count, total_ns, max_ns, error_count, is_repeated) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);";
+
+    constexpr const char* kInsertRStatSql =
+        "INSERT INTO trace_redis_stats (trace_id, command, key_pattern, client, origin_file, "
+        "origin_line, origin_func, exec_count, total_ns, max_ns, error_count, hit_count, "
+        "miss_count, is_repeated) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);";
+
     StmtGuard trace_stmt;
     StmtGuard fn_stmt;
+    StmtGuard qstat_stmt;
+    StmtGuard hstat_stmt;
+    StmtGuard rstat_stmt;
     if (sqlite3_prepare_v2(db_, kInsertTraceSql, -1, trace_stmt.put(), nullptr) != SQLITE_OK ||
-        sqlite3_prepare_v2(db_, kInsertFnSql, -1, fn_stmt.put(), nullptr) != SQLITE_OK) {
+        sqlite3_prepare_v2(db_, kInsertFnSql, -1, fn_stmt.put(), nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, kInsertQStatSql, -1, qstat_stmt.put(), nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, kInsertHStatSql, -1, hstat_stmt.put(), nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db_, kInsertRStatSql, -1, rstat_stmt.put(), nullptr) != SQLITE_OK) {
         (void)exec_sql("ROLLBACK;");
         return ids;
     }
 
     sqlite3_stmt* s = trace_stmt.get();
     sqlite3_stmt* fs = fn_stmt.get();
+    sqlite3_stmt* qs = qstat_stmt.get();
+    sqlite3_stmt* hs_st = hstat_stmt.get();
+    sqlite3_stmt* rs = rstat_stmt.get();
     ids.reserve(batch.size());
 
     for (const auto& item : batch) {
@@ -431,6 +817,8 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
                 stored_flags | static_cast<uint8_t>(inspector::TraceFlags::HasMemory));
         }
 
+        const std::string endpoint = normalize_trace_endpoint(trace.method, trace.uri);
+
         sqlite3_reset(s);
         sqlite3_clear_bindings(s);
         sqlite3_bind_int64(s, 1, static_cast<sqlite3_int64>(trace.header.pid));
@@ -438,15 +826,16 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
         sqlite3_bind_int(s, 3, static_cast<int>(stored_flags));
         sqlite3_bind_text(s, 4, trace.method.data(), static_cast<int>(trace.method.size()), SQLITE_TRANSIENT);
         sqlite3_bind_text(s, 5, trace.uri.data(), static_cast<int>(trace.uri.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(s, 6, static_cast<sqlite3_int64>(trace.header.wall_start_ns));
-        sqlite3_bind_int64(s, 7, static_cast<sqlite3_int64>(trace.header.duration_ns));
-        sqlite3_bind_int64(s, 8, static_cast<sqlite3_int64>(trace.header.peak_memory_bytes));
-        sqlite3_bind_int64(s, 9, static_cast<sqlite3_int64>(trace.header.symbol_count));
-        sqlite3_bind_int64(s, 10, static_cast<sqlite3_int64>(trace.header.event_count));
-        sqlite3_bind_int64(s, 11, static_cast<sqlite3_int64>(trace.header.dropped_events));
-        sqlite3_bind_int64(s, 12, static_cast<sqlite3_int64>(analysis.total_calls));
-        sqlite3_bind_int(s, 13, analysis.balanced ? 1 : 0);
-        sqlite3_bind_int(s, 14, analysis.incomplete ? 1 : 0);
+        sqlite3_bind_text(s, 6, endpoint.data(), static_cast<int>(endpoint.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s, 7, static_cast<sqlite3_int64>(trace.header.wall_start_ns));
+        sqlite3_bind_int64(s, 8, static_cast<sqlite3_int64>(trace.header.duration_ns));
+        sqlite3_bind_int64(s, 9, static_cast<sqlite3_int64>(trace.header.peak_memory_bytes));
+        sqlite3_bind_int64(s, 10, static_cast<sqlite3_int64>(trace.header.symbol_count));
+        sqlite3_bind_int64(s, 11, static_cast<sqlite3_int64>(trace.header.event_count));
+        sqlite3_bind_int64(s, 12, static_cast<sqlite3_int64>(trace.header.dropped_events));
+        sqlite3_bind_int64(s, 13, static_cast<sqlite3_int64>(analysis.total_calls));
+        sqlite3_bind_int(s, 14, analysis.balanced ? 1 : 0);
+        sqlite3_bind_int(s, 15, analysis.incomplete ? 1 : 0);
         uint32_t query_errors = 0;
         for (const auto& q : trace.queries) {
             if ((q.flags & static_cast<uint8_t>(inspector::QueryFlags::Error)) != 0) {
@@ -454,23 +843,23 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
             }
         }
 
-        sqlite3_bind_int64(s, 15, static_cast<sqlite3_int64>(analysis.fiber_switches));
-        sqlite3_bind_int64(s, 16, static_cast<sqlite3_int64>(analysis.query_analysis.total_queries));
-        sqlite3_bind_int64(s, 17, static_cast<sqlite3_int64>(analysis.query_analysis.total_query_ns));
-        sqlite3_bind_int64(s, 18, static_cast<sqlite3_int64>(analysis.query_analysis.n_plus_one_groups));
-        sqlite3_bind_int64(s, 19, static_cast<sqlite3_int64>(query_errors));
-        sqlite3_bind_int64(s, 20, static_cast<sqlite3_int64>(analysis.http_analysis.total_requests));
-        sqlite3_bind_int64(s, 21, static_cast<sqlite3_int64>(analysis.http_analysis.total_http_ns));
-        sqlite3_bind_int64(s, 22, static_cast<sqlite3_int64>(analysis.http_analysis.error_count));
-        sqlite3_bind_int64(s, 23, static_cast<sqlite3_int64>(analysis.http_analysis.repeated_groups));
-        sqlite3_bind_int64(s, 24, static_cast<sqlite3_int64>(analysis.error_analysis.total_errors));
-        sqlite3_bind_int64(s, 25, static_cast<sqlite3_int64>(analysis.error_analysis.uncaught_count));
-        sqlite3_bind_int64(s, 26, static_cast<sqlite3_int64>(analysis.redis_analysis.total_commands));
-        sqlite3_bind_int64(s, 27, static_cast<sqlite3_int64>(analysis.redis_analysis.total_redis_ns));
-        sqlite3_bind_int64(s, 28, static_cast<sqlite3_int64>(analysis.redis_analysis.error_count));
-        sqlite3_bind_text(s, 29, top_symbol.data(), static_cast<int>(top_symbol.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(s, 30, static_cast<sqlite3_int64>(top_self_ns));
-        sqlite3_bind_blob(s, 31, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s, 16, static_cast<sqlite3_int64>(analysis.fiber_switches));
+        sqlite3_bind_int64(s, 17, static_cast<sqlite3_int64>(analysis.query_analysis.total_queries));
+        sqlite3_bind_int64(s, 18, static_cast<sqlite3_int64>(analysis.query_analysis.total_query_ns));
+        sqlite3_bind_int64(s, 19, static_cast<sqlite3_int64>(analysis.query_analysis.n_plus_one_groups));
+        sqlite3_bind_int64(s, 20, static_cast<sqlite3_int64>(query_errors));
+        sqlite3_bind_int64(s, 21, static_cast<sqlite3_int64>(analysis.http_analysis.total_requests));
+        sqlite3_bind_int64(s, 22, static_cast<sqlite3_int64>(analysis.http_analysis.total_http_ns));
+        sqlite3_bind_int64(s, 23, static_cast<sqlite3_int64>(analysis.http_analysis.error_count));
+        sqlite3_bind_int64(s, 24, static_cast<sqlite3_int64>(analysis.http_analysis.repeated_groups));
+        sqlite3_bind_int64(s, 25, static_cast<sqlite3_int64>(analysis.error_analysis.total_errors));
+        sqlite3_bind_int64(s, 26, static_cast<sqlite3_int64>(analysis.error_analysis.uncaught_count));
+        sqlite3_bind_int64(s, 27, static_cast<sqlite3_int64>(analysis.redis_analysis.total_commands));
+        sqlite3_bind_int64(s, 28, static_cast<sqlite3_int64>(analysis.redis_analysis.total_redis_ns));
+        sqlite3_bind_int64(s, 29, static_cast<sqlite3_int64>(analysis.redis_analysis.error_count));
+        sqlite3_bind_text(s, 30, top_symbol.data(), static_cast<int>(top_symbol.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s, 31, static_cast<sqlite3_int64>(top_self_ns));
+        sqlite3_bind_blob(s, 32, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
 
         if (sqlite3_step(s) != SQLITE_DONE) {
             (void)exec_sql("ROLLBACK;");
@@ -512,6 +901,75 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
                 return ids;
             }
         }
+
+        for (const auto& g : analysis.query_analysis.groups) {
+            const char* drv = inspector::query_group_driver_str(g.has_pdo, g.has_mysqli);
+            sqlite3_reset(qs);
+            sqlite3_clear_bindings(qs);
+            sqlite3_bind_int64(qs, 1, trace_id);
+            sqlite3_bind_text(qs, 2, g.fingerprint.data(), static_cast<int>(g.fingerprint.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(qs, 3, drv, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(qs, 4, g.origin_file.data(), static_cast<int>(g.origin_file.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(qs, 5, static_cast<sqlite3_int64>(g.origin_line));
+            sqlite3_bind_text(qs, 6, g.origin_func.data(), static_cast<int>(g.origin_func.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(qs, 7, static_cast<sqlite3_int64>(g.count));
+            sqlite3_bind_int64(qs, 8, static_cast<sqlite3_int64>(g.total_ns));
+            sqlite3_bind_int64(qs, 9, static_cast<sqlite3_int64>(g.max_ns));
+            sqlite3_bind_int64(qs, 10, static_cast<sqlite3_int64>(g.error_count));
+            sqlite3_bind_int(qs, 11, g.is_n_plus_one ? 1 : 0);
+            if (sqlite3_step(qs) != SQLITE_DONE) {
+                (void)exec_sql("ROLLBACK;");
+                ids.clear();
+                return ids;
+            }
+        }
+
+        for (const auto& g : analysis.http_analysis.groups) {
+            sqlite3_reset(hs_st);
+            sqlite3_clear_bindings(hs_st);
+            sqlite3_bind_int64(hs_st, 1, trace_id);
+            sqlite3_bind_text(hs_st, 2, g.method.data(), static_cast<int>(g.method.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(hs_st, 3, g.host.data(), static_cast<int>(g.host.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(hs_st, 4, g.endpoint.data(), static_cast<int>(g.endpoint.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(hs_st, 5, g.origin_file.data(), static_cast<int>(g.origin_file.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(hs_st, 6, static_cast<sqlite3_int64>(g.origin_line));
+            sqlite3_bind_text(hs_st, 7, g.origin_func.data(), static_cast<int>(g.origin_func.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(hs_st, 8, static_cast<sqlite3_int64>(g.count));
+            sqlite3_bind_int64(hs_st, 9, static_cast<sqlite3_int64>(g.total_ns));
+            sqlite3_bind_int64(hs_st, 10, static_cast<sqlite3_int64>(g.max_ns));
+            sqlite3_bind_int64(hs_st, 11, static_cast<sqlite3_int64>(g.error_count));
+            sqlite3_bind_int(hs_st, 12, g.is_repeated ? 1 : 0);
+            if (sqlite3_step(hs_st) != SQLITE_DONE) {
+                (void)exec_sql("ROLLBACK;");
+                ids.clear();
+                return ids;
+            }
+        }
+
+        for (const auto& g : analysis.redis_analysis.groups) {
+            const char* cli = inspector::redis_client_str(g.client);
+            sqlite3_reset(rs);
+            sqlite3_clear_bindings(rs);
+            sqlite3_bind_int64(rs, 1, trace_id);
+            sqlite3_bind_text(rs, 2, g.command.data(), static_cast<int>(g.command.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(rs, 3, g.key_pattern.data(), static_cast<int>(g.key_pattern.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(rs, 4, cli, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(rs, 5, g.origin_file.data(), static_cast<int>(g.origin_file.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(rs, 6, static_cast<sqlite3_int64>(g.origin_line));
+            sqlite3_bind_text(rs, 7, g.origin_func.data(), static_cast<int>(g.origin_func.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(rs, 8, static_cast<sqlite3_int64>(g.count));
+            sqlite3_bind_int64(rs, 9, static_cast<sqlite3_int64>(g.total_ns));
+            sqlite3_bind_int64(rs, 10, static_cast<sqlite3_int64>(g.max_ns));
+            sqlite3_bind_int64(rs, 11, static_cast<sqlite3_int64>(g.error_count));
+            sqlite3_bind_int64(rs, 12, static_cast<sqlite3_int64>(g.hit_count));
+            sqlite3_bind_int64(rs, 13, static_cast<sqlite3_int64>(g.miss_count));
+            sqlite3_bind_int(rs, 14, g.is_repeated ? 1 : 0);
+            if (sqlite3_step(rs) != SQLITE_DONE) {
+                (void)exec_sql("ROLLBACK;");
+                ids.clear();
+                return ids;
+            }
+        }
     }
 
     if (!exec_sql("COMMIT;")) {
@@ -533,36 +991,39 @@ StoredTraceSummary read_summary_row(sqlite3_stmt* s) {
     row.flags = static_cast<uint8_t>(sqlite3_column_int(s, 3));
     const auto* method = reinterpret_cast<const char*>(sqlite3_column_text(s, 4));
     const auto* uri = reinterpret_cast<const char*>(sqlite3_column_text(s, 5));
+    const auto* ep = reinterpret_cast<const char*>(sqlite3_column_text(s, 6));
     row.method = method != nullptr ? method : "";
     row.uri = uri != nullptr ? uri : "";
-    row.wall_start_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 6));
-    row.duration_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 7));
-    row.peak_memory_bytes = static_cast<uint64_t>(sqlite3_column_int64(s, 8));
-    row.symbol_count = static_cast<uint32_t>(sqlite3_column_int64(s, 9));
-    row.event_count = static_cast<uint32_t>(sqlite3_column_int64(s, 10));
-    row.dropped_events = static_cast<uint64_t>(sqlite3_column_int64(s, 11));
-    row.total_calls = static_cast<uint64_t>(sqlite3_column_int64(s, 12));
-    row.balanced = sqlite3_column_int(s, 13) != 0;
-    row.incomplete = sqlite3_column_int(s, 14) != 0;
-    row.fiber_switches = static_cast<uint32_t>(sqlite3_column_int64(s, 15));
-    row.query_count = static_cast<uint32_t>(sqlite3_column_int64(s, 16));
-    row.query_time_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 17));
-    row.n_plus_one_count = static_cast<uint32_t>(sqlite3_column_int64(s, 18));
-    row.query_errors = static_cast<uint32_t>(sqlite3_column_int64(s, 19));
-    row.http_count = static_cast<uint32_t>(sqlite3_column_int64(s, 20));
-    row.http_time_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 21));
-    row.http_errors = static_cast<uint32_t>(sqlite3_column_int64(s, 22));
-    row.http_repeated_count = static_cast<uint32_t>(sqlite3_column_int64(s, 23));
-    row.error_count = static_cast<uint32_t>(sqlite3_column_int64(s, 24));
-    row.uncaught_count = static_cast<uint32_t>(sqlite3_column_int64(s, 25));
-    row.redis_count = static_cast<uint32_t>(sqlite3_column_int64(s, 26));
-    row.redis_time_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 27));
-    row.redis_errors = static_cast<uint32_t>(sqlite3_column_int64(s, 28));
-    const auto* top_sym = reinterpret_cast<const char*>(sqlite3_column_text(s, 29));
+    row.endpoint = (ep != nullptr && ep[0] != '\0') ? std::string(ep)
+                                                    : normalize_trace_endpoint(row.method, row.uri);
+    row.wall_start_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 7));
+    row.duration_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 8));
+    row.peak_memory_bytes = static_cast<uint64_t>(sqlite3_column_int64(s, 9));
+    row.symbol_count = static_cast<uint32_t>(sqlite3_column_int64(s, 10));
+    row.event_count = static_cast<uint32_t>(sqlite3_column_int64(s, 11));
+    row.dropped_events = static_cast<uint64_t>(sqlite3_column_int64(s, 12));
+    row.total_calls = static_cast<uint64_t>(sqlite3_column_int64(s, 13));
+    row.balanced = sqlite3_column_int(s, 14) != 0;
+    row.incomplete = sqlite3_column_int(s, 15) != 0;
+    row.fiber_switches = static_cast<uint32_t>(sqlite3_column_int64(s, 16));
+    row.query_count = static_cast<uint32_t>(sqlite3_column_int64(s, 17));
+    row.query_time_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 18));
+    row.n_plus_one_count = static_cast<uint32_t>(sqlite3_column_int64(s, 19));
+    row.query_errors = static_cast<uint32_t>(sqlite3_column_int64(s, 20));
+    row.http_count = static_cast<uint32_t>(sqlite3_column_int64(s, 21));
+    row.http_time_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 22));
+    row.http_errors = static_cast<uint32_t>(sqlite3_column_int64(s, 23));
+    row.http_repeated_count = static_cast<uint32_t>(sqlite3_column_int64(s, 24));
+    row.error_count = static_cast<uint32_t>(sqlite3_column_int64(s, 25));
+    row.uncaught_count = static_cast<uint32_t>(sqlite3_column_int64(s, 26));
+    row.redis_count = static_cast<uint32_t>(sqlite3_column_int64(s, 27));
+    row.redis_time_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 28));
+    row.redis_errors = static_cast<uint32_t>(sqlite3_column_int64(s, 29));
+    const auto* top_sym = reinterpret_cast<const char*>(sqlite3_column_text(s, 30));
     row.top_symbol = top_sym != nullptr ? top_sym : "";
-    row.top_self_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 30));
-    row.pinned = sqlite3_column_int(s, 31) != 0;
-    row.created_at = sqlite3_column_int64(s, 32);
+    row.top_self_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 31));
+    row.pinned = sqlite3_column_int(s, 32) != 0;
+    row.created_at = sqlite3_column_int64(s, 33);
     return row;
 }
 
@@ -575,6 +1036,30 @@ uint64_t file_size_or_zero(const std::string& path) noexcept {
         return 0;
     }
     return static_cast<uint64_t>(st.st_size);
+}
+
+uint64_t linear_percentile(const std::vector<uint64_t>& sorted, double p) noexcept {
+    if (sorted.empty()) {
+        return 0;
+    }
+    if (sorted.size() == 1) {
+        return sorted[0];
+    }
+    const double clamped = std::clamp(p, 0.0, 1.0);
+    const double idx = clamped * static_cast<double>(sorted.size() - 1);
+    const size_t lo = static_cast<size_t>(std::floor(idx));
+    const size_t hi = static_cast<size_t>(std::ceil(idx));
+    if (lo == hi) {
+        return sorted[lo];
+    }
+    const double frac = idx - static_cast<double>(lo);
+    const double val = static_cast<double>(sorted[lo]) +
+                       frac * (static_cast<double>(sorted[hi]) - static_cast<double>(sorted[lo]));
+    return static_cast<uint64_t>(std::llround(val));
+}
+
+bool row_has_any_error(const StoredTraceSummary& r) noexcept {
+    return r.error_count > 0 || r.query_errors > 0 || r.http_errors > 0 || r.redis_errors > 0;
 }
 
 }  // namespace
@@ -591,7 +1076,7 @@ std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
     }
 
     constexpr const char* kListSql =
-        "SELECT id, pid, mode, flags, method, uri, wall_start_ns, duration_ns, "
+        "SELECT id, pid, mode, flags, method, uri, endpoint, wall_start_ns, duration_ns, "
         "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
         "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
         "query_errors, http_count, http_time_ns, http_errors, http_repeated_count, "
@@ -635,7 +1120,7 @@ bool Storage::get_trace_summary(int64_t trace_id, StoredTraceSummary& out) const
     }
 
     constexpr const char* kOneSql =
-        "SELECT id, pid, mode, flags, method, uri, wall_start_ns, duration_ns, "
+        "SELECT id, pid, mode, flags, method, uri, endpoint, wall_start_ns, duration_ns, "
         "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
         "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
         "query_errors, http_count, http_time_ns, http_errors, http_repeated_count, "
@@ -1242,6 +1727,601 @@ int64_t Storage::count_functions(int64_t trace_id) const {
         return -1;
     }
     return sqlite3_column_int64(stmt.get(), 0);
+}
+
+TrendsResult Storage::get_trends(const TrendsQuery& query) const {
+    TrendsResult res;
+    res.window_seconds = query.window_seconds > 0 ? query.window_seconds : 0;
+    res.endpoint_filter = query.endpoint_filter;
+    res.sort_by = query.sort_by.empty() ? "p95" : query.sort_by;
+
+    const int64_t now_ts =
+        (query.now_epoch_sec > 0) ? query.now_epoch_sec : static_cast<int64_t>(std::time(nullptr));
+    const int64_t since_ts =
+        (res.window_seconds > 0) ? std::max<int64_t>(0, now_ts - res.window_seconds) : 0;
+    res.since_ts = since_ts;
+    res.until_ts = now_ts;
+
+    if (db_ == nullptr) {
+        res.ok = false;
+        return res;
+    }
+
+    constexpr size_t kMaxTrendsScan = 50000;
+    res.scan_limit = kMaxTrendsScan;
+    const size_t limit = std::clamp<size_t>(query.limit == 0 ? 50 : query.limit, 1, 200);
+    const size_t requested_buckets =
+        std::clamp<size_t>(query.bucket_count == 0 ? 30 : query.bucket_count, 4, 120);
+
+    // Hold a single SQLite read transaction across all four SELECT queries so WAL
+    // concurrent writers and retention sweeps never cause overview/offender snapshot skew.
+    struct ReadTxGuard {
+        const Storage* self = nullptr;
+        bool active = false;
+        ~ReadTxGuard() {
+            if (active && self != nullptr) {
+                (void)self->exec_sql("ROLLBACK;");
+            }
+        }
+        void commit() {
+            if (active && self != nullptr) {
+                (void)self->exec_sql("COMMIT;");
+                active = false;
+            }
+        }
+    };
+    ReadTxGuard tx{this, exec_sql("BEGIN DEFERRED;")};
+    if (!tx.active) {
+        res.ok = false;
+        return res;
+    }
+
+    // 1. Load trace summary rows in the requested window (bounded to latest 50,000 traces;
+    //    fetch +1 row to detect truncation).
+    constexpr const char* kTracesSql =
+        "SELECT id, pid, mode, flags, method, uri, endpoint, wall_start_ns, duration_ns, "
+        "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
+        "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
+        "query_errors, http_count, http_time_ns, http_errors, http_repeated_count, "
+        "error_count, uncaught_count, redis_count, redis_time_ns, redis_errors, "
+        "top_symbol, top_self_ns, pinned, created_at "
+        "FROM traces "
+        "WHERE (?1 <= 0 OR created_at >= ?1) "
+        "  AND created_at <= ?2 "
+        "  AND (?3 = '' OR endpoint = ?3) "
+        "ORDER BY created_at DESC, id DESC LIMIT 50001;";
+
+    std::vector<StoredTraceSummary> rows;
+    {
+        StmtGuard stmt;
+        if (sqlite3_prepare_v2(db_, kTracesSql, -1, stmt.put(), nullptr) != SQLITE_OK) {
+            res.ok = false;
+            return res;
+        }
+        sqlite3_stmt* s = stmt.get();
+        sqlite3_bind_int64(s, 1, since_ts);
+        sqlite3_bind_int64(s, 2, now_ts);
+        sqlite3_bind_text(s,
+                          3,
+                          query.endpoint_filter.empty() ? "" : query.endpoint_filter.data(),
+                          static_cast<int>(query.endpoint_filter.size()),
+                          SQLITE_TRANSIENT);
+        int step_rc = SQLITE_OK;
+        while ((step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+            rows.push_back(read_summary_row(s));
+        }
+        if (step_rc != SQLITE_DONE) {
+            res.ok = false;
+            return res;
+        }
+    }
+    if (rows.size() > kMaxTrendsScan) {
+        res.truncated = true;
+        rows.resize(kMaxTrendsScan);
+    }
+
+    // Reverse into chronological order (created_at ASC, id ASC).
+    std::reverse(rows.begin(), rows.end());
+
+    if (!rows.empty()) {
+        // Recent traces (top 10 latest) and slowest traces (top 10 slowest).
+        const size_t recent_n = std::min<size_t>(rows.size(), 10);
+        res.recent_traces.reserve(recent_n);
+        for (size_t i = 0; i < recent_n; ++i) {
+            res.recent_traces.push_back(rows[rows.size() - 1 - i]);
+        }
+
+        std::vector<size_t> slow_idx(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) slow_idx[i] = i;
+        const size_t slow_n = std::min<size_t>(rows.size(), 10);
+        std::partial_sort(slow_idx.begin(),
+                          slow_idx.begin() + static_cast<std::ptrdiff_t>(slow_n),
+                          slow_idx.end(),
+                          [&](size_t a, size_t b) {
+                              if (rows[a].duration_ns != rows[b].duration_ns) {
+                                  return rows[a].duration_ns > rows[b].duration_ns;
+                              }
+                              return rows[a].id > rows[b].id;
+                          });
+        res.slowest_traces.reserve(slow_n);
+        for (size_t i = 0; i < slow_n; ++i) {
+            res.slowest_traces.push_back(rows[slow_idx[i]]);
+        }
+
+        // Compute overall overview + group by normalized endpoint.
+        struct EpAccum {
+            std::string endpoint;
+            std::string method;
+            std::vector<uint64_t> chrono_durs;
+            uint64_t total_ns = 0;
+            uint64_t total_mem = 0;
+            uint64_t total_queries = 0;
+            uint64_t total_http = 0;
+            uint64_t total_redis = 0;
+            uint64_t n1_reqs = 0;
+            uint64_t sql_err_reqs = 0;
+            uint64_t http_err_reqs = 0;
+            uint64_t redis_err_reqs = 0;
+            uint64_t err_reqs = 0;
+            int64_t last_trace_id = 0;
+            int64_t slowest_trace_id = 0;
+            uint64_t slowest_ns = 0;
+            int64_t last_seen_at = 0;
+        };
+
+        std::vector<uint64_t> all_durs;
+        all_durs.reserve(rows.size());
+        uint64_t sum_dur = 0;
+        uint64_t sum_mem = 0;
+        uint64_t max_mem = 0;
+        std::unordered_map<std::string, size_t> ep_map;
+        std::vector<EpAccum> ep_accums;
+
+        int64_t min_ts = rows.front().created_at;
+        int64_t max_ts = rows.front().created_at;
+
+        for (const auto& r : rows) {
+            if (r.created_at < min_ts) min_ts = r.created_at;
+            if (r.created_at > max_ts) max_ts = r.created_at;
+
+            all_durs.push_back(r.duration_ns);
+            sum_dur += r.duration_ns;
+            sum_mem += r.peak_memory_bytes;
+            if (r.peak_memory_bytes > max_mem) max_mem = r.peak_memory_bytes;
+
+            const bool has_err = row_has_any_error(r);
+            if (has_err) ++res.overview.error_requests;
+            if (r.n_plus_one_count > 0) ++res.overview.n_plus_one_requests;
+            res.overview.total_queries += r.query_count;
+            res.overview.total_http += r.http_count;
+            res.overview.total_redis += r.redis_count;
+
+            auto it = ep_map.find(r.endpoint);
+            size_t eidx = 0;
+            if (it == ep_map.end()) {
+                eidx = ep_accums.size();
+                ep_map.emplace(r.endpoint, eidx);
+                EpAccum acc;
+                acc.endpoint = r.endpoint;
+                acc.method = r.method;
+                ep_accums.push_back(std::move(acc));
+            } else {
+                eidx = it->second;
+            }
+
+            auto& acc = ep_accums[eidx];
+            acc.chrono_durs.push_back(r.duration_ns);
+            acc.total_ns += r.duration_ns;
+            acc.total_mem += r.peak_memory_bytes;
+            acc.total_queries += r.query_count;
+            acc.total_http += r.http_count;
+            acc.total_redis += r.redis_count;
+            if (r.n_plus_one_count > 0) ++acc.n1_reqs;
+            if (r.query_errors > 0) ++acc.sql_err_reqs;
+            if (r.http_errors > 0) ++acc.http_err_reqs;
+            if (r.redis_errors > 0) ++acc.redis_err_reqs;
+            if (has_err) ++acc.err_reqs;
+            acc.last_trace_id = r.id;
+            acc.last_seen_at = r.created_at;
+            if (acc.slowest_trace_id == 0 || r.duration_ns > acc.slowest_ns) {
+                acc.slowest_ns = r.duration_ns;
+                acc.slowest_trace_id = r.id;
+            }
+        }
+
+        // First-half vs second-half trend delta on chronological durations.
+        if (all_durs.size() >= 4) {
+            const size_t mid = all_durs.size() / 2;
+            std::vector<uint64_t> prev_d(all_durs.begin(),
+                                         all_durs.begin() + static_cast<std::ptrdiff_t>(mid));
+            std::vector<uint64_t> curr_d(all_durs.begin() + static_cast<std::ptrdiff_t>(mid),
+                                         all_durs.end());
+            std::sort(prev_d.begin(), prev_d.end());
+            std::sort(curr_d.begin(), curr_d.end());
+            res.overview.prev_p50_ns = linear_percentile(prev_d, 0.50);
+            res.overview.curr_p50_ns = linear_percentile(curr_d, 0.50);
+            if (res.overview.prev_p50_ns > 0) {
+                res.overview.has_trend = true;
+                res.overview.trend_p50_pct =
+                    (static_cast<double>(res.overview.curr_p50_ns) -
+                     static_cast<double>(res.overview.prev_p50_ns)) *
+                    100.0 / static_cast<double>(res.overview.prev_p50_ns);
+            }
+        }
+
+        std::sort(all_durs.begin(), all_durs.end());
+        res.overview.total_requests = rows.size();
+        res.overview.unique_endpoints = ep_accums.size();
+        res.overview.min_ns = all_durs.front();
+        res.overview.max_ns = all_durs.back();
+        res.overview.avg_ns = sum_dur / rows.size();
+        res.overview.p50_ns = linear_percentile(all_durs, 0.50);
+        res.overview.p95_ns = linear_percentile(all_durs, 0.95);
+        res.overview.p99_ns = linear_percentile(all_durs, 0.99);
+        res.overview.avg_memory_bytes = sum_mem / rows.size();
+        res.overview.max_memory_bytes = max_mem;
+        res.overview.error_rate_pct =
+            static_cast<double>(res.overview.error_requests) * 100.0 /
+            static_cast<double>(rows.size());
+
+        // Finalize per-endpoint rows.
+        res.endpoints.reserve(ep_accums.size());
+        for (auto& acc : ep_accums) {
+            EndpointTrendRow er;
+            er.endpoint = std::move(acc.endpoint);
+            er.method = std::move(acc.method);
+            er.request_count = acc.chrono_durs.size();
+            er.total_ns = acc.total_ns;
+            er.avg_ns = acc.total_ns / er.request_count;
+            er.avg_memory_bytes = acc.total_mem / er.request_count;
+            er.avg_queries =
+                static_cast<double>(acc.total_queries) / static_cast<double>(er.request_count);
+            er.avg_http =
+                static_cast<double>(acc.total_http) / static_cast<double>(er.request_count);
+            er.avg_redis =
+                static_cast<double>(acc.total_redis) / static_cast<double>(er.request_count);
+            er.n_plus_one_requests = acc.n1_reqs;
+            er.sql_error_requests = acc.sql_err_reqs;
+            er.http_error_requests = acc.http_err_reqs;
+            er.redis_error_requests = acc.redis_err_reqs;
+            er.error_requests = acc.err_reqs;
+            er.error_rate_pct = static_cast<double>(acc.err_reqs) * 100.0 /
+                                static_cast<double>(er.request_count);
+            er.last_trace_id = acc.last_trace_id;
+            er.slowest_trace_id = acc.slowest_trace_id;
+            er.last_seen_at = acc.last_seen_at;
+
+            if (acc.chrono_durs.size() >= 4) {
+                const size_t mid = acc.chrono_durs.size() / 2;
+                std::vector<uint64_t> prev_d(
+                    acc.chrono_durs.begin(),
+                    acc.chrono_durs.begin() + static_cast<std::ptrdiff_t>(mid));
+                std::vector<uint64_t> curr_d(
+                    acc.chrono_durs.begin() + static_cast<std::ptrdiff_t>(mid),
+                    acc.chrono_durs.end());
+                std::sort(prev_d.begin(), prev_d.end());
+                std::sort(curr_d.begin(), curr_d.end());
+                const uint64_t p0 = linear_percentile(prev_d, 0.50);
+                const uint64_t p1 = linear_percentile(curr_d, 0.50);
+                if (p0 > 0) {
+                    er.has_trend = true;
+                    er.trend_p50_pct =
+                        (static_cast<double>(p1) - static_cast<double>(p0)) * 100.0 /
+                        static_cast<double>(p0);
+                }
+            }
+
+            std::sort(acc.chrono_durs.begin(), acc.chrono_durs.end());
+            er.min_ns = acc.chrono_durs.front();
+            er.max_ns = acc.chrono_durs.back();
+            er.p50_ns = linear_percentile(acc.chrono_durs, 0.50);
+            er.p95_ns = linear_percentile(acc.chrono_durs, 0.95);
+            er.p99_ns = linear_percentile(acc.chrono_durs, 0.99);
+            res.endpoints.push_back(std::move(er));
+        }
+
+        std::sort(res.endpoints.begin(), res.endpoints.end(), [&](const auto& a, const auto& b) {
+            if (res.sort_by == "p50") {
+                if (a.p50_ns != b.p50_ns) return a.p50_ns > b.p50_ns;
+            } else if (res.sort_by == "p99") {
+                if (a.p99_ns != b.p99_ns) return a.p99_ns > b.p99_ns;
+            } else if (res.sort_by == "avg") {
+                if (a.avg_ns != b.avg_ns) return a.avg_ns > b.avg_ns;
+            } else if (res.sort_by == "count") {
+                if (a.request_count != b.request_count) return a.request_count > b.request_count;
+            } else if (res.sort_by == "total_time") {
+                if (a.total_ns != b.total_ns) return a.total_ns > b.total_ns;
+            } else if (res.sort_by == "errors") {
+                // Sort by error rate descending (exact cross-multiplication), tiebreak by count.
+                const uint64_t lhs = a.error_requests * b.request_count;
+                const uint64_t rhs = b.error_requests * a.request_count;
+                if (lhs != rhs) return lhs > rhs;
+                if (a.error_requests != b.error_requests) return a.error_requests > b.error_requests;
+            } else if (res.sort_by == "n1") {
+                if (a.n_plus_one_requests != b.n_plus_one_requests) {
+                    return a.n_plus_one_requests > b.n_plus_one_requests;
+                }
+            } else {
+                if (a.p95_ns != b.p95_ns) return a.p95_ns > b.p95_ns;
+            }
+            if (a.total_ns != b.total_ns) return a.total_ns > b.total_ns;
+            return a.endpoint < b.endpoint;
+        });
+        if (res.endpoints.size() > limit) {
+            res.endpoints.resize(limit);
+        }
+
+        // Build time-series buckets using exact integer boundaries with guaranteed >= 1s width.
+        int64_t b_start = (res.window_seconds > 0) ? since_ts : min_ts;
+        int64_t b_end = (res.window_seconds > 0) ? now_ts : max_ts;
+        if (res.window_seconds == 0) {
+            // Pad an all-time chart on the left only, keeping the newest trace at the end.
+            b_start = std::min(b_start, std::max<int64_t>(
+                0, b_end - static_cast<int64_t>(requested_buckets)));
+            res.since_ts = b_start;
+            res.until_ts = b_end;
+        }
+        // Integer-second buckets cannot outnumber seconds in an explicit window.
+        const int64_t span = std::max<int64_t>(1, b_end - b_start);
+        const size_t bucket_count = std::min(requested_buckets, static_cast<size_t>(span));
+        std::vector<int64_t> b_starts(bucket_count);
+        std::vector<int64_t> b_ends(bucket_count);
+        for (size_t i = 0; i < bucket_count; ++i) {
+            b_starts[i] = b_start + (span * static_cast<int64_t>(i)) /
+                                        static_cast<int64_t>(bucket_count);
+            b_ends[i] = b_start + (span * static_cast<int64_t>(i + 1)) /
+                                      static_cast<int64_t>(bucket_count);
+        }
+
+        struct BucketAccum {
+            std::vector<uint64_t> durs;
+            uint64_t sum_dur = 0;
+            uint64_t err_cnt = 0;
+            uint64_t n1_cnt = 0;
+            uint64_t sum_q_ns = 0;
+            uint64_t sum_h_ns = 0;
+            uint64_t sum_r_ns = 0;
+        };
+        std::vector<BucketAccum> bacc(bucket_count);
+        for (const auto& r : rows) {
+            auto it = std::upper_bound(b_starts.begin(), b_starts.end(), r.created_at);
+            size_t bi = (it == b_starts.begin()) ? 0 : static_cast<size_t>(it - b_starts.begin() - 1);
+            if (bi >= bucket_count) bi = bucket_count - 1;
+            auto& b = bacc[bi];
+            b.durs.push_back(r.duration_ns);
+            b.sum_dur += r.duration_ns;
+            if (row_has_any_error(r)) ++b.err_cnt;
+            if (r.n_plus_one_count > 0) ++b.n1_cnt;
+            b.sum_q_ns += r.query_time_ns;
+            b.sum_h_ns += r.http_time_ns;
+            b.sum_r_ns += r.redis_time_ns;
+        }
+
+        res.buckets.reserve(bucket_count);
+        for (size_t i = 0; i < bucket_count; ++i) {
+            TrendBucket tb;
+            tb.bucket_start = b_starts[i];
+            tb.bucket_end = b_ends[i];
+            auto& b = bacc[i];
+            tb.count = b.durs.size();
+            tb.error_count = b.err_cnt;
+            tb.n_plus_one_count = b.n1_cnt;
+            if (!b.durs.empty()) {
+                std::sort(b.durs.begin(), b.durs.end());
+                tb.p50_ns = linear_percentile(b.durs, 0.50);
+                tb.p95_ns = linear_percentile(b.durs, 0.95);
+                tb.avg_ns = b.sum_dur / tb.count;
+                tb.avg_query_ns = b.sum_q_ns / tb.count;
+                tb.avg_http_ns = b.sum_h_ns / tb.count;
+                tb.avg_redis_ns = b.sum_r_ns / tb.count;
+            }
+            res.buckets.push_back(tb);
+        }
+    }
+
+    if (rows.empty()) {
+        tx.commit();
+        return res;
+    }
+
+    // 2. Top SQL fingerprints (bounded to the exact same 50,000-trace snapshot).
+    {
+        constexpr const char* kTopSql =
+            "WITH scoped AS ("
+            "  SELECT id FROM traces "
+            "  WHERE (?1 <= 0 OR created_at >= ?1) "
+            "    AND created_at <= ?2 "
+            "    AND (?3 = '' OR endpoint = ?3) "
+            "  ORDER BY created_at DESC, id DESC LIMIT 50000"
+            ") "
+            "SELECT q.fingerprint, q.driver, q.origin_file, q.origin_line, q.origin_func, "
+            "       SUM(q.exec_count), COUNT(DISTINCT q.trace_id), "
+            "       COUNT(DISTINCT CASE WHEN q.is_n_plus_one != 0 THEN q.trace_id END), "
+            "       SUM(q.error_count), SUM(q.total_ns), MAX(q.max_ns), MAX(q.trace_id) "
+            "FROM trace_query_stats q "
+            "JOIN scoped t ON t.id = q.trace_id "
+            "GROUP BY q.fingerprint, q.driver, q.origin_file, q.origin_line, q.origin_func "
+            "ORDER BY COUNT(DISTINCT CASE WHEN q.is_n_plus_one != 0 THEN q.trace_id END) DESC, "
+            "         SUM(q.error_count) DESC, SUM(q.total_ns) DESC "
+            "LIMIT 25;";
+
+        StmtGuard stmt;
+        if (sqlite3_prepare_v2(db_, kTopSql, -1, stmt.put(), nullptr) != SQLITE_OK) {
+            res.ok = false;
+            return res;
+        }
+        sqlite3_stmt* s = stmt.get();
+        sqlite3_bind_int64(s, 1, since_ts);
+        sqlite3_bind_int64(s, 2, now_ts);
+        sqlite3_bind_text(s,
+                          3,
+                          query.endpoint_filter.empty() ? "" : query.endpoint_filter.data(),
+                          static_cast<int>(query.endpoint_filter.size()),
+                          SQLITE_TRANSIENT);
+        int step_rc = SQLITE_OK;
+        while ((step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+            TopSqlTrendRow row;
+            const auto* fp = reinterpret_cast<const char*>(sqlite3_column_text(s, 0));
+            const auto* drv = reinterpret_cast<const char*>(sqlite3_column_text(s, 1));
+            const auto* of = reinterpret_cast<const char*>(sqlite3_column_text(s, 2));
+            const auto* fn = reinterpret_cast<const char*>(sqlite3_column_text(s, 4));
+            row.fingerprint = fp != nullptr ? fp : "";
+            row.driver = drv != nullptr ? drv : "pdo";
+            row.origin_file = of != nullptr ? of : "";
+            row.origin_line = static_cast<uint32_t>(sqlite3_column_int64(s, 3));
+            row.origin_func = fn != nullptr ? fn : "";
+            row.total_executions = static_cast<uint64_t>(sqlite3_column_int64(s, 5));
+            row.request_count = static_cast<uint64_t>(sqlite3_column_int64(s, 6));
+            row.n_plus_one_requests = static_cast<uint64_t>(sqlite3_column_int64(s, 7));
+            row.error_count = static_cast<uint64_t>(sqlite3_column_int64(s, 8));
+            row.total_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 9));
+            row.max_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 10));
+            row.avg_ns = row.total_executions > 0 ? (row.total_ns / row.total_executions) : 0;
+            row.sample_trace_id = sqlite3_column_int64(s, 11);
+            res.top_sql.push_back(std::move(row));
+        }
+        if (step_rc != SQLITE_DONE) {
+            res.ok = false;
+            return res;
+        }
+    }
+
+    // 3. Top outbound HTTP endpoints/hosts (bounded to the exact same 50,000-trace snapshot).
+    {
+        constexpr const char* kTopHttp =
+            "WITH scoped AS ("
+            "  SELECT id FROM traces "
+            "  WHERE (?1 <= 0 OR created_at >= ?1) "
+            "    AND created_at <= ?2 "
+            "    AND (?3 = '' OR endpoint = ?3) "
+            "  ORDER BY created_at DESC, id DESC LIMIT 50000"
+            ") "
+            "SELECT h.method, h.host, h.endpoint, "
+            "       SUM(h.exec_count), COUNT(DISTINCT h.trace_id), "
+            "       SUM(h.error_count), "
+            "       COUNT(DISTINCT CASE WHEN h.is_repeated != 0 THEN h.trace_id END), "
+            "       SUM(h.total_ns), MAX(h.max_ns), MAX(h.trace_id) "
+            "FROM trace_http_stats h "
+            "JOIN scoped t ON t.id = h.trace_id "
+            "GROUP BY h.method, h.host, h.endpoint "
+            "ORDER BY SUM(h.error_count) DESC, SUM(h.total_ns) DESC "
+            "LIMIT 25;";
+
+        StmtGuard stmt;
+        if (sqlite3_prepare_v2(db_, kTopHttp, -1, stmt.put(), nullptr) != SQLITE_OK) {
+            res.ok = false;
+            return res;
+        }
+        sqlite3_stmt* s = stmt.get();
+        sqlite3_bind_int64(s, 1, since_ts);
+        sqlite3_bind_int64(s, 2, now_ts);
+        sqlite3_bind_text(s,
+                          3,
+                          query.endpoint_filter.empty() ? "" : query.endpoint_filter.data(),
+                          static_cast<int>(query.endpoint_filter.size()),
+                          SQLITE_TRANSIENT);
+        int step_rc = SQLITE_OK;
+        while ((step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+            TopHttpTrendRow row;
+            const auto* m = reinterpret_cast<const char*>(sqlite3_column_text(s, 0));
+            const auto* host = reinterpret_cast<const char*>(sqlite3_column_text(s, 1));
+            const auto* ep = reinterpret_cast<const char*>(sqlite3_column_text(s, 2));
+            row.method = m != nullptr ? m : "";
+            row.host = host != nullptr ? host : "";
+            row.endpoint = ep != nullptr ? ep : "";
+            row.total_calls = static_cast<uint64_t>(sqlite3_column_int64(s, 3));
+            row.request_count = static_cast<uint64_t>(sqlite3_column_int64(s, 4));
+            row.error_count = static_cast<uint64_t>(sqlite3_column_int64(s, 5));
+            row.error_rate_pct =
+                row.total_calls > 0
+                    ? (static_cast<double>(row.error_count) * 100.0 /
+                       static_cast<double>(row.total_calls))
+                    : 0.0;
+            row.repeated_requests = static_cast<uint64_t>(sqlite3_column_int64(s, 6));
+            row.total_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 7));
+            row.max_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 8));
+            row.avg_ns = row.total_calls > 0 ? (row.total_ns / row.total_calls) : 0;
+            row.sample_trace_id = sqlite3_column_int64(s, 9);
+            res.top_http.push_back(std::move(row));
+        }
+        if (step_rc != SQLITE_DONE) {
+            res.ok = false;
+            return res;
+        }
+    }
+
+    // 4. Top Redis command+key patterns (bounded to the exact same 50,000-trace snapshot).
+    {
+        constexpr const char* kTopRedis =
+            "WITH scoped AS ("
+            "  SELECT id FROM traces "
+            "  WHERE (?1 <= 0 OR created_at >= ?1) "
+            "    AND created_at <= ?2 "
+            "    AND (?3 = '' OR endpoint = ?3) "
+            "  ORDER BY created_at DESC, id DESC LIMIT 50000"
+            ") "
+            "SELECT r.command, r.key_pattern, r.client, "
+            "       SUM(r.exec_count), COUNT(DISTINCT r.trace_id), "
+            "       SUM(r.error_count), "
+            "       COUNT(DISTINCT CASE WHEN r.is_repeated != 0 THEN r.trace_id END), "
+            "       SUM(r.hit_count), SUM(r.miss_count), "
+            "       SUM(r.total_ns), MAX(r.max_ns), MAX(r.trace_id) "
+            "FROM trace_redis_stats r "
+            "JOIN scoped t ON t.id = r.trace_id "
+            "GROUP BY r.command, r.key_pattern, r.client "
+            "ORDER BY SUM(r.error_count) DESC, "
+            "         COUNT(DISTINCT CASE WHEN r.is_repeated != 0 THEN r.trace_id END) DESC, "
+            "         SUM(r.total_ns) DESC "
+            "LIMIT 25;";
+
+        StmtGuard stmt;
+        if (sqlite3_prepare_v2(db_, kTopRedis, -1, stmt.put(), nullptr) != SQLITE_OK) {
+            res.ok = false;
+            return res;
+        }
+        sqlite3_stmt* s = stmt.get();
+        sqlite3_bind_int64(s, 1, since_ts);
+        sqlite3_bind_int64(s, 2, now_ts);
+        sqlite3_bind_text(s,
+                          3,
+                          query.endpoint_filter.empty() ? "" : query.endpoint_filter.data(),
+                          static_cast<int>(query.endpoint_filter.size()),
+                          SQLITE_TRANSIENT);
+        int step_rc = SQLITE_OK;
+        while ((step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+            TopRedisTrendRow row;
+            const auto* cmd = reinterpret_cast<const char*>(sqlite3_column_text(s, 0));
+            const auto* kp = reinterpret_cast<const char*>(sqlite3_column_text(s, 1));
+            const auto* cli = reinterpret_cast<const char*>(sqlite3_column_text(s, 2));
+            row.command = cmd != nullptr ? cmd : "";
+            row.key_pattern = kp != nullptr ? kp : "";
+            row.client = cli != nullptr ? cli : "unknown";
+            row.total_calls = static_cast<uint64_t>(sqlite3_column_int64(s, 3));
+            row.request_count = static_cast<uint64_t>(sqlite3_column_int64(s, 4));
+            row.error_count = static_cast<uint64_t>(sqlite3_column_int64(s, 5));
+            row.repeated_requests = static_cast<uint64_t>(sqlite3_column_int64(s, 6));
+            row.hit_count = static_cast<uint64_t>(sqlite3_column_int64(s, 7));
+            row.miss_count = static_cast<uint64_t>(sqlite3_column_int64(s, 8));
+            const uint64_t lookups = row.hit_count + row.miss_count;
+            row.hit_rate_pct =
+                lookups > 0
+                    ? (static_cast<double>(row.hit_count) * 100.0 /
+                       static_cast<double>(lookups))
+                    : -1.0;
+            row.total_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 9));
+            row.max_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 10));
+            row.avg_ns = row.total_calls > 0 ? (row.total_ns / row.total_calls) : 0;
+            row.sample_trace_id = sqlite3_column_int64(s, 11);
+            res.top_redis.push_back(std::move(row));
+        }
+        if (step_rc != SQLITE_DONE) {
+            res.ok = false;
+            return res;
+        }
+    }
+
+    tx.commit();
+    return res;
 }
 
 }  // namespace inspectord

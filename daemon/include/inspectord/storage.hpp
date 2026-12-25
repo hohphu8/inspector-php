@@ -20,6 +20,7 @@ struct StoredTraceSummary {
     uint8_t flags = 0;
     std::string method;
     std::string uri;
+    std::string endpoint;
     uint64_t wall_start_ns = 0;
     uint64_t duration_ns = 0;
     uint64_t peak_memory_bytes = 0;
@@ -107,6 +108,149 @@ struct PendingTrace {
     std::vector<uint8_t> raw_bytes;
 };
 
+struct TrendsQuery {
+    int64_t window_seconds = 3600;   // 0 = all time
+    int64_t now_epoch_sec = 0;       // 0 = current wall time
+    std::string endpoint_filter;     // optional exact normalized endpoint filter
+    std::string sort_by = "p95";     // p95|p50|p99|avg|count|total_time|errors|n1
+    size_t limit = 50;               // max endpoints returned
+    size_t bucket_count = 30;        // time-series buckets
+};
+
+struct TrendOverview {
+    uint64_t total_requests = 0;
+    uint64_t unique_endpoints = 0;
+    uint64_t p50_ns = 0;
+    uint64_t p95_ns = 0;
+    uint64_t p99_ns = 0;
+    uint64_t avg_ns = 0;
+    uint64_t max_ns = 0;
+    uint64_t min_ns = 0;
+    uint64_t avg_memory_bytes = 0;
+    uint64_t max_memory_bytes = 0;
+    uint64_t error_requests = 0;
+    double error_rate_pct = 0.0;
+    uint64_t n_plus_one_requests = 0;
+    uint64_t total_queries = 0;
+    uint64_t total_http = 0;
+    uint64_t total_redis = 0;
+    bool has_trend = false;
+    uint64_t prev_p50_ns = 0;
+    uint64_t curr_p50_ns = 0;
+    double trend_p50_pct = 0.0;
+};
+
+struct TrendBucket {
+    int64_t bucket_start = 0;
+    int64_t bucket_end = 0;
+    uint64_t count = 0;
+    uint64_t p50_ns = 0;
+    uint64_t p95_ns = 0;
+    uint64_t avg_ns = 0;
+    uint64_t error_count = 0;
+    uint64_t n_plus_one_count = 0;
+    uint64_t avg_query_ns = 0;
+    uint64_t avg_http_ns = 0;
+    uint64_t avg_redis_ns = 0;
+};
+
+struct EndpointTrendRow {
+    std::string endpoint;
+    std::string method;
+    uint64_t request_count = 0;
+    uint64_t total_ns = 0;
+    uint64_t p50_ns = 0;
+    uint64_t p95_ns = 0;
+    uint64_t p99_ns = 0;
+    uint64_t avg_ns = 0;
+    uint64_t max_ns = 0;
+    uint64_t min_ns = 0;
+    uint64_t avg_memory_bytes = 0;
+    double avg_queries = 0.0;
+    double avg_http = 0.0;
+    double avg_redis = 0.0;
+    uint64_t n_plus_one_requests = 0;
+    uint64_t sql_error_requests = 0;
+    uint64_t http_error_requests = 0;
+    uint64_t redis_error_requests = 0;
+    uint64_t error_requests = 0;
+    double error_rate_pct = 0.0;
+    bool has_trend = false;
+    double trend_p50_pct = 0.0;
+    int64_t last_trace_id = 0;
+    int64_t slowest_trace_id = 0;
+    int64_t last_seen_at = 0;
+};
+
+struct TopSqlTrendRow {
+    std::string fingerprint;
+    std::string driver;
+    std::string origin_file;
+    uint32_t origin_line = 0;
+    std::string origin_func;
+    uint64_t total_executions = 0;
+    uint64_t request_count = 0;
+    uint64_t n_plus_one_requests = 0;
+    uint64_t error_count = 0;
+    uint64_t total_ns = 0;
+    uint64_t max_ns = 0;
+    uint64_t avg_ns = 0;
+    int64_t sample_trace_id = 0;
+};
+
+struct TopHttpTrendRow {
+    std::string method;
+    std::string host;
+    std::string endpoint;
+    uint64_t total_calls = 0;
+    uint64_t request_count = 0;
+    uint64_t error_count = 0;
+    double error_rate_pct = 0.0;
+    uint64_t repeated_requests = 0;
+    uint64_t total_ns = 0;
+    uint64_t max_ns = 0;
+    uint64_t avg_ns = 0;
+    int64_t sample_trace_id = 0;
+};
+
+struct TopRedisTrendRow {
+    std::string command;
+    std::string key_pattern;
+    std::string client;
+    uint64_t total_calls = 0;
+    uint64_t request_count = 0;
+    uint64_t error_count = 0;
+    uint64_t repeated_requests = 0;
+    uint64_t hit_count = 0;
+    uint64_t miss_count = 0;
+    double hit_rate_pct = -1.0;  // -1.0 when hit+miss == 0
+    uint64_t total_ns = 0;
+    uint64_t max_ns = 0;
+    uint64_t avg_ns = 0;
+    int64_t sample_trace_id = 0;
+};
+
+struct TrendsResult {
+    bool ok = true;
+    bool truncated = false;
+    size_t scan_limit = 50000;
+    int64_t window_seconds = 3600;
+    int64_t since_ts = 0;
+    int64_t until_ts = 0;
+    std::string endpoint_filter;
+    std::string sort_by;
+    TrendOverview overview;
+    std::vector<TrendBucket> buckets;
+    std::vector<EndpointTrendRow> endpoints;
+    std::vector<TopSqlTrendRow> top_sql;
+    std::vector<TopHttpTrendRow> top_http;
+    std::vector<TopRedisTrendRow> top_redis;
+    std::vector<StoredTraceSummary> slowest_traces;
+    std::vector<StoredTraceSummary> recent_traces;
+};
+
+[[nodiscard]] std::string normalize_trace_endpoint(std::string_view method, std::string_view uri);
+
 class Storage {
 public:
     Storage() noexcept = default;
@@ -142,6 +286,7 @@ public:
     bool set_trace_pinned(int64_t trace_id, bool pinned, bool* found_out = nullptr);
     bool clear_traces(bool include_pinned = false);
     [[nodiscard]] StorageMetrics get_metrics() const;
+    [[nodiscard]] TrendsResult get_trends(const TrendsQuery& query) const;
     CleanupStats enforce_retention(const RetentionPolicy& policy,
                                    int64_t now_epoch_sec = 0,
                                    std::vector<int64_t>* deleted_ids_out = nullptr);
