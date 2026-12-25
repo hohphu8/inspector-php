@@ -17,7 +17,7 @@ Built to stay enabled during daily local development without stalling PHP worker
 PHP CLI / PHP-FPM Worker (ext/modules/inspector.so)
   |  Zend Observer hooks (userland calls, Fibers, PDO, MySQLi, Redis, cURL, Errors)
   |  Pre-allocated 16B EventBuffer + optional int64 memory side buffer
-  |  Non-blocking fail-open AF_UNIX send (or .itrace v6 file dump)
+  |  Head/tail trigger filters + non-blocking fail-open AF_UNIX send (or .itrace v7)
   v
 inspectord (C++20 epoll collector + SQLite WAL + HTTP/SSE API)
   |  /api/traces, /api/traces/{id}, /api/traces/{id}/diagnosis, /api/compare, /api/trends, /api/events
@@ -34,6 +34,7 @@ DevTools Web UI (ui/, zero dependencies) + inspector-dump CLI
 - **Opt-in memory delta profiling**: enable `inspector.memory_enabled=1` to record aligned `int64_t` Zend memory snapshots (introduced in `.itrace` v4) for Fiber-aware net/self memory hotspots and Memory Growth / Memory Released Flame Graphs.
 - **Automated bottleneck analysis and Compare Insights**: deterministic 24-rule C++20 diagnosis engine across PHP, Database, Network, Redis, Memory, Errors, and truncation, plus line-shift-resilient before/after request comparison (`fixed`, `new`, `regressed`, `improved`, `incomplete`).
 - **Request History & Performance Trends**: SQLite v8 endpoint normalization and aggregated `p50`/`p95`/`p99` latency, error rate, chronological regression trend, time-series chart, and top SQL/HTTP/Redis offenders across `15m` to `All` windows with zero PHP overhead.
+- **Trigger-based Profiling**: head-based on-demand triggers (HTTP header, query param, cookie with constant-time `trigger_token`), URI glob `include_uris`/`exclude_uris`, fork-safe probabilistic `sample_rate`, programmatic `inspector_trigger()`, and tail-based `trigger_slow_ms` / `trigger_memory_mb` / `trigger_on_error` / `trigger_on_n_plus_one` capture.
 - **Fail-open multi-worker PHP-FPM support**: fork-safe PID tracking, bounded non-blocking Unix domain socket writes so a stopped or stalled daemon never hangs PHP workers, and decoupled batched SQLite ingest.
 - **Zero-dependency DevTools Web UI**: realtime SSE stream, Performance Trends dashboard (`T`), Perfetto-style Timeline/Flame Graph (SQL, HTTP, Redis, and Error tracks, minimap, wheel zoom, range measurement, search, Perfetto JSON export), Database, Hotspots, virtualized Call Tree, Compare, Network Waterfall, Insights, Errors, and Redis tabs with deep linking.
 
@@ -109,7 +110,7 @@ Open `http://127.0.0.1:9090` to explore the Performance Trends dashboard (`T`) a
 
 ## CLI (`inspector-dump`)
 
-Inspect offline `.itrace` files (v1-v6 compatible) or run CI/scripted diagnosis:
+Inspect offline `.itrace` files (v1-v7 compatible) or run CI/scripted diagnosis:
 
 ```bash
 # Summary, hotspots, SQL queries, HTTP calls, Redis commands, errors, and insights
@@ -135,7 +136,7 @@ Inspect offline `.itrace` files (v1-v6 compatible) or run CI/scripted diagnosis:
 | `GET /api/health` | Daemon health check and stored trace count |
 | `GET /api/storage` | Storage usage, retention policy, and auto-cleanup stats |
 | `POST /api/storage/cleanup` | Run retention cleanup, incremental vacuum, and WAL checkpoint |
-| `GET /api/traces?limit=50&uri=...&pinned=1&errors=1&redis=1` | List recent trace summaries (optional URI, pinned, error, and Redis filters) |
+| `GET /api/traces?limit=50&uri=...&pinned=1&triggered=1&errors=1&redis=1` | List recent trace summaries (optional URI, pinned, triggered, error, and Redis filters) |
 | `GET /api/traces/{id}` | Full trace detail (symbols, nodes, hotspots, SQL, HTTP, Redis, errors) |
 | `POST /api/traces/{id}/pin` | Pin a trace so auto-cleanup and default Clear preserve it |
 | `DELETE /api/traces/{id}/pin` | Unpin a trace |
@@ -161,6 +162,18 @@ Starting with CK19, `inspectord` automatically cleans up unpinned traces using `
 | `inspector.socket_timeout_ms` | `10` | `SYSTEM \| PERDIR` | Bounded non-blocking send timeout in ms (`1..5000`) |
 | `inspector.trace_dir` | `""` | `SYSTEM \| PERDIR` | Output directory for `.itrace` files (empty disables file dump) |
 | `inspector.buffer_capacity` | `65536` | `SYSTEM` | Pre-allocated event slots per worker (16 bytes each) |
+| `inspector.trigger_mode` | `auto` | `SYSTEM \| PERDIR` | `auto`, `always`, `conditional`, or `on_demand` |
+| `inspector.trigger_header` | `X-Inspector-Profile` | `SYSTEM \| PERDIR` | HTTP header name for on-demand trigger (preferred when using `trigger_token`) |
+| `inspector.trigger_query` | `""` | `SYSTEM \| PERDIR` | Optional query parameter for on-demand trigger (stripped from stored trace URIs) |
+| `inspector.trigger_cookie` | `""` | `SYSTEM \| PERDIR` | Optional cookie name for on-demand trigger |
+| `inspector.trigger_token` | `""` | `SYSTEM \| PERDIR` | Shared secret validated in constant time for on-demand triggers |
+| `inspector.trigger_slow_ms` | `0` | `SYSTEM \| PERDIR` | Tail-based slow request threshold in ms (`0` disables) |
+| `inspector.trigger_memory_mb` | `0` | `SYSTEM \| PERDIR` | Tail-based peak memory threshold in MiB (`0` disables) |
+| `inspector.trigger_on_error` | `0` | `SYSTEM \| PERDIR` | Tail-based trigger on active PHP/SQL/HTTP/Redis errors |
+| `inspector.trigger_on_n_plus_one` | `0` | `SYSTEM \| PERDIR` | Tail-based trigger on detected SQL N+1 queries |
+| `inspector.sample_rate` | `""` | `SYSTEM \| PERDIR` | Head sampling probability `0.0..1.0` (empty = auto) |
+| `inspector.include_uris` | `""` | `SYSTEM \| PERDIR` | Comma-separated URI path globs to include |
+| `inspector.exclude_uris` | `""` | `SYSTEM \| PERDIR` | Comma-separated URI path globs to skip |
 
 ## Makefile targets
 
@@ -184,13 +197,13 @@ make clean             # Remove build artifacts
 
 ## Layout
 
-- `core/`: Standalone C++20 runtime, call-tree/memory/SQL/HTTP/Redis/error analyzers, 24-rule diagnosis engine, diff engine, `.itrace` v6 codec (v1-v6 compatible), and Unix socket transport (no Zend dependency).
+- `core/`: Standalone C++20 runtime, trigger engine, call-tree/memory/SQL/HTTP/Redis/error analyzers, 24-rule diagnosis engine, diff engine, `.itrace` v7 codec (v1-v7 compatible), and Unix socket transport (no Zend dependency).
 - `ext/`: Thin C Zend extension (`inspector.so`), `noexcept` `extern "C"` bridge (`ext/inspector_bridge.cpp`), and PHPT tests.
 - `daemon/`: C++20 `inspectord` epoll collector, decoupled SQLite WAL ingest worker, and embedded HTTP/SSE server.
 - `cli/`: C++20 `inspector-dump` CLI tool.
 - `ui/`: Zero-dependency HTML/CSS/JS DevTools frontend.
 - `benchmarks/`: Core microbenchmarks, PHP/FPM overhead suites, and Laravel/MySQLi verification harnesses.
-- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck22.md`).
+- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck23.md`).
 
 ## Documentation, contributing, and security
 
