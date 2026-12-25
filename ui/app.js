@@ -66,6 +66,7 @@
       network: false,
       insights: false,
       errors: false,
+      redis: false,
     },
     activeAbort: null,
     requestSeq: 0,
@@ -80,10 +81,12 @@
     diagnosisError: "",
     insightsCategoryFilter: "all",
     insightsSeverityFilter: "all",
+    redisFilter: "all",
     highlightedQueryIndices: new Set(),
     highlightedHttpIndices: new Set(),
     highlightedHotspotSymbolIds: new Set(),
     highlightedErrorIndices: new Set(),
+    highlightedRedisIndices: new Set(),
     baselineAbort: null,
     baselineSeq: 0,
     compareData: null,
@@ -126,6 +129,7 @@
     searchMatchNodes: new Set(),
     searchMatchQueries: new Set(),
     searchMatchHttp: new Set(),
+    searchMatchRedis: new Set(),
     searchMatchAgg: new Set(),
     searchMatches: [],
     searchSummaryText: "",
@@ -215,11 +219,18 @@
     tabNetBadge: document.getElementById("tab-net-badge"),
     tabInsightsBadge: document.getElementById("tab-insights-badge"),
     tabErrBadge: document.getElementById("tab-err-badge"),
+    tabRedisBadge: document.getElementById("tab-redis-badge"),
     compareRoot: document.getElementById("compare-root"),
     insightsRoot: document.getElementById("insights-root"),
     errSummary: document.getElementById("err-summary"),
     errAlerts: document.getElementById("err-alerts"),
     errListBody: document.getElementById("err-list-body"),
+    redisSummary: document.getElementById("redis-summary"),
+    redisAlerts: document.getElementById("redis-alerts"),
+    redisGroupsWrap: document.getElementById("redis-groups-wrap"),
+    redisGroupsBody: document.getElementById("redis-groups-body"),
+    redisFilterChips: document.getElementById("redis-filter-chips"),
+    redisListBody: document.getElementById("redis-list-body"),
     dbAlerts: document.getElementById("db-alerts"),
     dbQueriesBody: document.getElementById("db-queries-body"),
     netSummary: document.getElementById("net-summary"),
@@ -396,6 +407,11 @@
     const hrs = state.detail.http_requests || [];
     for (let i = 0; i < hrs.length; i++) {
       const end = hrs[i].start_ns + Math.max(1, hrs[i].duration_ns);
+      if (end > dur) dur = end;
+    }
+    const rds = state.detail.redis_commands || [];
+    for (let i = 0; i < rds.length; i++) {
+      const end = rds[i].start_ns + Math.max(1, rds[i].duration_ns);
       if (end > dur) dur = end;
     }
     return dur;
@@ -673,6 +689,12 @@
       has_error_capture: detail.analysis.has_error_capture !== false,
       errors_truncated: Boolean(detail.analysis.errors_truncated),
       err_loaded: true,
+      total_redis: detail.analysis.total_redis_commands || 0,
+      total_redis_ns: detail.analysis.total_redis_ns || 0,
+      redis_errors: detail.analysis.redis_errors || 0,
+      has_redis_capture: detail.analysis.has_redis_capture !== false,
+      redis_truncated: Boolean(detail.analysis.redis_truncated),
+      redis_loaded: true,
     };
   }
 
@@ -701,6 +723,12 @@
       has_error_capture: false,
       errors_truncated: false,
       err_loaded: false,
+      total_redis: s.redis_count || 0,
+      total_redis_ns: s.redis_time_ns || 0,
+      redis_errors: s.redis_errors || 0,
+      has_redis_capture: false,
+      redis_truncated: false,
+      redis_loaded: false,
     };
   }
 
@@ -716,7 +744,7 @@
     if (
       !state.baseline ||
       state.baseline.id !== baseId ||
-      (state.baseline.mem_loaded && state.baseline.err_loaded)
+      (state.baseline.mem_loaded && state.baseline.err_loaded && state.baseline.redis_loaded)
     ) {
       return;
     }
@@ -741,6 +769,9 @@
       state.baseline.has_error_capture = a.has_error_capture !== false;
       state.baseline.errors_truncated = Boolean(a.errors_truncated);
       state.baseline.err_loaded = true;
+      state.baseline.has_redis_capture = a.has_redis_capture !== false;
+      state.baseline.redis_truncated = Boolean(a.redis_truncated);
+      state.baseline.redis_loaded = true;
       if (state.detail) {
         renderDetail();
       }
@@ -1008,6 +1039,9 @@
     if (state.quickFilter === "http") {
       return list.filter((t) => (t.http_count || 0) > 0);
     }
+    if (state.quickFilter === "redis") {
+      return list.filter((t) => (t.redis_count || 0) > 0);
+    }
     if (state.quickFilter === "slow") {
       return list.filter((t) => (t.duration_ns || 0) >= slowThr);
     }
@@ -1033,6 +1067,7 @@
       n1: list.filter((t) => (t.n_plus_one_count || 0) > 0).length,
       sql: list.filter((t) => (t.query_count || 0) > 0).length,
       http: list.filter((t) => (t.http_count || 0) > 0).length,
+      redis: list.filter((t) => (t.redis_count || 0) > 0).length,
       slow: list.filter((t) => (t.duration_ns || 0) >= slowThr).length,
       incomplete: list.filter((t) => Boolean(t.incomplete)).length,
     };
@@ -1043,6 +1078,7 @@
       n1: "N+1",
       sql: "SQL",
       http: "HTTP",
+      redis: "Redis",
       slow: "Slow",
       incomplete: "Incomplete",
     };
@@ -1176,6 +1212,7 @@
     if (uri) qs.set("uri", uri);
     if (state.quickFilter === "pinned") qs.set("pinned", "1");
     if (state.quickFilter === "errors") qs.set("errors", "1");
+    if (state.quickFilter === "redis") qs.set("redis", "1");
 
     try {
       const resp = await fetch(`/api/traces?${qs.toString()}`, { signal: controller.signal });
@@ -1238,8 +1275,10 @@
         const warn = t.incomplete ? ' <span class="badge badge-warn">incomplete</span>' : "";
         const sqlTag = t.query_count > 0 ? ` · ${t.query_count} SQL` : "";
         const httpTag = t.http_count > 0 ? ` · ${t.http_count} HTTP` : "";
+        const redisTag = (t.redis_count || 0) > 0 ? ` · ${t.redis_count} Redis` : "";
         const n1Badge = t.n_plus_one_count > 0 ? ' <span class="badge badge-err">N+1</span>' : "";
         const httpErrBadge = t.http_errors > 0 ? ' <span class="badge badge-err">HTTP err</span>' : "";
+        const redisErrBadge = (t.redis_errors || 0) > 0 ? ' <span class="badge badge-err">Redis err</span>' : "";
         const phpErrBadge =
           (t.uncaught_count || 0) > 0
             ? ' <span class="badge badge-err">UNCAUGHT</span>'
@@ -1252,7 +1291,11 @@
             : "";
         const pctNum = clamp((t.duration_ns * 100) / maxDur, 2, 100);
         const barCls =
-          t.n_plus_one_count > 0 || t.http_errors > 0 || (t.uncaught_count || 0) > 0 || pctNum >= 85
+          t.n_plus_one_count > 0 ||
+          t.http_errors > 0 ||
+          (t.redis_errors || 0) > 0 ||
+          (t.uncaught_count || 0) > 0 ||
+          pctNum >= 85
             ? "trace-dur-bar err"
             : (t.error_count || 0) > 0 || pctNum >= 55
               ? "trace-dur-bar warn"
@@ -1273,8 +1316,8 @@
               <button class="${pinBtnCls}" data-pin-id="${t.id}" data-pinned="${t.pinned ? "1" : "0"}" title="${pinTitle}">${pinLabel}</button>
             </div>
             <div class="trace-row-sub">
-              <span>${fmtMs(t.duration_ns)} ms · ${fmtMem(t.peak_memory_bytes)}${sqlTag}${httpTag}</span>
-              <span>${t.total_calls} calls${phpErrBadge}${n1Badge}${httpErrBadge}${warn}</span>
+              <span>${fmtMs(t.duration_ns)} ms · ${fmtMem(t.peak_memory_bytes)}${sqlTag}${httpTag}${redisTag}</span>
+              <span>${t.total_calls} calls${phpErrBadge}${n1Badge}${httpErrBadge}${redisErrBadge}${warn}</span>
             </div>
             <div class="${barCls}" style="width:${pctNum.toFixed(1)}%"></div>
           </div>`;
@@ -1541,10 +1584,12 @@
     state.insightsCategoryFilter = "all";
     state.insightsSeverityFilter = "all";
     state.compareInsightFilter = "all";
+    state.redisFilter = "all";
     state.highlightedQueryIndices.clear();
     state.highlightedHttpIndices.clear();
     state.highlightedHotspotSymbolIds.clear();
     state.highlightedErrorIndices.clear();
+    state.highlightedRedisIndices.clear();
     updateInsightsBadge();
     els.btnPerfetto.removeAttribute("href");
     els.btnPerfetto.classList.add("disabled");
@@ -1602,6 +1647,7 @@
         network: true,
         insights: true,
         errors: true,
+        redis: true,
       };
 
       recomputeFlameSearch();
@@ -1665,6 +1711,11 @@
       if (state.dirtyTabs.errors) {
         renderErrors();
         state.dirtyTabs.errors = false;
+      }
+    } else if (state.activeTab === "redis") {
+      if (state.dirtyTabs.redis) {
+        renderRedis();
+        state.dirtyTabs.redis = false;
       }
     }
   }
@@ -1747,6 +1798,25 @@
           : errActive > 0
             ? "badge badge-warn"
             : "badge badge-muted";
+    }
+
+    const hasRedisCapture = a.has_redis_capture !== false;
+    const redisCmds = d.redis_commands || [];
+    const redisTotal = a.total_redis_commands || redisCmds.length || 0;
+    const redisErrs = a.redis_errors || 0;
+    const redisRep = a.repeated_redis_groups || 0;
+    const redisSlow = a.slow_redis_commands || 0;
+    if (els.tabRedisBadge) {
+      els.tabRedisBadge.textContent = hasRedisCapture ? String(redisTotal) : "N/A";
+      els.tabRedisBadge.className = !hasRedisCapture
+        ? "badge badge-muted"
+        : redisErrs > 0
+          ? "badge badge-err"
+          : redisRep > 0 || redisSlow > 0
+            ? "badge badge-warn"
+            : redisTotal > 0
+              ? "badge badge-ok"
+              : "badge badge-muted";
     }
 
     const sqlKpi =
@@ -1866,6 +1936,29 @@
         )
       : "";
 
+    const redisKpiExtra = [];
+    if (redisErrs > 0) redisKpiExtra.push(`<span class="badge badge-err">${redisErrs} err</span>`);
+    if (redisRep > 0) redisKpiExtra.push(`<span class="badge badge-warn">${redisRep} rep</span>`);
+    const redisKpi = !hasRedisCapture
+      ? `<span class="badge badge-muted" title="Redis capture requires .itrace v6+">N/A (v${a.trace_version || "?"})</span>`
+      : redisTotal > 0
+        ? `${redisTotal} (${fmtDur(a.total_redis_ns || 0)})${redisKpiExtra.length ? " " + redisKpiExtra.join(" ") : ""}`
+        : "0";
+    const redisComparable =
+      Boolean(base) &&
+      hasRedisCapture &&
+      !a.redis_truncated &&
+      Boolean(base.redis_loaded) &&
+      base.has_redis_capture === true &&
+      !base.redis_truncated;
+    const redisDelta = redisComparable
+      ? formatDeltaHtml(
+          redisTotal - (base.total_redis || 0),
+          (v) => `${v} cmd`,
+          base.total_redis || 0
+        )
+      : "";
+
     els.kpiStrip.innerHTML = [
       ["Duration", `${fmtMs(s.duration_ns)} ms`, durDelta],
       ["Peak Memory", fmtMem(s.peak_memory_bytes), memDelta],
@@ -1874,6 +1967,7 @@
       ["SQL Queries", sqlKpi, sqlDelta],
       ["SQL Health", sqlHealthKpi, healthDelta],
       ["HTTP Outbound", httpKpi, httpDelta],
+      ["Redis", redisKpi, redisDelta],
       ["Errors", errKpi, errDelta],
       ["Status", statusBadge, ""],
     ]
@@ -1916,6 +2010,7 @@
     state.searchMatchNodes.clear();
     state.searchMatchQueries.clear();
     state.searchMatchHttp.clear();
+    state.searchMatchRedis.clear();
     state.searchMatchAgg.clear();
     state.searchMatches = [];
     state.searchSummaryText = "";
@@ -1992,6 +2087,17 @@
             intervals.push([hr.start_ns, end]);
           }
         }
+        const redisCmds = d.redis_commands || [];
+        for (let i = 0; i < redisCmds.length; i++) {
+          const rc = redisCmds[i];
+          const hay = `${rc.client || ""} ${rc.command || ""} ${rc.key_pattern || ""} ${rc.host || ""} ${rc.origin_file || ""} ${rc.origin_func || ""}`.toLowerCase();
+          if (hay.includes(q)) {
+            state.searchMatchRedis.add(i);
+            const end = rc.start_ns + Math.max(1, rc.duration_ns);
+            state.searchMatches.push({ type: "redis", redisIdx: i, startNs: rc.start_ns, endNs: end });
+            intervals.push([rc.start_ns, end]);
+          }
+        }
       }
     }
 
@@ -2034,6 +2140,8 @@
       state.selectedSpan = { type: "sql", queryIdx: m.queryIdx };
     } else if (m.type === "http") {
       state.selectedSpan = { type: "http", httpIdx: m.httpIdx };
+    } else if (m.type === "redis") {
+      state.selectedSpan = { type: "redis", redisIdx: m.redisIdx };
     } else {
       state.selectedSpan = { type: "agg", aggId: m.aggId };
     }
@@ -2112,7 +2220,13 @@
 
   function zoomToSelectedSpan(start, end) {
     const selected = state.selectedSpan;
-    if (selected && (selected.type === "sql" || selected.type === "http")) {
+    if (
+      selected &&
+      (selected.type === "sql" ||
+        selected.type === "http" ||
+        selected.type === "redis" ||
+        selected.type === "err")
+    ) {
       // Track rectangles and lanes only reflect the new viewport after its final draw.
       animateZoom(start, end, 140, () => {
         if (state.selectedSpan === selected) scrollSelectedSpanIntoView();
@@ -2194,6 +2308,9 @@
     } else if (state.selectedSpan.type === "http") {
       const r = state.rects.find((x) => x.httpIdx === state.selectedSpan.httpIdx);
       if (r) y = r.y;
+    } else if (state.selectedSpan.type === "redis") {
+      const r = state.rects.find((x) => x.redisIdx === state.selectedSpan.redisIdx);
+      if (r) y = r.y;
     } else if (state.selectedSpan.type === "err") {
       const r = state.rects.find((x) => x.errIdx === state.selectedSpan.errIdx);
       if (r) y = r.y;
@@ -2238,6 +2355,12 @@
       const dur = Math.max(1, h.duration_ns);
       const pad = Math.max(dur * 0.5, 20_000);
       zoomToSelectedSpan(Math.max(0, h.start_ns - pad), Math.min(total, h.start_ns + dur + pad));
+    } else if (state.selectedSpan.type === "redis") {
+      const rc = (state.detail.redis_commands || [])[state.selectedSpan.redisIdx];
+      if (!rc) return;
+      const dur = Math.max(1, rc.duration_ns);
+      const pad = Math.max(dur * 2, 20_000);
+      zoomToSelectedSpan(Math.max(0, rc.start_ns - pad), Math.min(total, rc.start_ns + dur + pad));
     } else if (state.selectedSpan.type === "err") {
       const er = (state.detail.errors || [])[state.selectedSpan.errIdx];
       if (!er) return;
@@ -2321,9 +2444,11 @@
     } else {
       const queries = d.queries || [];
       const httpReqs = d.http_requests || [];
-      const sqlStripH = queries.length > 0 ? 7 : 0;
-      const httpStripH = httpReqs.length > 0 ? 7 : 0;
-      const phpAreaH = Math.max(12, height - 4 - sqlStripH - httpStripH);
+      const redisCmds = d.redis_commands || [];
+      const sqlStripH = queries.length > 0 ? 6 : 0;
+      const httpStripH = httpReqs.length > 0 ? 6 : 0;
+      const redisStripH = redisCmds.length > 0 ? 6 : 0;
+      const phpAreaH = Math.max(12, height - 4 - sqlStripH - httpStripH - redisStripH);
       const maxRows = Math.max(1, state.baseTotalRows);
       const rowStep = Math.min(4.5, phpAreaH / maxRows);
       const barH = Math.max(1, rowStep - 0.35);
@@ -2346,22 +2471,32 @@
       }
 
       if (queries.length > 0) {
-        const ySql = height - sqlStripH - httpStripH + 1;
+        const ySql = height - sqlStripH - httpStripH - redisStripH + 1;
         for (const q of queries) {
           const x0 = padX + (q.start_ns / totalDur) * plotW;
           const x1 = padX + ((q.start_ns + Math.max(1, q.duration_ns)) / totalDur) * plotW;
           ctx.fillStyle = q.error ? "#ef4444" : "#14b8a6";
-          ctx.fillRect(x0, ySql, Math.max(1.5, x1 - x0), 5);
+          ctx.fillRect(x0, ySql, Math.max(1.5, x1 - x0), 4);
         }
       }
 
       if (httpReqs.length > 0) {
-        const yHttp = height - httpStripH + 1;
+        const yHttp = height - httpStripH - redisStripH + 1;
         for (const h of httpReqs) {
           const x0 = padX + (h.start_ns / totalDur) * plotW;
           const x1 = padX + ((h.start_ns + Math.max(1, h.duration_ns)) / totalDur) * plotW;
           ctx.fillStyle = h.error ? "#ef4444" : "#38bdf8";
-          ctx.fillRect(x0, yHttp, Math.max(1.5, x1 - x0), 5);
+          ctx.fillRect(x0, yHttp, Math.max(1.5, x1 - x0), 4);
+        }
+      }
+
+      if (redisCmds.length > 0) {
+        const yRedis = height - redisStripH + 1;
+        for (const rc of redisCmds) {
+          const x0 = padX + (rc.start_ns / totalDur) * plotW;
+          const x1 = padX + ((rc.start_ns + Math.max(1, rc.duration_ns)) / totalDur) * plotW;
+          ctx.fillStyle = rc.error ? "#ef4444" : rc.pipeline ? "#8b5cf6" : "#f43f5e";
+          ctx.fillRect(x0, yRedis, Math.max(1.5, x1 - x0), 4);
         }
       }
     }
@@ -2520,12 +2655,15 @@
     let totalRows = 1;
     const queries = d.queries || [];
     const httpReqs = d.http_requests || [];
+    const redisCmds = d.redis_commands || [];
     const errEvents = d.errors || [];
     const sqlPlaced = [];
     const httpPlaced = [];
+    const redisPlaced = [];
     const errPlaced = [];
     const sqlRow = state.baseTotalRows;
     let httpRow = state.baseTotalRows;
+    let redisRow = state.baseTotalRows;
     let errRow = state.baseTotalRows;
 
     const effMetric = effectiveFlameMetric();
@@ -2603,6 +2741,42 @@
           }
           laneEnds[lane] = x0 + w;
           httpPlaced.push({ idx, hr, x0, w, lane });
+        }
+        totalRows += 1 + Math.max(1, laneEnds.length);
+      }
+      redisRow = totalRows;
+      if (redisCmds.length > 0) {
+        const laneEnds = [];
+        const maxRedisLanes = 6;
+        for (let idx = 0; idx < redisCmds.length; idx++) {
+          const rc = redisCmds[idx];
+          const rEnd = Math.max(rc.start_ns + rc.duration_ns, rc.start_ns + 1);
+          if (rEnd < viewStart || rc.start_ns > viewEnd) continue;
+
+          const x0 = padX + Math.max(0, (rc.start_ns - viewStart) / viewSpan) * plotW;
+          const x1 = padX + Math.min(1, (rEnd - viewStart) / viewSpan) * plotW;
+          const w = Math.max(2.5, x1 - x0);
+
+          let lane = -1;
+          for (let l = 0; l < laneEnds.length; l++) {
+            if (laneEnds[l] <= x0 - 1) {
+              lane = l;
+              break;
+            }
+          }
+          if (lane === -1) {
+            if (laneEnds.length < maxRedisLanes) {
+              lane = laneEnds.length;
+              laneEnds.push(0);
+            } else {
+              lane = 0;
+              for (let l = 1; l < laneEnds.length; l++) {
+                if (laneEnds[l] < laneEnds[lane]) lane = l;
+              }
+            }
+          }
+          laneEnds[lane] = x0 + w;
+          redisPlaced.push({ idx, rc, x0, w, lane });
         }
         totalRows += 1 + Math.max(1, laneEnds.length);
       }
@@ -2976,6 +3150,62 @@
       ctx.globalAlpha = 1.0;
     }
 
+    if (redisCmds.length > 0) {
+      const selectedRedisIdx =
+        state.selectedSpan && state.selectedSpan.type === "redis" ? state.selectedSpan.redisIdx : -1;
+      const yRedisHdr = padTop + redisRow * rowH + 10;
+      const hitRate =
+        d.analysis && d.analysis.redis_hit_rate_pct !== null && d.analysis.redis_hit_rate_pct !== undefined
+          ? ` · hit rate ${Number(d.analysis.redis_hit_rate_pct).toFixed(0)}%`
+          : "";
+      ctx.fillStyle = "#fda4af";
+      ctx.font = "11px ui-monospace, monospace";
+      ctx.fillText(`Redis (${redisCmds.length}${hitRate})`, padX, yRedisHdr);
+
+      ctx.font = "12px ui-monospace, monospace";
+      for (const item of redisPlaced) {
+        const { idx, rc, x0, w, lane } = item;
+        const yRedis = padTop + (redisRow + 1 + lane) * rowH;
+        const isSelected = selectedRedisIdx === idx;
+        const isMatch = hasSearch && state.searchMatchRedis.has(idx);
+        const dim = (hasSearch && !isMatch) || (!hasSearch && state.selectedSpan && !isSelected);
+
+        ctx.globalAlpha = dim ? 0.34 : 1.0;
+        ctx.fillStyle = rc.error
+          ? "#991b1b"
+          : isMatch
+            ? "#d97706"
+            : rc.pipeline
+              ? "#6d28d9"
+              : rc.miss
+                ? "#b45309"
+                : "#be123c";
+        ctx.fillRect(x0, yRedis, w, h);
+        ctx.strokeStyle = isSelected
+          ? "#f8fafc"
+          : isMatch
+            ? "#fde047"
+            : "rgba(15, 17, 23, 0.72)";
+        ctx.lineWidth = isSelected ? 2 : 1;
+        ctx.strokeRect(x0 + 0.5, yRedis + 0.5, Math.max(0, w - 1), h - 1);
+
+        if (w >= 48) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x0 + 4, yRedis, w - 8, h);
+          ctx.clip();
+          ctx.fillStyle = "#fff1f2";
+          const keyPart = rc.key_pattern ? ` ${rc.key_pattern}` : "";
+          const batchPart = rc.pipeline && rc.batch_size > 0 ? ` [${rc.batch_size}]` : "";
+          ctx.fillText(`${rc.command}${batchPart}${keyPart} (${fmtDur(rc.duration_ns)})`, x0 + 5, yRedis + 16);
+          ctx.restore();
+        }
+
+        state.rects.push({ x: x0, y: yRedis, w, h, redis: rc, redisIdx: idx });
+      }
+      ctx.globalAlpha = 1.0;
+    }
+
     if (errEvents.length > 0) {
       const selectedErrIdx =
         state.selectedSpan && state.selectedSpan.type === "err" ? state.selectedSpan.errIdx : -1;
@@ -3145,6 +3375,29 @@
             ? `${httpIn} (${fmtDur(httpOverlapNs)})`
             : `${httpIn} (${fmtDur(httpOverlapNs)} in range · ${fmtDur(httpFullNs)} full HTTP duration)`;
 
+      let redisIn = 0;
+      let redisFullNs = 0;
+      const redisOverlapIntervals = [];
+      for (const rc of d.redis_commands || []) {
+        const re = rc.start_ns + Math.max(1, rc.duration_ns);
+        if (re >= startNs && rc.start_ns <= endNs) {
+          redisIn++;
+          redisFullNs += rc.duration_ns;
+          const ovStart = Math.max(rc.start_ns, startNs);
+          const ovEnd = Math.min(re, endNs);
+          if (ovEnd > ovStart) {
+            redisOverlapIntervals.push([ovStart, ovEnd]);
+          }
+        }
+      }
+      const redisOverlapNs = mergeIntervalsTotalNs(redisOverlapIntervals);
+      const redisTimeDesc =
+        redisIn === 0
+          ? "0"
+          : redisOverlapNs === redisFullNs
+            ? `${redisIn} (${fmtDur(redisOverlapNs)})`
+            : `${redisIn} (${fmtDur(redisOverlapNs)} in range · ${fmtDur(redisFullNs)} full Redis duration)`;
+
       el.className = "span-inspector is-range";
       el.innerHTML = `
         <div class="inspector-top">
@@ -3161,6 +3414,7 @@
           <span>Overlapping PHP spans: <strong>${callsIn}</strong></span>
           <span>SQL queries in range: <strong>${sqlTimeDesc}</strong></span>
           <span>HTTP requests in range: <strong>${httpTimeDesc}</strong></span>
+          <span>Redis commands in range: <strong>${redisTimeDesc}</strong></span>
         </div>`;
       return;
     }
@@ -3462,7 +3716,281 @@
         </div>
         ${er.message ? `<div class="err-msg">${esc(er.message)}</div>` : ""}
         ${er.stack_trace ? `<pre class="err-stack-pre">${esc(er.stack_trace.trim())}</pre>` : ""}`;
+      return;
     }
+
+    if (state.selectedSpan.type === "redis") {
+      const rc = (d.redis_commands || [])[state.selectedSpan.redisIdx];
+      if (!rc) {
+        el.classList.add("hidden");
+        return;
+      }
+      const loc = rc.origin_file
+        ? `${rc.origin_file}:${rc.origin_line}` + (rc.origin_func ? ` (${rc.origin_func})` : "")
+        : "(unknown origin)";
+      const badges = [
+        `<span class="badge badge-redis">${esc(rc.client || "redis")}</span>`,
+      ];
+      if (rc.error) badges.push('<span class="badge badge-err">error</span>');
+      if (rc.pipeline) {
+        badges.push(
+          `<span class="badge badge-accent">pipeline${rc.batch_size > 0 ? ` ×${rc.batch_size}` : ""}</span>`
+        );
+      }
+      if (rc.hit) badges.push('<span class="badge badge-ok">HIT</span>');
+      if (rc.miss) badges.push('<span class="badge badge-warn">MISS</span>');
+      if (rc.write) badges.push('<span class="badge badge-muted">write</span>');
+      else if (rc.read) badges.push('<span class="badge badge-muted">read</span>');
+
+      const caller = findEnclosingPhpNodeForSql(rc);
+      let redisCrumbHtml = "";
+      if (caller) {
+        const chain = [];
+        let cur = caller.id;
+        while (cur !== undefined && cur !== null) {
+          const n = state.nodesById.get(cur);
+          if (!n) break;
+          chain.push(n);
+          cur = state.parentById.get(cur);
+        }
+        chain.reverse();
+        const parts = chain.map((n) => {
+          const sym = d.symbols[String(n.symbol_id)];
+          return `<button class="crumb-btn" data-crumb-node="${n.id}" title="${esc(sym ? sym.name : "")}">${esc(shortSymbolName(sym ? sym.name : "<unknown>"))}</button>`;
+        });
+        parts.push(`<span class="crumb-current">Redis #${state.selectedSpan.redisIdx + 1}</span>`);
+        redisCrumbHtml = `<div class="inspector-breadcrumbs">${parts.join('<span class="crumb-sep">&rsaquo;</span>')}</div>`;
+      }
+
+      el.className = `span-inspector ${rc.error ? "is-error" : "is-redis"}`;
+      el.innerHTML = `
+        <div class="inspector-top">
+          <div class="inspector-title">
+            <strong>${esc(rc.command)}</strong>
+            ${rc.key_pattern ? `<span class="mono">${esc(rc.key_pattern)}</span>` : ""}
+            ${badges.join(" ")}
+          </div>
+          <div class="inspector-actions">
+            <button class="btn btn-sm btn-primary" data-insp-act="zoom">Zoom (F)</button>
+            <button class="btn btn-sm" data-insp-act="jump-redis">Redis Tab</button>
+            <button class="btn btn-sm" data-insp-act="close">Close</button>
+          </div>
+        </div>
+        ${redisCrumbHtml}
+        <div class="inspector-meta">
+          <span>Start: <strong>${fmtMs(rc.start_ns)} ms</strong></span>
+          <span>Duration: <strong>${fmtDur(rc.duration_ns)}</strong></span>
+          ${rc.host ? `<span>Host: <strong>${esc(rc.host)}</strong> (db ${rc.db_index || 0})</span>` : ""}
+          ${rc.key_count > 1 ? `<span>Keys: <strong>${rc.key_count}</strong></span>` : ""}
+          <span>Origin: <strong>${esc(loc)}</strong></span>
+        </div>`;
+    }
+  }
+
+  // ---- Redis Tab (CK21) ----
+
+  function renderRedisStatusBadges(rc) {
+    const parts = [];
+    if (rc.error) parts.push('<span class="badge badge-err">error</span>');
+    if (rc.pipeline) {
+      parts.push(
+        `<span class="badge badge-accent">pipeline${rc.batch_size > 0 ? ` ×${rc.batch_size}` : ""}</span>`
+      );
+    }
+    if (rc.hit) parts.push('<span class="badge badge-ok">HIT</span>');
+    else if (rc.miss) parts.push('<span class="badge badge-warn">MISS</span>');
+    else if (!rc.error && !rc.pipeline) {
+      parts.push(`<span class="badge badge-muted">${rc.write ? "write" : rc.read ? "read" : "ok"}</span>`);
+    }
+    return parts.join(" ");
+  }
+
+  function renderRedis() {
+    const d = state.detail;
+    if (!d || !els.redisListBody) return;
+    const cmds = d.redis_commands || [];
+    const groups = d.redis_groups || [];
+    const a = d.analysis || {};
+
+    const filterLabels = {
+      all: "All",
+      repeated: "Repeated",
+      miss: "Misses",
+      error: "Errors",
+      pipeline: "Pipelines",
+    };
+    if (!cmds.length || a.has_redis_capture === false) {
+      state.redisFilter = "all";
+      if (els.redisFilterChips) {
+        els.redisFilterChips.querySelectorAll(".chip").forEach((btn) => {
+          const k = btn.dataset.redisFilter;
+          btn.textContent = filterLabels[k];
+          btn.classList.toggle("active", k === "all");
+        });
+      }
+    }
+
+    if (a.has_redis_capture === false) {
+      els.redisSummary.innerHTML = "";
+      els.redisAlerts.innerHTML = `<div class="alert-card alert-dup"><strong>Redis capture unavailable:</strong> this trace uses <code>.itrace v${esc(String(a.trace_version || "?"))}</code>; Redis instrumentation requires <code>.itrace v6+</code>.</div>`;
+      els.redisGroupsWrap.classList.add("hidden");
+      els.redisGroupsBody.innerHTML = "";
+      els.redisListBody.innerHTML =
+        '<tr><td colspan="8" class="muted">Redis capture not supported in pre-v6 traces.</td></tr>';
+      return;
+    }
+
+    if (cmds.length === 0) {
+      els.redisSummary.innerHTML = "";
+      els.redisAlerts.innerHTML = "";
+      els.redisGroupsWrap.classList.add("hidden");
+      els.redisGroupsBody.innerHTML = "";
+      els.redisListBody.innerHTML =
+        '<tr><td colspan="8" class="muted">No Redis commands (phpredis / Predis) recorded for this request.</td></tr>';
+      return;
+    }
+
+    const totalCmds = a.total_redis_commands || cmds.length;
+    const totalNs = a.total_redis_ns || 0;
+    const hits = a.redis_hits || 0;
+    const misses = a.redis_misses || 0;
+    const lookups = hits + misses;
+    const hitRateHtml =
+      lookups > 0 && a.redis_hit_rate_pct !== null && a.redis_hit_rate_pct !== undefined
+        ? `<span class="${a.redis_hit_rate_pct < 50 ? "delta-worse" : "delta-better"}">${Number(a.redis_hit_rate_pct).toFixed(1)}%</span> <span class="muted">(${hits}/${lookups})</span>`
+        : '<span class="muted">N/A</span>';
+
+    els.redisSummary.innerHTML = `
+      <div class="kpi"><div class="kpi-label">Commands</div><div class="kpi-value">${totalCmds}</div></div>
+      <div class="kpi"><div class="kpi-label">Total Time</div><div class="kpi-value">${fmtDur(totalNs)}</div></div>
+      <div class="kpi"><div class="kpi-label">Cache Hit Rate</div><div class="kpi-value">${hitRateHtml}</div></div>
+      <div class="kpi"><div class="kpi-label">Read / Write</div><div class="kpi-value">${a.redis_reads || 0} / ${a.redis_writes || 0}</div></div>
+      <div class="kpi"><div class="kpi-label">Pipelines</div><div class="kpi-value">${a.redis_pipelines || 0}</div></div>
+      <div class="kpi"><div class="kpi-label">Errors</div><div class="kpi-value ${(a.redis_errors || 0) > 0 ? "delta-worse" : ""}">${a.redis_errors || 0}</div></div>`;
+
+    const alerts = groups.filter((g) => g.error_count > 0 || g.is_repeated || g.is_slow || g.is_dangerous);
+    els.redisAlerts.innerHTML = alerts
+      .map((g) => {
+        const isSevere = g.error_count > 0 || g.is_dangerous;
+        const cls = isSevere ? "db-alert-card n-plus-one" : "db-alert-card";
+        const tags = [`<span class="badge badge-redis">${esc(g.client || "redis")}</span>`];
+        if (g.error_count > 0) {
+          tags.push(`<span class="badge badge-err">${g.error_count} Error${g.error_count === 1 ? "" : "s"}</span>`);
+        }
+        if (g.is_dangerous) {
+          tags.push('<span class="badge badge-err">Blocking Command</span>');
+        }
+        if (g.is_repeated) {
+          tags.push(`<span class="badge badge-warn">Repeated ×${g.count}</span>`);
+        }
+        if (g.is_slow) {
+          tags.push('<span class="badge badge-warn">Slow</span>');
+        }
+        const origin = g.origin_file
+          ? `${g.origin_file}:${g.origin_line}` + (g.origin_func ? ` (${g.origin_func})` : "")
+          : "(unknown origin)";
+        return `
+          <div class="${cls}">
+            <div class="db-alert-head">
+              <div>${tags.join(" ")} <strong>${esc(g.command)}${g.key_pattern ? ` ${esc(g.key_pattern)}` : ""}</strong></div>
+              <div>Total: ${fmtDur(g.total_ns)} · Max: ${fmtDur(g.max_ns)}</div>
+            </div>
+            <div class="db-alert-origin"><span>Origin: ${esc(origin)}</span></div>
+          </div>`;
+      })
+      .join("");
+
+    if (groups.length > 0) {
+      els.redisGroupsWrap.classList.remove("hidden");
+      els.redisGroupsBody.innerHTML = groups
+        .map((g, gIdx) => {
+          const origin = g.origin_file ? `${g.origin_file}:${g.origin_line}` : "-";
+          const badges = [];
+          if (g.is_dangerous) badges.push('<span class="badge badge-err">blocking</span>');
+          if (g.is_repeated) badges.push('<span class="badge badge-warn">rep</span>');
+          if (g.is_slow) badges.push('<span class="badge badge-warn">slow</span>');
+          if (g.error_count > 0) badges.push(`<span class="badge badge-err">${g.error_count} err</span>`);
+          const hm =
+            g.hit_count > 0 || g.miss_count > 0
+              ? `<span class="delta-better">${g.hit_count}H</span> / <span class="delta-worse">${g.miss_count}M</span>`
+              : '<span class="muted">-</span>';
+          return `
+            <tr class="clickable-row" data-redis-group-idx="${gIdx}" title="Click to zoom to this Redis command group on Timeline">
+              <td class="num"><strong>${g.count}</strong> ${badges.join(" ")}</td>
+              <td><span class="badge badge-redis">${esc(g.client || "redis")}</span></td>
+              <td class="mono"><strong>${esc(g.command)}</strong></td>
+              <td class="mono" title="${esc(g.key_pattern || "")}">${esc(g.key_pattern || "-")}</td>
+              <td class="num"><strong>${fmtDur(g.total_ns)}</strong></td>
+              <td class="num">${fmtDur(g.max_ns)}</td>
+              <td>${hm}</td>
+              <td title="${esc(g.origin_func || "")}">${esc(origin)}</td>
+            </tr>`;
+        })
+        .join("");
+    } else {
+      els.redisGroupsWrap.classList.add("hidden");
+      els.redisGroupsBody.innerHTML = "";
+    }
+
+    const repeatedIdxSet = new Set();
+    for (const g of groups) {
+      if (g.is_repeated && g.redis_indices) {
+        for (const ri of g.redis_indices) repeatedIdxSet.add(ri);
+      }
+    }
+
+    const filterCounts = {
+      all: cmds.length,
+      repeated: repeatedIdxSet.size,
+      miss: cmds.filter((c) => Boolean(c.miss)).length,
+      error: cmds.filter((c) => Boolean(c.error)).length,
+      pipeline: cmds.filter((c) => Boolean(c.pipeline)).length,
+    };
+    if (state.redisFilter !== "all" && (filterCounts[state.redisFilter] || 0) === 0) {
+      state.redisFilter = "all";
+    }
+    if (els.redisFilterChips) {
+      els.redisFilterChips.querySelectorAll(".chip").forEach((btn) => {
+        const k = btn.dataset.redisFilter;
+        const c = filterCounts[k] || 0;
+        btn.textContent = k === "all" || c === 0 ? filterLabels[k] : `${filterLabels[k]} (${c})`;
+        btn.classList.toggle("active", state.redisFilter === k);
+      });
+    }
+
+    const visible = [];
+    for (let i = 0; i < cmds.length; i++) {
+      const rc = cmds[i];
+      if (state.redisFilter === "repeated" && !repeatedIdxSet.has(i)) continue;
+      if (state.redisFilter === "miss" && !rc.miss) continue;
+      if (state.redisFilter === "error" && !rc.error) continue;
+      if (state.redisFilter === "pipeline" && !rc.pipeline) continue;
+      visible.push({ rc, idx: i });
+    }
+
+    if (visible.length === 0) {
+      els.redisListBody.innerHTML =
+        '<tr><td colspan="8" class="muted">No Redis commands match this filter.</td></tr>';
+      return;
+    }
+
+    els.redisListBody.innerHTML = visible
+      .map(({ rc, idx }) => {
+        const origin = rc.origin_file ? `${rc.origin_file}:${rc.origin_line}` : "-";
+        const hl = state.highlightedRedisIndices.has(idx) ? " row-highlight" : "";
+        return `
+          <tr class="clickable-row${hl}" data-redis-idx="${idx}" title="Click to zoom to this Redis command on Timeline">
+            <td class="num">${idx + 1}</td>
+            <td class="num">${fmtMs(rc.start_ns)}</td>
+            <td class="num"><strong>${fmtDur(rc.duration_ns)}</strong></td>
+            <td><span class="badge badge-redis">${esc(rc.client || "redis")}</span></td>
+            <td class="mono"><strong>${esc(rc.command)}</strong></td>
+            <td class="mono" title="${esc(rc.key_pattern || "")}">${esc(rc.key_pattern || "-")}${rc.key_count > 1 ? ` <span class="muted">(${rc.key_count} keys)</span>` : ""}</td>
+            <td>${renderRedisStatusBadges(rc)}</td>
+            <td title="${esc(rc.origin_func || "")}">${esc(origin)}</td>
+          </tr>`;
+      })
+      .join("");
   }
 
   // ---- Errors & Exceptions Tab (CK20) ----
@@ -4103,9 +4631,15 @@
         const prevErrCap = state.baseline.has_error_capture;
         const prevErrTrunc = state.baseline.errors_truncated;
         const prevErrLoaded = state.baseline.err_loaded;
+        const prevRedisCap = state.baseline.has_redis_capture;
+        const prevRedisTrunc = state.baseline.redis_truncated;
+        const prevRedisLoaded = state.baseline.redis_loaded;
         state.baseline.has_error_capture = data.meta.base_has_error_capture !== false;
         state.baseline.errors_truncated = Boolean(data.meta.base_errors_truncated);
         state.baseline.err_loaded = true;
+        state.baseline.has_redis_capture = data.meta.base_has_redis_capture !== false;
+        state.baseline.redis_truncated = Boolean(data.meta.base_redis_truncated);
+        state.baseline.redis_loaded = true;
         state.baseline.mem_loaded = true;
         cancelBaselineHydration();
         if (
@@ -4113,7 +4647,10 @@
           prevTot !== state.baseline.total_net_memory_bytes ||
           prevErrCap !== state.baseline.has_error_capture ||
           prevErrTrunc !== state.baseline.errors_truncated ||
-          prevErrLoaded !== state.baseline.err_loaded
+          prevErrLoaded !== state.baseline.err_loaded ||
+          prevRedisCap !== state.baseline.has_redis_capture ||
+          prevRedisTrunc !== state.baseline.redis_truncated ||
+          prevRedisLoaded !== state.baseline.redis_loaded
         ) {
           renderDetail();
         }
@@ -4197,6 +4734,11 @@
     if (meta.base_http_truncated || meta.target_http_truncated) {
       warnings.push(
         "One or both traces hit the outbound HTTP limit (4096 requests); HTTP diffs are marked incomplete."
+      );
+    }
+    if (meta.base_redis_truncated || meta.target_redis_truncated) {
+      warnings.push(
+        "One or both traces hit the Redis command limit (4096 commands); Redis diffs are marked incomplete."
       );
     }
     if (meta.mode_mismatch) {
@@ -4526,18 +5068,117 @@
           </div>`
         : "";
 
+    const cmpRedis = cmp.redis || [];
+    const redisComparable =
+      meta.redis_comparable !== undefined
+        ? Boolean(meta.redis_comparable)
+        : cmp.redis_comparable !== undefined
+          ? Boolean(cmp.redis_comparable)
+          : !meta.base_redis_truncated && !meta.target_redis_truncated;
+
+    const redisSection =
+      cmpRedis.length > 0
+        ? `
+          <div class="compare-section-head">
+            <h3>Redis Command Diff (${cmpRedis.length})</h3>
+            <span class="muted">${
+              redisComparable
+                ? `${(cnt.fixed_repeated_redis || 0) > 0 ? `<span class="badge badge-ok">${cnt.fixed_repeated_redis} repeated fixed</span> ` : ""}${(cnt.new_repeated_redis || 0) > 0 ? `<span class="badge badge-err">${cnt.new_repeated_redis} new repeated</span> ` : ""}fixed=${cnt.fixed_repeated_redis || 0} · new=${cnt.new_repeated_redis || 0}`
+                : `incomplete=${cnt.incomplete_redis || cmpRedis.length} (${
+                    meta.base_has_redis_capture === false || meta.target_has_redis_capture === false
+                      ? "pre-v6 trace"
+                      : "Redis capture truncated"
+                  })`
+            }</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th>Command</th>
+                  <th>Key Pattern</th>
+                  <th class="num">Base ×</th>
+                  <th class="num">Target ×</th>
+                  <th class="num">Δ Count</th>
+                  <th class="num">Base Time</th>
+                  <th class="num">Target Time</th>
+                  <th class="num">Δ Time</th>
+                  <th>Origin</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${cmpRedis
+                  .map((r) => {
+                    const isInc = !redisComparable || r.status === "incomplete";
+                    const repTag = isInc
+                      ? ""
+                      : r.repeated_fixed
+                        ? ' <span class="badge badge-ok">REPEATED FIXED</span>'
+                        : r.repeated_new
+                          ? ' <span class="badge badge-err">NEW REPEATED</span>'
+                          : r.target_repeated
+                            ? ' <span class="badge badge-warn">REPEATED</span>'
+                            : "";
+                    const errTag =
+                      r.delta_errors !== 0 && isInc
+                        ? ` <span class="badge badge-warn">err ${r.base_errors}&rarr;${r.target_errors}</span>`
+                        : r.delta_errors > 0
+                          ? ` <span class="badge badge-err">+${r.delta_errors} err</span>`
+                          : r.delta_errors < 0
+                            ? ` <span class="badge badge-ok">${r.delta_errors} err</span>`
+                            : r.target_errors > 0
+                              ? ` <span class="badge badge-err">${r.target_errors} err</span>`
+                              : "";
+                    const origin = r.origin_file
+                      ? `${r.origin_file}:${r.origin_line}` +
+                        (r.origin_func ? ` (${r.origin_func})` : "")
+                      : "-";
+                    const baseCnt = meta.base_has_redis_capture === false ? '<span class="muted">N/A</span>' : String(r.base_count);
+                    const targetCnt = meta.target_has_redis_capture === false ? '<span class="muted">N/A</span>' : String(r.target_count);
+                    const baseTime = meta.base_has_redis_capture === false ? '<span class="muted">N/A</span>' : fmtDur(r.base_total_ns);
+                    const targetTime = meta.target_has_redis_capture === false ? '<span class="muted">N/A</span>' : fmtDur(r.target_total_ns);
+                    const dCntCell = isInc
+                      ? '<td class="num muted">N/A</td>'
+                      : `<td class="num ${deltaClass(r.delta_count)}">${fmtSignedInt(r.delta_count)}</td>`;
+                    const dTimeCell = isInc
+                      ? '<td class="num muted">N/A</td>'
+                      : `<td class="num ${deltaClass(r.delta_total_ns)}">${fmtSignedDur(r.delta_total_ns)}</td>`;
+                    return `
+                      <tr>
+                        <td>${diffStatusBadge(r.status)}${errTag}${repTag}</td>
+                        <td class="mono"><strong>${esc(r.command)}</strong></td>
+                        <td class="mono" title="${esc(r.key_pattern || "")}">${esc(r.key_pattern || "-")}</td>
+                        <td class="num">${baseCnt}</td>
+                        <td class="num">${targetCnt}</td>
+                        ${dCntCell}
+                        <td class="num">${baseTime}</td>
+                        <td class="num">${targetTime}</td>
+                        ${dTimeCell}
+                        <td title="${esc(r.origin_func || "")}">${esc(origin)}</td>
+                      </tr>`;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>`
+        : "";
+
     const canInspectCmpInsight = (item) => {
       if (!item.in_target) return false;
       const queries = (state.detail && state.detail.queries) || [];
       const httpReqs = (state.detail && state.detail.http_requests) || [];
+      const redisCmds = (state.detail && state.detail.redis_commands) || [];
       const errors = (state.detail && state.detail.errors) || [];
       const symbols = (state.detail && state.detail.symbols) || {};
       const hasNodes = (item.target_related_nodes || []).some((id) => state.nodesById.has(id));
       const hasQueries = (item.target_related_queries || []).some((q) => q >= 0 && q < queries.length);
       const hasHttp = (item.target_related_http || []).some((h) => h >= 0 && h < httpReqs.length);
+      const hasRedis = (item.target_related_redis || []).some((r) => r >= 0 && r < redisCmds.length);
       const hasErrors = (item.target_related_errors || []).some((e) => e >= 0 && e < errors.length);
       const hasSyms = (item.target_related_symbols || []).some((id) => Boolean(symbols[String(id)]));
       if (item.category === "errors") return hasErrors || errors.length > 0;
+      if (item.category === "redis") return hasRedis || redisCmds.length > 0;
       if (item.category === "database") return hasQueries || queries.length > 0;
       if (item.category === "network") return hasHttp || httpReqs.length > 0;
       if (item.category === "memory") return detailHasMemory() || hasNodes || hasSyms;
@@ -4690,6 +5331,20 @@
           <div class="kpi-delta neutral">${cmp.base.http_count || 0} &rarr; ${cmp.target.http_count || 0} req · sum ${fmtSignedDur(del.total_http_ns || 0)} · err ${fmtSignedInt(del.http_errors || 0)}</div>
         </div>
         <div class="kpi">
+          <div class="kpi-label">Redis Diff</div>
+          ${
+            redisComparable && del.total_redis !== null && del.total_redis !== undefined
+              ? `<div class="kpi-value ${deltaClass(del.total_redis_ns || 0)}">${fmtSignedInt(del.total_redis)} (${fmtSignedDur(del.total_redis_ns || 0)})</div>
+                 <div class="kpi-delta neutral">${cmp.base.redis_count || 0} &rarr; ${cmp.target.redis_count || 0} cmd · err ${fmtSignedInt(del.redis_errors || 0)}</div>`
+              : `<div class="kpi-value muted">N/A</div>
+                 <div class="kpi-delta neutral">${
+                   meta.base_has_redis_capture === false || meta.target_has_redis_capture === false
+                     ? "unavailable (pre-v6 trace)"
+                     : "incomplete (Redis capture truncated)"
+                 }</div>`
+          }
+        </div>
+        <div class="kpi">
           <div class="kpi-label">Errors Diff</div>
           ${
             errorsComparable && del.total_errors !== null && del.total_errors !== undefined
@@ -4713,6 +5368,7 @@
       ${insightsSection}
       ${sqlSection}
       ${httpSection}
+      ${redisSection}
       ${errSection}
 
       <div class="compare-section-head">
@@ -4945,6 +5601,7 @@
     const labels = {
       database: "Database",
       network: "Network",
+      redis: "Redis",
       php: "PHP Execution",
       memory: "Memory",
       errors: "Errors & Exceptions",
@@ -4958,18 +5615,20 @@
     const detail = state.detail;
     const queries = (detail && detail.queries) || [];
     const httpReqs = (detail && detail.http_requests) || [];
+    const redisCmds = (detail && detail.redis_commands) || [];
     const errors = (detail && detail.errors) || [];
     const symbols = (detail && detail.symbols) || {};
     const relNodes = (d.related_nodes || []).filter((id) => state.nodesById.has(id));
     const relQueries = (d.related_queries || []).filter((i) => i >= 0 && i < queries.length);
     const relHttp = (d.related_http || []).filter((i) => i >= 0 && i < httpReqs.length);
+    const relRedis = (d.related_redis || []).filter((i) => i >= 0 && i < redisCmds.length);
     const relSymbols = (d.related_symbols || []).filter((id) => Boolean(symbols[String(id)]));
     const relErrors = (d.related_errors || []).filter((i) => i >= 0 && i < errors.length);
-    return { relNodes, relQueries, relHttp, relSymbols, relErrors };
+    return { relNodes, relQueries, relHttp, relRedis, relSymbols, relErrors };
   }
 
   function buildInsightActionsHtml(d, idx) {
-    const { relNodes, relQueries, relHttp, relSymbols, relErrors } = validRelatedForDiagnostic(d);
+    const { relNodes, relQueries, relHttp, relRedis, relSymbols, relErrors } = validRelatedForDiagnostic(d);
     const hasMem = detailHasMemory();
     const btns = [];
 
@@ -4979,6 +5638,13 @@
       }
       if (relErrors.length > 0) {
         btns.push(`<button class="btn btn-sm" data-ins-action="timeline-errors" data-ins-idx="${idx}">Jump to Timeline</button>`);
+      }
+    } else if (d.category === "redis") {
+      if (relRedis.length > 0 || ((state.detail && state.detail.redis_commands) || []).length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="redis" data-ins-idx="${idx}">View Redis</button>`);
+      }
+      if (relRedis.length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="timeline-redis" data-ins-idx="${idx}">Jump to Timeline</button>`);
       }
     } else if (d.category === "database") {
       if (relQueries.length > 0 || ((state.detail && state.detail.queries) || []).length > 0) {
@@ -5025,6 +5691,9 @@
       }
       if (state.detail && state.detail.analysis && state.detail.analysis.http_truncated) {
         btns.push(`<button class="btn btn-sm" data-ins-action="network" data-ins-idx="${idx}">View Network</button>`);
+      }
+      if (state.detail && state.detail.analysis && state.detail.analysis.redis_truncated) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="redis" data-ins-idx="${idx}">View Redis</button>`);
       }
     }
 
@@ -5107,7 +5776,9 @@
 
     const dbPct = clamp(Number(bd.database_pct) || 0, 0, 100);
     const netPct = clamp(Number(bd.network_pct) || 0, 0, 100);
+    const redisPct = clamp(Number(bd.redis_pct) || 0, 0, 100);
     const phpPct = clamp(Number(bd.php_other_pct) || 0, 0, 100);
+    const showRedisBar = (bd.redis_wall_ns || 0) > 0 || (d.redis_commands && d.redis_commands.length > 0);
     const dbSumHint =
       (bd.database_sum_ns || 0) > (bd.database_wall_ns || 0)
         ? ` <span class="muted">(sum ${fmtDur(bd.database_sum_ns)})</span>`
@@ -5116,13 +5787,17 @@
       (bd.network_sum_ns || 0) > (bd.network_wall_ns || 0)
         ? ` <span class="muted">(sum ${fmtDur(bd.network_sum_ns)})</span>`
         : "";
+    const redisSumHint =
+      (bd.redis_sum_ns || 0) > (bd.redis_wall_ns || 0)
+        ? ` <span class="muted">(sum ${fmtDur(bd.redis_sum_ns)})</span>`
+        : "";
     const overlapHtml =
       (bd.io_overlap_ns || 0) > 0
-        ? `<div class="insights-overlap-note">SQL/HTTP overlap: <strong>${fmtDur(bd.io_overlap_ns)}</strong> (${Number(bd.io_overlap_pct || 0).toFixed(1)}% of wall). Domain percentages reflect union wall-clock and may exceed 100% when SQL and async HTTP run concurrently.</div>`
+        ? `<div class="insights-overlap-note">I/O overlap: <strong>${fmtDur(bd.io_overlap_ns)}</strong> (${Number(bd.io_overlap_pct || 0).toFixed(1)}% of wall). Domain percentages reflect union wall-clock and may exceed 100% when I/O runs concurrently.</div>`
         : "";
 
     // Build category and severity counts; auto-reset filter if active filter has 0 items.
-    const catCounts = { all: allDiags.length, errors: 0, database: 0, network: 0, php: 0, memory: 0, request: 0 };
+    const catCounts = { all: allDiags.length, errors: 0, database: 0, network: 0, redis: 0, php: 0, memory: 0, request: 0 };
     const sevCounts = { all: allDiags.length, critical: 0, warning: 0, info: 0 };
     for (const item of allDiags) {
       if (catCounts[item.category] !== undefined) catCounts[item.category]++;
@@ -5140,6 +5815,7 @@
       ["errors", "Errors"],
       ["database", "Database"],
       ["network", "Network"],
+      ["redis", "Redis"],
       ["php", "PHP"],
       ["memory", "Memory"],
       ["request", "Request"],
@@ -5267,6 +5943,15 @@
           <div class="insights-bar-track"><div class="insights-bar-fill bar-net" style="width:${netPct.toFixed(1)}%"></div></div>
           <span class="insights-bar-val">${fmtDur(bd.network_wall_ns || 0)} · ${netPct.toFixed(1)}%${netSumHint}</span>
         </div>
+        ${
+          showRedisBar
+            ? `<div class="insights-bar-row">
+          <span class="insights-bar-label">Redis</span>
+          <div class="insights-bar-track"><div class="insights-bar-fill bar-redis" style="width:${redisPct.toFixed(1)}%"></div></div>
+          <span class="insights-bar-val">${fmtDur(bd.redis_wall_ns || 0)} · ${redisPct.toFixed(1)}%${redisSumHint}</span>
+        </div>`
+            : ""
+        }
         <div class="insights-bar-row">
           <span class="insights-bar-label">PHP / Other</span>
           <div class="insights-bar-track"><div class="insights-bar-fill bar-php" style="width:${phpPct.toFixed(1)}%"></div></div>
@@ -5312,7 +5997,41 @@
     if (!state.detail || !state.diagnosisData) return;
     const d = (state.diagnosisData.diagnostics || [])[diagIdx];
     if (!d) return;
-    const { relNodes, relQueries, relHttp, relSymbols, relErrors } = validRelatedForDiagnostic(d);
+    const { relNodes, relQueries, relHttp, relRedis, relSymbols, relErrors } = validRelatedForDiagnostic(d);
+
+    if (action === "redis") {
+      state.redisFilter = "all";
+      state.highlightedRedisIndices = new Set(relRedis);
+      state.dirtyTabs.redis = true;
+      activateTab("redis");
+      const firstRow = els.redisListBody && els.redisListBody.querySelector("tr.row-highlight");
+      if (firstRow) firstRow.scrollIntoView({ block: "center" });
+      return;
+    }
+
+    if (action === "timeline-redis" && relRedis.length > 0) {
+      const cmds = state.detail.redis_commands || [];
+      let minStart = Infinity;
+      let maxEnd = 0;
+      for (const idx of relRedis) {
+        const rc = cmds[idx];
+        if (!rc) continue;
+        if (rc.start_ns < minStart) minStart = rc.start_ns;
+        const end = rc.start_ns + Math.max(1, rc.duration_ns);
+        if (end > maxEnd) maxEnd = end;
+      }
+      if (!Number.isFinite(minStart)) return;
+      if (state.viewMode !== "timeline") setViewMode("timeline");
+      const span = Math.max(1, maxEnd - minStart);
+      const pad = Math.max(span * 0.2, 20_000);
+      state.selectedSpan = { type: "redis", redisIdx: relRedis[0] };
+      state.rangeSelect = null;
+      state.dirtyTabs.flame = true;
+      activateTab("flame");
+      renderSpanInspector();
+      zoomToSelectedSpan(Math.max(0, minStart - pad), Math.min(activeTotalDurNs(), maxEnd + pad));
+      return;
+    }
 
     if (action === "errors") {
       state.highlightedErrorIndices = new Set(relErrors);
@@ -5517,7 +6236,8 @@
     renderTraceList();
     if (
       (prev === "pinned" || state.quickFilter === "pinned" ||
-       prev === "errors" || state.quickFilter === "errors") &&
+       prev === "errors" || state.quickFilter === "errors" ||
+       prev === "redis" || state.quickFilter === "redis") &&
       !state.livePaused
     ) {
       fetchTraces(false, false);
@@ -5565,7 +6285,7 @@
       state.dirtyTabs.compare = true;
       renderTraceList();
       renderDetail();
-      if (!state.baseline.mem_loaded || !state.baseline.err_loaded) {
+      if (!state.baseline.mem_loaded || !state.baseline.err_loaded || !state.baseline.redis_loaded) {
         hydrateBaselineMemory(baseId);
       }
     }
@@ -5626,16 +6346,24 @@
           related_nodes: item.target_related_nodes || [],
           related_queries: item.target_related_queries || [],
           related_http: item.target_related_http || [],
+          related_redis: item.target_related_redis || [],
           related_symbols: item.target_related_symbols || [],
           related_errors: item.target_related_errors || [],
         };
-        const { relNodes, relQueries, relHttp, relSymbols, relErrors } =
+        const { relNodes, relQueries, relHttp, relRedis, relSymbols, relErrors } =
           validRelatedForDiagnostic(syntheticDiag);
         if (item.category === "errors") {
           state.highlightedErrorIndices = new Set(relErrors);
           state.dirtyTabs.errors = true;
           activateTab("errors");
           const r = els.errListBody && els.errListBody.querySelector("tr.row-highlight");
+          if (r) r.scrollIntoView({ block: "center" });
+        } else if (item.category === "redis") {
+          state.redisFilter = "all";
+          state.highlightedRedisIndices = new Set(relRedis);
+          state.dirtyTabs.redis = true;
+          activateTab("redis");
+          const r = els.redisListBody && els.redisListBody.querySelector("tr.row-highlight");
           if (r) r.scrollIntoView({ block: "center" });
         } else if (item.category === "database") {
           if (relQueries.length > 0) {
@@ -5866,10 +6594,12 @@
     state.insightsCategoryFilter = "all";
     state.insightsSeverityFilter = "all";
     state.compareInsightFilter = "all";
+    state.redisFilter = "all";
     state.highlightedQueryIndices.clear();
     state.highlightedHttpIndices.clear();
     state.highlightedHotspotSymbolIds.clear();
     state.highlightedErrorIndices.clear();
+    state.highlightedRedisIndices.clear();
     updatePauseButton();
     state.selectedId = null;
     state.detail = null;
@@ -5999,6 +6729,8 @@
       activateTab("database");
     } else if (act === "jump-net") {
       activateTab("network");
+    } else if (act === "jump-redis") {
+      activateTab("redis");
     } else if (act === "jump-errors") {
       activateTab("errors");
     } else if (act === "copy-err-stack" && state.selectedSpan && state.selectedSpan.type === "err") {
@@ -6176,6 +6908,69 @@
       zoomToSelectedSpan(
         Math.max(0, er.timestamp_ns - pad),
         Math.min(totalDur, er.timestamp_ns + pad)
+      );
+    });
+  }
+
+  // Redis tab interactions
+  if (els.redisFilterChips) {
+    els.redisFilterChips.addEventListener("click", (e) => {
+      const chip = e.target.closest(".chip[data-redis-filter]");
+      if (!chip) return;
+      state.redisFilter = chip.dataset.redisFilter || "all";
+      renderRedis();
+    });
+  }
+
+  if (els.redisGroupsBody) {
+    els.redisGroupsBody.addEventListener("click", (e) => {
+      const row = e.target.closest("tr[data-redis-group-idx]");
+      if (!row || !state.detail || !state.detail.redis_groups) return;
+      const g = state.detail.redis_groups[Number(row.dataset.redisGroupIdx)];
+      if (!g || !g.redis_indices || g.redis_indices.length === 0) return;
+      const cmds = state.detail.redis_commands || [];
+      let minStart = Infinity;
+      let maxEnd = 0;
+      let firstIdx = -1;
+      for (const idx of g.redis_indices) {
+        const rc = cmds[idx];
+        if (!rc) continue;
+        if (firstIdx === -1) firstIdx = idx;
+        if (rc.start_ns < minStart) minStart = rc.start_ns;
+        const end = rc.start_ns + Math.max(1, rc.duration_ns);
+        if (end > maxEnd) maxEnd = end;
+      }
+      if (firstIdx === -1) return;
+      if (state.viewMode !== "timeline") setViewMode("timeline");
+      const span = Math.max(1, maxEnd - minStart);
+      const pad = Math.max(span * 0.2, 20_000);
+      state.selectedSpan = { type: "redis", redisIdx: firstIdx };
+      state.rangeSelect = null;
+      state.dirtyTabs.flame = true;
+      activateTab("flame");
+      renderSpanInspector();
+      zoomToSelectedSpan(Math.max(0, minStart - pad), Math.min(activeTotalDurNs(), maxEnd + pad));
+    });
+  }
+
+  if (els.redisListBody) {
+    els.redisListBody.addEventListener("click", (e) => {
+      const row = e.target.closest("tr[data-redis-idx]");
+      if (!row || !state.detail || !state.detail.redis_commands) return;
+      const idx = Number(row.dataset.redisIdx);
+      const rc = state.detail.redis_commands[idx];
+      if (!rc) return;
+      if (state.viewMode !== "timeline") setViewMode("timeline");
+      const dur = Math.max(1, rc.duration_ns);
+      const pad = Math.max(dur * 2, 20_000);
+      state.selectedSpan = { type: "redis", redisIdx: idx };
+      state.rangeSelect = null;
+      state.dirtyTabs.flame = true;
+      activateTab("flame");
+      renderSpanInspector();
+      zoomToSelectedSpan(
+        Math.max(0, rc.start_ns - pad),
+        Math.min(activeTotalDurNs(), rc.start_ns + dur + pad)
       );
     });
   }
@@ -6381,6 +7176,13 @@
         `<span class="muted">${esc(loc)}</span><br>` +
         `DNS ${fmtDur(h.dns_ns)} · TCP ${fmtDur(h.connect_ns)} · TLS ${fmtDur(h.tls_ns)} · TTFB ${fmtDur(h.ttfb_ns)} · DL ${fmtDur(h.download_ns)}<br>` +
         `total: <strong>${fmtDur(h.duration_ns)}</strong> · &uarr;${fmtBytes(h.upload_bytes)} / &darr;${fmtBytes(h.download_bytes)}`;
+    } else if (hit.redis) {
+      const rc = hit.redis;
+      const loc = rc.origin_file ? `${rc.origin_file}:${rc.origin_line}` : "(unknown origin)";
+      els.tooltip.innerHTML =
+        `<strong>${esc(rc.command)}${rc.key_pattern ? ` ${esc(rc.key_pattern)}` : ""}</strong> ${renderRedisStatusBadges(rc)}<br>` +
+        `<span class="muted">${esc(rc.client || "redis")}${rc.host ? ` · ${esc(rc.host)} (db ${rc.db_index || 0})` : ""} · ${esc(loc)}</span><br>` +
+        `duration: <strong>${fmtDur(rc.duration_ns)}</strong> · start: ${fmtMs(rc.start_ns)} ms`;
     } else if (hit.err) {
       const er = hit.err;
       const loc = er.origin_file ? `${er.origin_file}:${er.origin_line}` : er.file ? `${er.file}:${er.line}` : "";
@@ -6432,6 +7234,8 @@
       state.selectedSpan = { type: "sql", queryIdx: hit.queryIdx };
     } else if (hit.http) {
       state.selectedSpan = { type: "http", httpIdx: hit.httpIdx };
+    } else if (hit.redis) {
+      state.selectedSpan = { type: "redis", redisIdx: hit.redisIdx };
     } else if (hit.err) {
       state.selectedSpan = { type: "err", errIdx: hit.errIdx };
     } else {
@@ -6604,6 +7408,10 @@
           state.selectedSpan = { type: "sql", queryIdx: hit.queryIdx };
         } else if (hit.http) {
           state.selectedSpan = { type: "http", httpIdx: hit.httpIdx };
+        } else if (hit.redis) {
+          state.selectedSpan = { type: "redis", redisIdx: hit.redisIdx };
+        } else if (hit.err) {
+          state.selectedSpan = { type: "err", errIdx: hit.errIdx };
         } else {
           state.selectedSpan = { type: "php", nodeId: hit.node.id };
         }
@@ -6760,6 +7568,10 @@
     }
     if (key === "8") {
       activateTab("errors");
+      return;
+    }
+    if (key === "9") {
+      activateTab("redis");
       return;
     }
 

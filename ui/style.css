@@ -2016,3 +2016,32 @@ input[type="search"]:focus {
 .err-row-suppressed {
   opacity: 0.68;
 }
+
+/* ---- Redis Tab (CK21) ---- */
+
+.badge-redis {
+  background: rgba(244, 63, 94, 0.18);
+  color: #fda4af;
+}
+
+.span-inspector.is-redis {
+  border-left: 3px solid #f43f5e;
+}
+
+.bd-seg-redis {
+  background: linear-gradient(90deg, #e11d48, #fb7185);
+}
+
+.bd-dot-redis {
+  background: #f43f5e;
+}
+
+.insights-bar-fill.bar-redis {
+  background: linear-gradient(90deg, #e11d48, #fb7185);
+}
+
+/* Keep the command table usable when alerts and groups fill the viewport. */
+#tab-redis > .table-wrap {
+  flex: 0 0 auto;
+  max-height: max(180px, 50vh);
+}

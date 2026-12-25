@@ -43,6 +43,7 @@
           <button class="chip" data-qfilter="n1">N+1</button>
           <button class="chip" data-qfilter="sql">SQL</button>
           <button class="chip" data-qfilter="http">HTTP</button>
+          <button class="chip" data-qfilter="redis">Redis</button>
           <button class="chip" data-qfilter="slow">Slow</button>
           <button class="chip" data-qfilter="incomplete">Incomplete</button>
         </div>
@@ -97,6 +98,7 @@
           <button class="tab" data-tab="network">Network <span id="tab-net-badge" class="badge badge-muted">0</span> <kbd class="tab-kbd">6</kbd></button>
           <button class="tab" data-tab="insights">Insights <span id="tab-insights-badge" class="badge badge-muted hidden"></span> <kbd class="tab-kbd">7</kbd></button>
           <button class="tab" data-tab="errors">Errors <span id="tab-err-badge" class="badge badge-muted">0</span> <kbd class="tab-kbd">8</kbd></button>
+          <button class="tab" data-tab="redis">Redis <span id="tab-redis-badge" class="badge badge-muted">0</span> <kbd class="tab-kbd">9</kbd></button>
         </nav>
 
         <div id="tab-flame" class="tab-panel active">
@@ -286,6 +288,60 @@
             </table>
           </div>
         </div>
+
+        <div id="tab-redis" class="tab-panel">
+          <div id="redis-summary" class="net-summary"></div>
+          <div id="redis-alerts" class="db-alerts"></div>
+          <div id="redis-groups-wrap" class="net-groups-wrap hidden">
+            <div class="compare-section-head">
+              <h3>Redis Command Groups</h3>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="num">Calls</th>
+                    <th>Client</th>
+                    <th>Command</th>
+                    <th>Key Pattern</th>
+                    <th class="num">Total</th>
+                    <th class="num">Max</th>
+                    <th>Hit / Miss</th>
+                    <th>Origin</th>
+                  </tr>
+                </thead>
+                <tbody id="redis-groups-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="compare-section-head">
+            <h3>Redis Command Timeline</h3>
+            <div id="redis-filter-chips" class="quick-filters">
+              <button class="chip active" data-redis-filter="all">All</button>
+              <button class="chip" data-redis-filter="repeated">Repeated</button>
+              <button class="chip" data-redis-filter="miss">Misses</button>
+              <button class="chip" data-redis-filter="error">Errors</button>
+              <button class="chip" data-redis-filter="pipeline">Pipelines</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="num">#</th>
+                  <th class="num">Start (ms)</th>
+                  <th class="num">Dur</th>
+                  <th>Client</th>
+                  <th>Command</th>
+                  <th>Key Pattern</th>
+                  <th>Status</th>
+                  <th>Origin</th>
+                </tr>
+              </thead>
+              <tbody id="redis-list-body"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </section>
   </main>
@@ -312,7 +368,7 @@
         <div class="shortcut-group">
           <h4>Navigation & Global</h4>
           <div class="shortcut-row"><span>Toggle Requests sidebar</span><span><kbd>B</kbd> or <kbd>Ctrl</kbd>+<kbd>B</kbd></span></div>
-          <div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd> <kbd>7</kbd> <kbd>8</kbd></span></div>
+          <div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd> <kbd>7</kbd> <kbd>8</kbd> <kbd>9</kbd></span></div>
           <div class="shortcut-row"><span>Previous / next request</span><span><kbd>K</kbd> / <kbd>J</kbd> or <kbd>Up</kbd> / <kbd>Down</kbd></span></div>
           <div class="shortcut-row"><span>Focus search</span><span><kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></span></div>
           <div class="shortcut-row"><span>Pause / resume live SSE</span><span><kbd>P</kbd></span></div>
