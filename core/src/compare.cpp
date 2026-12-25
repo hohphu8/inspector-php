@@ -86,6 +86,29 @@ std::string make_query_key(const std::string& fingerprint,
     return key;
 }
 
+std::string normalize_closure_name(std::string_view name) {
+    // PHP 8.4 may prefix closures with a class and embed an enclosing
+    // closure's line as well, e.g. C::{closure:{closure:C::f():10}:11}.
+    const size_t first = name.find("{closure:");
+    if (first == std::string_view::npos || !name.ends_with('}')) {
+        return std::string(name);
+    }
+    std::string key;
+    key.reserve(name.size());
+    size_t start = 0;
+    for (size_t end = name.find('}', first); end != std::string_view::npos;
+         end = name.find('}', end + 1)) {
+        size_t pos = end;
+        while (pos > start && name[pos - 1] >= '0' && name[pos - 1] <= '9') --pos;
+        if (pos < end && pos > start && name[pos - 1] == ':') {
+            key.append(name.substr(start, pos - 1 - start));
+            start = end;
+        }
+    }
+    key.append(name.substr(start));
+    return key;
+}
+
 uint64_t count_query_errors(const TraceData& trace) noexcept {
     uint64_t errs = 0;
     for (const auto& q : trace.queries) {
@@ -166,7 +189,9 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
     const bool target_db_trunc = target_analysis.queries_truncated;
     const bool base_http_trunc = base_analysis.http_truncated;
     const bool target_http_trunc = target_analysis.http_truncated;
-    // Real .itrace v1 lacked SQL/HTTP capture; real .itrace v2 lacked HTTP capture.
+    const bool base_err_trunc = base_analysis.errors_truncated;
+    const bool target_err_trunc = target_analysis.errors_truncated;
+    // Real .itrace v1 lacked SQL/HTTP/error capture; v2 lacked HTTP/error; v3-v4 lacked error.
     // Version 0 is used by in-memory synthetic TraceData fixtures.
     const bool base_has_db_capture =
         (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersionV2);
@@ -176,32 +201,13 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
         (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersionV3);
     const bool target_has_http_capture =
         (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV3);
+    const bool base_has_err_capture =
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersion);
+    const bool target_has_err_capture =
+        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersion);
     const bool mode_mismatch = base_trace.header.mode != target_trace.header.mode;
     const bool mem_comparable = base_analysis.has_memory && target_analysis.has_memory;
     const DiagnosisConfig default_cfg{};
-
-    auto normalize_closure_name = [](std::string_view name) -> std::string {
-        // PHP 8.4 may prefix closures with a class and embed an enclosing
-        // closure's line as well, e.g. C::{closure:{closure:C::f():10}:11}.
-        const size_t first = name.find("{closure:");
-        if (first == std::string_view::npos || !name.ends_with('}')) {
-            return std::string(name);
-        }
-        std::string key;
-        key.reserve(name.size());
-        size_t start = 0;
-        for (size_t end = name.find('}', first); end != std::string_view::npos;
-             end = name.find('}', end + 1)) {
-            size_t pos = end;
-            while (pos > start && name[pos - 1] >= '0' && name[pos - 1] <= '9') --pos;
-            if (pos < end && pos > start && name[pos - 1] == ':') {
-                key.append(name.substr(start, pos - 1 - start));
-                start = end;
-            }
-        }
-        key.append(name.substr(start));
-        return key;
-    };
 
     // Line-independent alignment bucket key:
     // - DB/HTTP per-call-site keys "<rule>:<subject>\x1F<file>\x1F<line>" strip trailing line
@@ -268,6 +274,10 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
             return missing_is_target ? (target_http_trunc || !target_has_http_capture)
                                      : (base_http_trunc || !base_has_http_capture);
         }
+        if (present.category == DiagnosticCategory::Errors) {
+            return missing_is_target ? (target_err_trunc || !target_has_err_capture)
+                                     : (base_err_trunc || !base_has_err_capture);
+        }
         if (present.category == DiagnosticCategory::Php) {
             return mode_mismatch || (missing_is_target ? target_events_trunc : base_events_trunc);
         }
@@ -318,6 +328,7 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
             row.target_related_queries = td->related_queries;
             row.target_related_http = td->related_http;
             row.target_related_symbols = td->related_symbols;
+            row.target_related_errors = td->related_errors;
         }
         row.delta_impact_score = static_cast<int32_t>(row.target_impact_score) -
                                  static_cast<int32_t>(row.base_impact_score);
@@ -566,6 +577,8 @@ CompareResult compare_traces(const TraceData& base_trace,
     res.target_queries_truncated = target_analysis.queries_truncated;
     res.base_http_truncated = base_analysis.http_truncated;
     res.target_http_truncated = target_analysis.http_truncated;
+    res.base_errors_truncated = base_analysis.errors_truncated;
+    res.target_errors_truncated = target_analysis.errors_truncated;
     res.base_has_memory = base_analysis.has_memory;
     res.target_has_memory = target_analysis.has_memory;
     res.memory_comparable = base_analysis.has_memory && target_analysis.has_memory;
@@ -613,6 +626,20 @@ CompareResult compare_traces(const TraceData& base_trace,
                                         base_analysis.http_analysis.error_count);
     res.delta_repeated_http_groups = signed_diff(target_analysis.http_analysis.repeated_groups,
                                                  base_analysis.http_analysis.repeated_groups);
+    res.base_has_error_capture =
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersion);
+    res.target_has_error_capture =
+        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersion);
+    res.errors_comparable = res.base_has_error_capture && res.target_has_error_capture &&
+                            !res.base_errors_truncated && !res.target_errors_truncated;
+    if (res.errors_comparable) {
+        res.delta_total_errors = signed_diff(target_analysis.error_analysis.total_errors,
+                                             base_analysis.error_analysis.total_errors);
+        res.delta_uncaught_errors = signed_diff(target_analysis.error_analysis.uncaught_count,
+                                                base_analysis.error_analysis.uncaught_count);
+        res.delta_warnings = signed_diff(target_analysis.error_analysis.warning_count,
+                                         base_analysis.error_analysis.warning_count);
+    }
 
     // 1. Function diff keyed by (name, filename) so per-request symbol IDs and line shifts match cleanly.
     std::unordered_map<std::string, size_t> func_map;
@@ -1220,6 +1247,210 @@ CompareResult compare_traces(const TraceData& base_trace,
                   if (a.host != b.host) return a.host < b.host;
                   return a.endpoint < b.endpoint;
               });
+
+    // 3b. Error & exception diff aligned by (kind, type_name, eff_file, normalized origin_func)
+    // using order-preserving banded DP over line numbers so distinct call sites in the same
+    // function are preserved while line shifts remain resilient.
+    {
+        const bool err_unreliable = !res.errors_comparable;
+
+        struct ErrBucket {
+            std::vector<const ErrorGroup*> base;
+            std::vector<const ErrorGroup*> target;
+        };
+        std::unordered_map<std::string, ErrBucket> err_buckets;
+        err_buckets.reserve(base_analysis.error_analysis.groups.size() +
+                            target_analysis.error_analysis.groups.size());
+
+        auto eff_file_of = [](const ErrorGroup& g) -> const std::string& {
+            return !g.origin_file.empty() ? g.origin_file : g.file;
+        };
+        auto eff_line_of = [](const ErrorGroup& g) -> uint32_t {
+            return !g.origin_file.empty() ? g.origin_line : g.line;
+        };
+        auto make_err_bucket_key = [&](const ErrorGroup& g) -> std::string {
+            const std::string& eff_file = eff_file_of(g);
+            const std::string norm_func = normalize_closure_name(g.origin_func);
+            std::string key;
+            key.reserve(2 + g.type_name.size() + eff_file.size() + norm_func.size() + 3);
+            key.push_back(static_cast<char>('0' + static_cast<uint8_t>(g.kind)));
+            key.push_back('\0');
+            key.append(g.type_name);
+            key.push_back('\0');
+            key.append(eff_file);
+            key.push_back('\0');
+            key.append(norm_func);
+            return key;
+        };
+
+        for (const auto& g : base_analysis.error_analysis.groups) {
+            err_buckets[make_err_bucket_key(g)].base.push_back(&g);
+        }
+        for (const auto& g : target_analysis.error_analysis.groups) {
+            err_buckets[make_err_bucket_key(g)].target.push_back(&g);
+        }
+
+        auto emit_err_pair = [&](const ErrorGroup* b, const ErrorGroup* t) {
+            const ErrorGroup* ref = t ? t : b;
+            ErrorDiffRow r;
+            r.kind = error_kind_str(ref->kind);
+            r.type_name = ref->type_name;
+            r.severity = error_severity_str(ref->severity);
+            r.origin_file = eff_file_of(*ref);
+            r.origin_line = eff_line_of(*ref);
+            r.origin_func = ref->origin_func;
+            if (b) {
+                r.base_count = b->count;
+                r.base_uncaught = b->uncaught_count;
+                r.base_suppressed = b->suppressed_count;
+                r.base_repeated = b->is_repeated;
+            }
+            if (t) {
+                r.target_count = t->count;
+                r.target_uncaught = t->uncaught_count;
+                r.target_suppressed = t->suppressed_count;
+                r.target_repeated = t->is_repeated;
+            }
+            r.base_active = (r.base_count > r.base_suppressed) ? (r.base_count - r.base_suppressed) : 0;
+            r.target_active =
+                (r.target_count > r.target_suppressed) ? (r.target_count - r.target_suppressed) : 0;
+            r.delta_active = signed_diff(r.target_active, r.base_active);
+            r.delta_count = signed_diff(r.target_count, r.base_count);
+            r.delta_uncaught = signed_diff(r.target_uncaught, r.base_uncaught);
+            if (err_unreliable) {
+                r.status = DiffStatus::Incomplete;
+                ++res.incomplete_errors;
+            } else if (r.base_count == 0 && r.target_count > 0) {
+                r.status = DiffStatus::Added;
+                ++res.new_errors;
+            } else if (r.base_count > 0 && r.target_count == 0) {
+                r.status = DiffStatus::Removed;
+                ++res.fixed_errors;
+            } else if (r.delta_uncaught > 0 || (!r.base_repeated && r.target_repeated) ||
+                       r.delta_active > 0 || (r.delta_active == 0 && r.delta_count > 0)) {
+                r.status = DiffStatus::Regressed;
+            } else if (r.delta_uncaught < 0 || (r.base_repeated && !r.target_repeated) ||
+                       r.delta_active < 0 || (r.delta_active == 0 && r.delta_count < 0)) {
+                r.status = DiffStatus::Improved;
+            } else {
+                r.status = DiffStatus::Unchanged;
+            }
+            res.errors.push_back(std::move(r));
+        };
+
+        for (auto& [bkey, bucket] : err_buckets) {
+            (void)bkey;
+            auto by_line = [&](const ErrorGroup* a, const ErrorGroup* b) {
+                return eff_line_of(*a) < eff_line_of(*b);
+            };
+            std::sort(bucket.base.begin(), bucket.base.end(), by_line);
+            std::sort(bucket.target.begin(), bucket.target.end(), by_line);
+
+            const size_t full_m = bucket.base.size();
+            const size_t full_n = bucket.target.size();
+            if (full_m == full_n) {
+                for (size_t k = 0; k < full_m; ++k) {
+                    emit_err_pair(bucket.base[k], bucket.target[k]);
+                }
+                continue;
+            }
+
+            const bool swapped = (full_m > full_n);
+            const auto& small_vec = swapped ? bucket.target : bucket.base;
+            const auto& large_vec = swapped ? bucket.base : bucket.target;
+            const size_t s_len = small_vec.size();
+            const size_t l_len = large_vec.size();
+            const size_t diff = l_len - s_len;
+
+            auto emit_oriented = [&](const ErrorGroup* small_item,
+                                     const ErrorGroup* large_item) {
+                if (swapped) {
+                    emit_err_pair(large_item, small_item);
+                } else {
+                    emit_err_pair(small_item, large_item);
+                }
+            };
+
+            if (s_len == 0) {
+                for (const auto* item : large_vec) {
+                    emit_oriented(nullptr, item);
+                }
+                continue;
+            }
+
+            constexpr size_t limit = Runtime::kMaxErrorsPerRequest;
+            constexpr size_t kMaxChoiceBytes = (limit / 2 + 1) * (limit - limit / 2 + 1);
+            const size_t cols = diff + 1;
+            if ((s_len + 1) <= kMaxChoiceBytes / cols) {
+                constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max() / 4;
+                std::vector<uint64_t> prev_dp(cols, 0);
+                std::vector<uint64_t> curr_dp(cols, kInf);
+                std::vector<uint8_t> choice((s_len + 1) * cols, 0);
+                for (size_t k = 1; k <= diff; ++k) {
+                    choice[k] = 1;
+                }
+                for (size_t i = 1; i <= s_len; ++i) {
+                    const uint32_t sl = eff_line_of(*small_vec[i - 1]);
+                    for (size_t k = 0; k <= diff; ++k) {
+                        const uint32_t ll = eff_line_of(*large_vec[i + k - 1]);
+                        const uint64_t dist = (sl >= ll) ? static_cast<uint64_t>(sl - ll)
+                                                         : static_cast<uint64_t>(ll - sl);
+                        uint64_t best = prev_dp[k] + dist;
+                        uint8_t ch = 0;
+                        if (k > 0 && curr_dp[k - 1] < best) {
+                            best = curr_dp[k - 1];
+                            ch = 1;
+                        }
+                        curr_dp[k] = best;
+                        choice[i * cols + k] = ch;
+                    }
+                    prev_dp.swap(curr_dp);
+                    std::fill(curr_dp.begin(), curr_dp.end(), kInf);
+                }
+                std::vector<std::pair<const ErrorGroup*, const ErrorGroup*>> aligned;
+                aligned.reserve(l_len);
+                size_t i = s_len;
+                size_t k = diff;
+                while (i > 0 || k > 0) {
+                    if (choice[i * cols + k] == 1 && k > 0) {
+                        aligned.emplace_back(nullptr, large_vec[i + k - 1]);
+                        --k;
+                    } else {
+                        aligned.emplace_back(small_vec[i - 1], large_vec[i + k - 1]);
+                        --i;
+                    }
+                }
+                std::reverse(aligned.begin(), aligned.end());
+                for (const auto& [si, li] : aligned) {
+                    emit_oriented(si, li);
+                }
+            } else {
+                for (size_t k = 0; k < s_len; ++k) {
+                    emit_oriented(small_vec[k], large_vec[k]);
+                }
+                for (size_t k = s_len; k < l_len; ++k) {
+                    emit_oriented(nullptr, large_vec[k]);
+                }
+            }
+        }
+
+        std::sort(res.errors.begin(),
+                  res.errors.end(),
+                  [](const ErrorDiffRow& a, const ErrorDiffRow& b) {
+                      if (abs_i64(a.delta_uncaught) != abs_i64(b.delta_uncaught)) {
+                          return abs_i64(a.delta_uncaught) > abs_i64(b.delta_uncaught);
+                      }
+                      if (abs_i64(a.delta_active) != abs_i64(b.delta_active)) {
+                          return abs_i64(a.delta_active) > abs_i64(b.delta_active);
+                      }
+                      if (abs_i64(a.delta_count) != abs_i64(b.delta_count)) {
+                          return abs_i64(a.delta_count) > abs_i64(b.delta_count);
+                      }
+                      if (a.type_name != b.type_name) return a.type_name < b.type_name;
+                      if (a.origin_file != b.origin_file) return a.origin_file < b.origin_file;
+                      return a.origin_line < b.origin_line;
+                  });
+    }
 
     // 4. Compare automated insights across base and target traces (reusing AnalysisResult).
     // Lift display-only top-N hotspot caps so an unchanged hotspot falling from rank 5 to 6

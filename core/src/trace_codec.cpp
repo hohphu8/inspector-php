@@ -48,7 +48,8 @@ bool serialize_trace(const TraceHeader& header_in,
                      std::vector<uint8_t>& out,
                      std::span<const QueryRecord> queries,
                      std::span<const HttpRecord> http_requests,
-                     std::span<const int64_t> memory_samples) noexcept {
+                     std::span<const int64_t> memory_samples,
+                     std::span<const ErrorRecord> errors) noexcept {
     try {
         const size_t method_len = std::min(method.size(), kMaxStringLen);
         const size_t uri_len = std::min(uri.size(), kMaxStringLen);
@@ -57,7 +58,8 @@ bool serialize_trace(const TraceHeader& header_in,
         if (sym_list.size() > std::numeric_limits<uint32_t>::max() ||
             events.size() > std::numeric_limits<uint32_t>::max() ||
             queries.size() > std::numeric_limits<uint32_t>::max() ||
-            http_requests.size() > std::numeric_limits<uint32_t>::max()) {
+            http_requests.size() > std::numeric_limits<uint32_t>::max() ||
+            errors.size() > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
         if (!memory_samples.empty() && memory_samples.size() != events.size()) {
@@ -106,6 +108,16 @@ bool serialize_trace(const TraceHeader& header_in,
         }
         if (has_memory) {
             total_size += memory_samples.size() * sizeof(int64_t);
+        }
+        total_size += sizeof(uint32_t);
+        for (const ErrorRecord& e : errors) {
+            total_size += sizeof(ErrorRecordHeader);
+            total_size += std::min(e.type_name.size(), kMaxStringLen);
+            total_size += std::min(e.message.size(), kMaxStringLen);
+            total_size += std::min(e.file.size(), kMaxStringLen);
+            total_size += std::min(e.origin_file.size(), kMaxStringLen);
+            total_size += std::min(e.origin_func.size(), kMaxStringLen);
+            total_size += std::min(e.stack_trace.size(), kMaxStringLen);
         }
 
         out.clear();
@@ -200,6 +212,42 @@ bool serialize_trace(const TraceHeader& header_in,
             append_bytes(out, memory_samples.data(), memory_samples.size() * sizeof(int64_t));
         }
 
+        const uint32_t error_count = static_cast<uint32_t>(errors.size());
+        append_bytes(out, &error_count, sizeof(error_count));
+        for (const ErrorRecord& e : errors) {
+            const size_t type_len = std::min(e.type_name.size(), kMaxStringLen);
+            const size_t msg_len = std::min(e.message.size(), kMaxStringLen);
+            const size_t file_len = std::min(e.file.size(), kMaxStringLen);
+            const size_t ofile_len = std::min(e.origin_file.size(), kMaxStringLen);
+            const size_t ofunc_len = std::min(e.origin_func.size(), kMaxStringLen);
+            const size_t trace_len = std::min(e.stack_trace.size(), kMaxStringLen);
+
+            ErrorRecordHeader erec{};
+            erec.timestamp_ns = e.timestamp_ns;
+            erec.code = e.code;
+            erec.line = e.line;
+            erec.origin_line = e.origin_line;
+            erec.fiber_id = e.fiber_id;
+            erec.rethrow_count = e.rethrow_count;
+            erec.type_name_len = static_cast<uint16_t>(type_len);
+            erec.message_len = static_cast<uint16_t>(msg_len);
+            erec.file_len = static_cast<uint16_t>(file_len);
+            erec.origin_file_len = static_cast<uint16_t>(ofile_len);
+            erec.origin_func_len = static_cast<uint16_t>(ofunc_len);
+            erec.stack_trace_len = static_cast<uint16_t>(trace_len);
+            erec.kind = static_cast<uint8_t>(e.kind);
+            erec.severity = static_cast<uint8_t>(e.severity);
+            erec.flags = e.flags;
+
+            append_bytes(out, &erec, sizeof(erec));
+            append_bytes(out, e.type_name.data(), type_len);
+            append_bytes(out, e.message.data(), msg_len);
+            append_bytes(out, e.file.data(), file_len);
+            append_bytes(out, e.origin_file.data(), ofile_len);
+            append_bytes(out, e.origin_func.data(), ofunc_len);
+            append_bytes(out, e.stack_trace.data(), trace_len);
+        }
+
         return true;
     } catch (...) {
         out.clear();
@@ -222,6 +270,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         if (header.version != kTraceFormatVersionV1 &&
             header.version != kTraceFormatVersionV2 &&
             header.version != kTraceFormatVersionV3 &&
+            header.version != kTraceFormatVersionV4 &&
             header.version != kTraceFormatVersion) {
             return false;
         }
@@ -393,7 +442,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         }
 
         std::vector<int64_t> memory_samples;
-        if (header.version >= kTraceFormatVersion &&
+        if (header.version >= kTraceFormatVersionV4 &&
             (header.flags & static_cast<uint8_t>(TraceFlags::HasMemory)) != 0) {
             const size_t mem_bytes = static_cast<size_t>(header.event_count) * sizeof(int64_t);
             if (header.event_count != 0 && mem_bytes / sizeof(int64_t) != header.event_count) {
@@ -409,6 +458,63 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
             }
         }
 
+        std::vector<ErrorRecord> errors;
+        if (header.version >= kTraceFormatVersion) {
+            if (bytes.size() - pos < sizeof(uint32_t)) {
+                return false;
+            }
+            uint32_t error_count = 0;
+            std::memcpy(&error_count, bytes.data() + pos, sizeof(error_count));
+            pos += sizeof(error_count);
+
+            const size_t min_err_bytes = static_cast<size_t>(error_count) * sizeof(ErrorRecordHeader);
+            if (error_count != 0 && min_err_bytes / sizeof(ErrorRecordHeader) != error_count) {
+                return false;
+            }
+            if (bytes.size() - pos < min_err_bytes) {
+                return false;
+            }
+
+            errors.reserve(error_count);
+            for (uint32_t i = 0; i < error_count; ++i) {
+                if (bytes.size() - pos < sizeof(ErrorRecordHeader)) {
+                    return false;
+                }
+                ErrorRecordHeader erec{};
+                std::memcpy(&erec, bytes.data() + pos, sizeof(erec));
+                pos += sizeof(erec);
+
+                auto read_str = [&](uint16_t len, std::string& dst) -> bool {
+                    if (bytes.size() - pos < len) {
+                        return false;
+                    }
+                    dst.assign(reinterpret_cast<const char*>(bytes.data() + pos), len);
+                    pos += len;
+                    return true;
+                };
+
+                ErrorRecord er;
+                er.timestamp_ns = erec.timestamp_ns;
+                er.code = erec.code;
+                er.line = erec.line;
+                er.origin_line = erec.origin_line;
+                er.fiber_id = erec.fiber_id;
+                er.rethrow_count = erec.rethrow_count;
+                er.kind = static_cast<ErrorKind>(erec.kind);
+                er.severity = static_cast<ErrorSeverity>(erec.severity);
+                er.flags = erec.flags;
+                if (!read_str(erec.type_name_len, er.type_name) ||
+                    !read_str(erec.message_len, er.message) ||
+                    !read_str(erec.file_len, er.file) ||
+                    !read_str(erec.origin_file_len, er.origin_file) ||
+                    !read_str(erec.origin_func_len, er.origin_func) ||
+                    !read_str(erec.stack_trace_len, er.stack_trace)) {
+                    return false;
+                }
+                errors.push_back(std::move(er));
+            }
+        }
+
         if (pos != bytes.size()) {
             return false;
         }
@@ -421,6 +527,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         out.queries = std::move(queries);
         out.http_requests = std::move(http_requests);
         out.memory_samples = std::move(memory_samples);
+        out.errors = std::move(errors);
         return true;
     } catch (...) {
         return false;
@@ -435,7 +542,8 @@ bool write_trace_file(std::string_view path,
                       std::span<const Event> events,
                       std::span<const QueryRecord> queries,
                       std::span<const HttpRecord> http_requests,
-                      std::span<const int64_t> memory_samples) noexcept {
+                      std::span<const int64_t> memory_samples,
+                      std::span<const ErrorRecord> errors) noexcept {
     if (path.empty()) {
         return false;
     }
@@ -449,7 +557,8 @@ bool write_trace_file(std::string_view path,
                          payload,
                          queries,
                          http_requests,
-                         memory_samples)) {
+                         memory_samples,
+                         errors)) {
         return false;
     }
 

@@ -110,6 +110,34 @@ struct HttpDiffRow {
     DiffStatus status = DiffStatus::Unchanged;
 };
 
+struct ErrorDiffRow {
+    std::string kind;
+    std::string type_name;
+    std::string severity;
+    std::string origin_file;
+    uint32_t origin_line = 0;
+    std::string origin_func;
+
+    uint64_t base_count = 0;
+    uint64_t target_count = 0;
+    int64_t delta_count = 0;
+
+    uint64_t base_uncaught = 0;
+    uint64_t target_uncaught = 0;
+    int64_t delta_uncaught = 0;
+
+    uint64_t base_suppressed = 0;
+    uint64_t target_suppressed = 0;
+
+    uint64_t base_active = 0;
+    uint64_t target_active = 0;
+    int64_t delta_active = 0;
+
+    bool base_repeated = false;
+    bool target_repeated = false;
+    DiffStatus status = DiffStatus::Unchanged;
+};
+
 struct InsightDiffRow {
     std::string rule_id;
     DiagnosticCategory category = DiagnosticCategory::Request;
@@ -141,6 +169,7 @@ struct InsightDiffRow {
     std::vector<uint32_t> target_related_queries;
     std::vector<uint32_t> target_related_http;
     std::vector<uint32_t> target_related_symbols;
+    std::vector<uint32_t> target_related_errors;
 };
 
 struct InsightCompareSummary {
@@ -173,6 +202,11 @@ struct CompareResult {
     bool target_queries_truncated = false;
     bool base_http_truncated = false;
     bool target_http_truncated = false;
+    bool base_errors_truncated = false;
+    bool target_errors_truncated = false;
+    bool base_has_error_capture = true;
+    bool target_has_error_capture = true;
+    bool errors_comparable = true;
     bool base_has_memory = false;
     bool target_has_memory = false;
     bool memory_comparable = false;
@@ -199,6 +233,9 @@ struct CompareResult {
     int64_t delta_http_wall_ns = 0;
     int64_t delta_http_errors = 0;
     int64_t delta_repeated_http_groups = 0;
+    int64_t delta_total_errors = 0;
+    int64_t delta_uncaught_errors = 0;
+    int64_t delta_warnings = 0;
 
     uint32_t regressed_functions = 0;
     uint32_t improved_functions = 0;
@@ -214,9 +251,14 @@ struct CompareResult {
     uint32_t new_repeated_http = 0;
     uint32_t incomplete_http = 0;
 
+    uint32_t fixed_errors = 0;
+    uint32_t new_errors = 0;
+    uint32_t incomplete_errors = 0;
+
     std::vector<FunctionDiffRow> functions;
     std::vector<QueryDiffRow> queries;
     std::vector<HttpDiffRow> http_requests;
+    std::vector<ErrorDiffRow> errors;
     InsightCompareSummary insights;
 };
 

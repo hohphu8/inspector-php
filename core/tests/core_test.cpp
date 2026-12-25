@@ -709,10 +709,10 @@ void test_trace_v2_queries_and_v1_compat() {
     CHECK(analysis.query_analysis.total_queries == 4);
     CHECK(analysis.query_analysis.n_plus_one_groups == 1);
 
-    // Verify backward compatibility with .itrace v2 payloads (version=2, queries, no http section).
+    // Verify backward compatibility with .itrace v2 payloads (version=2, queries, no http/error sections).
     std::vector<uint8_t> v2_bytes = bytes;
-    CHECK(v2_bytes.size() >= 4);
-    v2_bytes.resize(v2_bytes.size() - 4);  // drop v3 trailing uint32_t http_count=0
+    CHECK(v2_bytes.size() >= 8);
+    v2_bytes.resize(v2_bytes.size() - 8);  // drop v3 http_count=0 and v5 error_count=0
     v2_bytes[8] = 2;
     v2_bytes[9] = 0;
     inspector::TraceData v2_decoded;
@@ -721,11 +721,11 @@ void test_trace_v2_queries_and_v1_compat() {
     CHECK(v2_decoded.queries.size() == 4);
     CHECK(v2_decoded.http_requests.empty());
 
-    // Verify backward compatibility with .itrace v1 payloads (version=1, no query/http sections).
+    // Verify backward compatibility with .itrace v1 payloads (version=1, no query/http/error sections).
     std::vector<uint8_t> v1_bytes;
     CHECK(inspector::serialize_trace(
         hdr, "GET", "/legacy", rt.symbols(), rt.buffer().view(), v1_bytes));
-    v1_bytes.resize(v1_bytes.size() - 4);  // drop v3 trailing uint32_t http_count=0
+    v1_bytes.resize(v1_bytes.size() - 8);  // drop v3 http_count=0 and v5 error_count=0
     v1_bytes[8] = 1;                       // version = 1 (little-endian uint16)
     v1_bytes[9] = 0;
     inspector::TraceData v1_decoded;
@@ -1981,6 +1981,8 @@ void test_trace_v4_memory_codec_and_compat() {
 
         // 5. Backward-compatible v3 decode: patch version=3 (and set bit 4 to verify v3 ignores it).
         auto bytes_v3 = bytes_nomem;
+        CHECK(bytes_v3.size() >= 4);
+        bytes_v3.resize(bytes_v3.size() - 4);  // drop v5 trailing uint32_t error_count=0
         inspector::TraceHeader h3{};
         std::memcpy(&h3, bytes_v3.data(), sizeof(h3));
         h3.version = inspector::kTraceFormatVersionV3;
@@ -1991,6 +1993,7 @@ void test_trace_v4_memory_codec_and_compat() {
         CHECK(dec_v3.header.version == inspector::kTraceFormatVersionV3);
         CHECK(dec_v3.http_requests.size() == 1);
         CHECK(dec_v3.memory_samples.empty());
+        CHECK(dec_v3.errors.empty());
     }
 
     rt.shutdown();
@@ -2469,7 +2472,7 @@ void test_diagnosis_engine_ck18_1() {
 
     // 1. Rule registry integrity
     const auto& rules = registered_diagnosis_rules();
-    CHECK(rules.size() == 17);
+    CHECK(rules.size() == 20);
     for (size_t i = 0; i < rules.size(); ++i) {
         CHECK(!rules[i].rule_id.empty());
         CHECK(!rules[i].name.empty());
@@ -3812,6 +3815,324 @@ void test_compare_insights_ck18_4() {
     }
 }
 
+void test_error_v5_codec_analyzer_diagnosis_and_compare() {
+    using namespace inspector;
+
+    // 1. Message URL credential/query redaction and UTF-8 safe truncation.
+    {
+        const std::string red = sanitize_error_message(
+            "Failed connecting to https://alice:s3cr3t@api.example.test/v1/pay?token=abc&x=1 now");
+        CHECK(red.find("s3cr3t") == std::string::npos);
+        CHECK(red.find("token=abc") == std::string::npos);
+        CHECK(red.find("https://<redacted>@api.example.test/v1/pay?<redacted>") !=
+              std::string::npos);
+
+        // Truncating right in the middle of 2-byte UTF-8 char 'đ' (0xC4 0x91) must not split it.
+        const std::string vi = "abc\xC4\x91xyz";
+        const std::string cut4 = truncate_utf8(vi, 4);
+        CHECK(cut4 == "abc");
+        const std::string cut5 = truncate_utf8(vi, 5);
+        CHECK(cut5 == "abc\xC4\x91");
+    }
+
+    // 2. Runtime error capture, rethrow deduplication, uncaught promotion, and .itrace v5 round-trip.
+    std::vector<uint8_t> raw_base;
+    {
+        Runtime rt;
+        CHECK(rt.init(64, false));
+        rt.on_request_begin(true, Mode::AlwaysOn);
+        const uint32_t s1 = rt.intern_symbol(0x501, "App\\Svc", "handle", "/app/Svc.php", 10, 0);
+        rt.on_func_begin(0xE1, s1, 0);
+
+        const int64_t ex_idx = rt.on_error(ErrorKind::Exception,
+                                           ErrorSeverity::Error,
+                                           0,
+                                           500,
+                                           "RuntimeException",
+                                           "Boom https://u:p@host/p?k=v",
+                                           "/app/Svc.php",
+                                           25,
+                                           "/app/Svc.php",
+                                           25,
+                                           "App\\Svc::handle",
+                                           "#0 App\\Svc::handle @ /app/Svc.php:25\n");
+        CHECK(ex_idx == 0);
+        rt.on_error_rethrow(0);
+        CHECK(rt.try_mark_uncaught_exception("/app/Svc.php", 25));
+
+        for (int i = 0; i < 4; ++i) {
+            CHECK(rt.on_error(ErrorKind::PhpError,
+                              ErrorSeverity::Warning,
+                              0,
+                              2,
+                              "E_WARNING",
+                              "Undefined array key",
+                              "/app/Svc.php",
+                              40,
+                              "/app/Svc.php",
+                              40,
+                              "App\\Svc::handle",
+                              "#0 App\\Svc::handle @ /app/Svc.php:40\n") > 0);
+        }
+
+        // Purely suppressed warning should be stored but NOT emit a diagnosis alert.
+        CHECK(rt.on_error(ErrorKind::PhpError,
+                          ErrorSeverity::Warning,
+                          static_cast<uint8_t>(ErrorFlags::Suppressed),
+                          2,
+                          "E_WARNING",
+                          "unlink failed",
+                          "/app/Svc.php",
+                          50,
+                          "/app/Svc.php",
+                          50,
+                          "App\\Svc::handle",
+                          "") > 0);
+
+        rt.on_func_end(0xE1, 0);
+        rt.on_request_end();
+
+        const auto st = rt.stats();
+        CHECK(st.error_count == 6);
+        CHECK(st.dropped_errors == 0);
+
+        TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        hdr.pid = 7001;
+        hdr.duration_ns = 25'000'000ULL;
+        CHECK(serialize_trace(hdr,
+                              "GET",
+                              "/err-base",
+                              rt.symbols(),
+                              rt.buffer().view(),
+                              raw_base,
+                              {},
+                              {},
+                              {},
+                              rt.errors()));
+        rt.shutdown();
+    }
+
+    TraceData tr_base;
+    CHECK(deserialize_trace(raw_base, tr_base));
+    CHECK(tr_base.header.version == kTraceFormatVersion);
+    CHECK(tr_base.errors.size() == 6);
+    CHECK(tr_base.errors[0].rethrow_count == 1);
+    CHECK((tr_base.errors[0].flags & static_cast<uint8_t>(ErrorFlags::Uncaught)) != 0);
+    CHECK(tr_base.errors[0].severity == ErrorSeverity::Fatal);
+    CHECK(tr_base.errors[0].message.find("<redacted>") != std::string::npos);
+
+    const AnalysisResult an_base = analyze_trace(tr_base);
+    CHECK(an_base.error_analysis.total_errors == 6);
+    CHECK(an_base.error_analysis.uncaught_count == 1);
+    CHECK(an_base.error_analysis.warning_count == 5);
+    CHECK(an_base.error_analysis.suppressed_count == 1);
+    CHECK(an_base.error_analysis.repeated_groups == 1);
+
+    const DiagnosisResult diag_base = diagnose_trace(tr_base, an_base);
+    CHECK(diag_base.summary.primary_bottleneck == BottleneckKind::Errors);
+    bool has_uncaught_rule = false;
+    bool has_rep_rule = false;
+    bool has_supp_rule = false;
+    for (const auto& d : diag_base.diagnostics) {
+        if (d.rule_id == "err.uncaught_exception") {
+            has_uncaught_rule = true;
+            CHECK(d.severity == DiagnosticSeverity::Critical);
+            CHECK(d.related_errors.size() == 1 && d.related_errors[0] == 0);
+        }
+        if (d.rule_id == "err.repeated_errors") {
+            has_rep_rule = true;
+            CHECK(d.related_errors.size() == 4);
+        }
+        if (d.description.find("unlink failed") != std::string::npos) {
+            has_supp_rule = true;
+        }
+    }
+    CHECK(has_uncaught_rule);
+    CHECK(has_rep_rule);
+    CHECK(!has_supp_rule);
+
+    // 3. Compare v5 base (with uncaught + repeated warnings) vs clean v5 target -> fixed!
+    TraceData tr_clean;
+    tr_clean.header.version = kTraceFormatVersion;
+    tr_clean.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+    tr_clean.header.duration_ns = 10'000'000ULL;
+    const AnalysisResult an_clean = analyze_trace(tr_clean);
+    const CompareResult cmp_fix = compare_traces(tr_base, an_base, tr_clean, an_clean);
+    CHECK(cmp_fix.delta_total_errors == -6);
+    CHECK(cmp_fix.delta_uncaught_errors == -1);
+    CHECK(cmp_fix.fixed_errors == 3);
+    CHECK(cmp_fix.new_errors == 0);
+    CHECK(cmp_fix.insights.fixed_count >= 2);
+    CHECK(cmp_fix.insights.new_count == 0);
+
+    // 4. Compare v4 (pre-CK20) vs v5 (with errors) -> marked Incomplete, NOT false New!
+    TraceData tr_v4;
+    tr_v4.header.version = kTraceFormatVersionV4;
+    tr_v4.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+    tr_v4.header.duration_ns = 10'000'000ULL;
+    const CompareResult cmp_v4 = compare_traces(tr_v4, analyze_trace(tr_v4), tr_base, an_base);
+    CHECK(!cmp_v4.errors_comparable);
+    CHECK(!cmp_v4.base_has_error_capture);
+    CHECK(cmp_v4.target_has_error_capture);
+    CHECK(cmp_v4.new_errors == 0);
+    CHECK(cmp_v4.incomplete_errors == 3);
+    CHECK(cmp_v4.insights.new_count == 0);
+    CHECK(cmp_v4.insights.incomplete_count >= 2);
+
+    // 5. IPv6, semicolon, bracket, paren, and apostrophe query redaction.
+    const std::string red = sanitize_error_message(
+        "Read https://[::1]/a?x=demo1 https://a/b?a=1;second=demo2 https://a/b?x=demo3#anchor "
+        "https://example.test/path?filters[page]=demo4 "
+        "https://example.test/path?name=some(value)&page=demo5 "
+        "https://example.test/path?author=O'Connor&page=demo6 "
+        "https://example.test/demo(2026)/page?q=demo7",
+        1024);
+    CHECK(red.find("demo1") == std::string::npos);
+    CHECK(red.find("demo2") == std::string::npos);
+    CHECK(red.find("demo3") == std::string::npos);
+    CHECK(red.find("demo4") == std::string::npos);
+    CHECK(red.find("demo5") == std::string::npos);
+    CHECK(red.find("demo6") == std::string::npos);
+    CHECK(red.find("demo7") == std::string::npos);
+    CHECK(red.find("https://[::1]/a?<redacted>") != std::string::npos);
+    CHECK(red.find("#anchor") != std::string::npos);
+    CHECK(red.find("https://example.test/demo(2026)/page?<redacted>") != std::string::npos);
+
+    // 6. Mixed suppressed+active and caught+uncaught groups target active/fatal record.
+    {
+        TraceData tr_mix;
+        tr_mix.header.version = kTraceFormatVersion;
+        tr_mix.header.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        tr_mix.header.duration_ns = 5'000'000ULL;
+        ErrorRecord w_supp;
+        w_supp.kind = ErrorKind::PhpError;
+        w_supp.severity = ErrorSeverity::Warning;
+        w_supp.flags = static_cast<uint8_t>(ErrorFlags::Suppressed);
+        w_supp.type_name = "E_USER_WARNING";
+        w_supp.message = "ignored";
+        w_supp.file = "/app/Mix.php";
+        w_supp.line = 10;
+        w_supp.origin_file = "/app/Mix.php";
+        w_supp.origin_line = 10;
+        w_supp.origin_func = "warn";
+        ErrorRecord w_act = w_supp;
+        w_act.flags = 0;
+        w_act.message = "real";
+        ErrorRecord ex_c;
+        ex_c.kind = ErrorKind::Exception;
+        ex_c.severity = ErrorSeverity::Error;
+        ex_c.type_name = "Exception";
+        ex_c.message = "handled";
+        ex_c.file = "/app/Mix.php";
+        ex_c.line = 20;
+        ex_c.origin_file = "/app/Mix.php";
+        ex_c.origin_line = 20;
+        ex_c.origin_func = "issue";
+        ErrorRecord ex_u = ex_c;
+        ex_u.severity = ErrorSeverity::Fatal;
+        ex_u.flags = static_cast<uint8_t>(ErrorFlags::Uncaught);
+        ex_u.message = "unhandled";
+        tr_mix.errors = {w_supp, w_act, ex_c, ex_u};
+
+        const AnalysisResult an_mix = analyze_trace(tr_mix);
+        const DiagnosisResult dg_mix = diagnose_trace(tr_mix, an_mix);
+        bool ok_w = false;
+        bool ok_u = false;
+        for (const auto& d : dg_mix.diagnostics) {
+            if (d.rule_id == "err.php_errors") {
+                ok_w = (d.description.find("real") != std::string::npos &&
+                        !d.related_errors.empty() && d.related_errors[0] == 1);
+            }
+            if (d.rule_id == "err.uncaught_exception") {
+                ok_u = (d.description.find("unhandled") != std::string::npos &&
+                        !d.related_errors.empty() && d.related_errors[0] == 3);
+            }
+        }
+        CHECK(ok_w);
+        CHECK(ok_u);
+    }
+
+    // 7. Suppressed->Active error transition is Regressed (not Unchanged).
+    {
+        TraceData tr_s, tr_a;
+        tr_s.header.version = tr_a.header.version = kTraceFormatVersion;
+        tr_s.header.duration_ns = tr_a.header.duration_ns = 1'000'000ULL;
+        for (int i = 0; i < 3; ++i) {
+            ErrorRecord e;
+            e.kind = ErrorKind::PhpError;
+            e.severity = ErrorSeverity::Warning;
+            e.type_name = "E_USER_WARNING";
+            e.message = "site";
+            e.file = "/app/Site.php";
+            e.line = 5;
+            e.origin_file = "/app/Site.php";
+            e.origin_line = 5;
+            e.origin_func = "f";
+            e.flags = static_cast<uint8_t>(ErrorFlags::Suppressed);
+            tr_s.errors.push_back(e);
+            e.flags = 0;
+            tr_a.errors.push_back(e);
+        }
+        const CompareResult cmp_sa =
+            compare_traces(tr_s, analyze_trace(tr_s), tr_a, analyze_trace(tr_a));
+        CHECK(cmp_sa.errors.size() == 1);
+        CHECK(cmp_sa.errors[0].status == DiffStatus::Regressed);
+        CHECK(cmp_sa.errors[0].base_active == 0);
+        CHECK(cmp_sa.errors[0].target_active == 3);
+        CHECK(cmp_sa.errors[0].delta_active == 3);
+    }
+
+    // 8. Cap overflow must NOT promote an earlier caught exception on the same line.
+    {
+        Runtime rt2;
+        CHECK(rt2.init(256));
+        rt2.on_request_begin(true, Mode::AlwaysOn);
+        CHECK(rt2.on_error(ErrorKind::Exception,
+                           ErrorSeverity::Error,
+                           0,
+                           0,
+                           "Exception",
+                           "not fatal",
+                           "/app/Cap.php",
+                           10,
+                           "/app/Cap.php",
+                           10,
+                           "main",
+                           "") == 0);
+        for (size_t i = 1; i < Runtime::kMaxErrorsPerRequest; ++i) {
+            CHECK(rt2.on_error(ErrorKind::PhpError,
+                               ErrorSeverity::Warning,
+                               static_cast<uint8_t>(ErrorFlags::Suppressed),
+                               512,
+                               "E_USER_WARNING",
+                               "w",
+                               "/app/Cap.php",
+                               11,
+                               "/app/Cap.php",
+                               11,
+                               "main",
+                               "") >= 0);
+        }
+        CHECK(rt2.on_error(ErrorKind::Exception,
+                           ErrorSeverity::Error,
+                           0,
+                           0,
+                           "Exception",
+                           "fatal",
+                           "/app/Cap.php",
+                           10,
+                           "/app/Cap.php",
+                           10,
+                           "main",
+                           "") == -1);
+        CHECK(rt2.try_mark_uncaught_exception("/app/Cap.php", 10));
+        CHECK((rt2.errors()[0].flags & static_cast<uint8_t>(ErrorFlags::Uncaught)) == 0);
+        rt2.on_request_end();
+        rt2.shutdown();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3837,6 +4158,7 @@ int main() {
     test_diagnosis_engine_ck18_1();
     test_diagnosis_json_serialization();
     test_compare_insights_ck18_4();
+    test_error_v5_codec_analyzer_diagnosis_and_compare();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

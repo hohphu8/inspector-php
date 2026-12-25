@@ -22,6 +22,7 @@ enum class DiagnosticCategory : uint8_t {
     Network = 2,
     Memory = 3,
     Request = 4,
+    Errors = 5,
 };
 
 enum class DiagnosticConfidence : uint8_t {
@@ -37,6 +38,7 @@ enum class BottleneckKind : uint8_t {
     Network = 3,
     Memory = 4,
     Mixed = 5,
+    Errors = 6,
 };
 
 [[nodiscard]] inline const char* diagnostic_severity_str(DiagnosticSeverity s) noexcept {
@@ -63,6 +65,8 @@ enum class BottleneckKind : uint8_t {
             return "memory";
         case DiagnosticCategory::Request:
             return "request";
+        case DiagnosticCategory::Errors:
+            return "errors";
     }
     return "request";
 }
@@ -93,6 +97,8 @@ enum class BottleneckKind : uint8_t {
             return "memory";
         case BottleneckKind::Mixed:
             return "mixed";
+        case BottleneckKind::Errors:
+            return "errors";
     }
     return "none";
 }
@@ -177,6 +183,7 @@ struct Diagnostic {
     std::vector<uint32_t> related_queries;
     std::vector<uint32_t> related_http;
     std::vector<uint32_t> related_symbols;
+    std::vector<uint32_t> related_errors;
     bool truncated_evidence = false;
 };
 

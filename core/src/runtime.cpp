@@ -54,6 +54,8 @@ bool Runtime::init(uint32_t buffer_capacity, bool memory_enabled) noexcept {
     last_request_duration_ns_ = 0;
     dropped_queries_ = 0;
     dropped_http_ = 0;
+    dropped_errors_ = 0;
+    errors_.clear();
     socket_sent_count_ = 0;
     socket_failed_count_ = 0;
     pid_ = static_cast<uint32_t>(::getpid());
@@ -81,8 +83,16 @@ void Runtime::shutdown() noexcept {
     pending_multi_http_.clear();
     next_multi_req_id_ = 1;
     seen_curl_handles_.clear();
+    errors_.clear();
+    errors_.shrink_to_fit();
+    exc_meta_.clear();
+    exc_meta_.shrink_to_fit();
+    dropped_exc_meta_.clear();
+    dropped_exc_meta_.shrink_to_fit();
+    throw_seq_ = 0;
     dropped_queries_ = 0;
     dropped_http_ = 0;
+    dropped_errors_ = 0;
     active_fiber_index_ = 0;
     next_fiber_id_ = 1;
     last_trace_path_.clear();
@@ -134,8 +144,13 @@ void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_byt
     pending_multi_http_.clear();
     next_multi_req_id_ = 1;
     seen_curl_handles_.clear();
+    errors_.clear();
+    exc_meta_.clear();
+    dropped_exc_meta_.clear();
+    throw_seq_ = 0;
     dropped_queries_ = 0;
     dropped_http_ = 0;
+    dropped_errors_ = 0;
     if (!fiber_stacks_.empty()) {
         fiber_stacks_.resize(1);
         fiber_stacks_[0].ctx = 0;
@@ -218,6 +233,9 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         if (dropped_http_ > 0) {
             hdr_flags |= static_cast<uint8_t>(TraceFlags::HttpTruncated);
         }
+        if (dropped_errors_ > 0) {
+            hdr_flags |= static_cast<uint8_t>(TraceFlags::ErrorsTruncated);
+        }
         const auto mem_view = buffer_.memory_view();
         if (!mem_view.empty()) {
             hdr_flags |= static_cast<uint8_t>(TraceFlags::HasMemory);
@@ -252,7 +270,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                      buffer_.view(),
                                      queries_,
                                      http_requests_,
-                                     mem_view)) {
+                                     mem_view,
+                                     errors_)) {
                     last_trace_path_ = std::move(path);
                 }
             } catch (...) {
@@ -270,7 +289,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                        meta.socket_timeout_ms,
                                        queries_,
                                        http_requests_,
-                                       mem_view)) {
+                                       mem_view,
+                                       errors_)) {
                 ++socket_sent_count_;
             } else {
                 ++socket_failed_count_;
@@ -282,12 +302,269 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         fiber_stacks_.resize(1);
         fiber_stacks_[0].frames.clear();
     }
+    exc_meta_.clear();
+    dropped_exc_meta_.clear();
+    throw_seq_ = 0;
     active_fiber_index_ = 0;
     request_active_ = false;
 }
 
 void Runtime::mark_incomplete() noexcept {
     trace_incomplete_ = true;
+}
+
+void Runtime::record_exception_meta(int64_t error_idx,
+                                    std::string_view type_name,
+                                    std::string_view raw_message,
+                                    std::string_view file,
+                                    uint32_t line,
+                                    bool has_custom_to_string) noexcept {
+    try {
+        ExceptionMeta meta;
+        meta.error_idx = error_idx;
+        meta.last_throw_seq = ++throw_seq_;
+        // PHP formats anonymous classes up to the first NUL byte in ce->name, and
+        // zend_exception_error()'s "%s" formatting stops at the first NUL byte in
+        // either ce->name or the message.
+        const size_t nul = type_name.find('\0');
+        meta.is_anonymous = (nul != std::string_view::npos);
+        const std::string_view disp_cls = meta.is_anonymous ? type_name.substr(0, nul) : type_name;
+        meta.display_class = truncate_utf8(disp_cls, 256);
+        constexpr size_t kPrefixCap = 256;
+        const size_t msg_nul = raw_message.find('\0');
+        const std::string_view c_msg =
+            (msg_nul == std::string_view::npos) ? raw_message : raw_message.substr(0, msg_nul);
+        meta.raw_msg_truncated = (msg_nul != std::string_view::npos) || (c_msg.size() > kPrefixCap);
+        meta.raw_msg_prefix.assign(c_msg.data(), std::min(c_msg.size(), kPrefixCap));
+        meta.has_custom_to_string = has_custom_to_string;
+        meta.file = truncate_utf8(file, 512);
+        meta.line = line;
+
+        if (error_idx >= 0) {
+            // Bounded naturally by kMaxErrorsPerRequest (<= 1024), so NO recorded exception
+            // is ever evicted before request end (even when finally throws > 512 exceptions).
+            exc_meta_.push_back(std::move(meta));
+        } else {
+            if (dropped_exc_meta_.size() >= 64) {
+                dropped_exc_meta_.erase(dropped_exc_meta_.begin());
+            }
+            dropped_exc_meta_.push_back(std::move(meta));
+        }
+    } catch (...) {
+    }
+}
+
+int64_t Runtime::on_error(ErrorKind kind,
+                          ErrorSeverity severity,
+                          uint8_t flags,
+                          int64_t code,
+                          std::string_view type_name,
+                          std::string_view message,
+                          std::string_view file,
+                          uint32_t line,
+                          std::string_view origin_file,
+                          uint32_t origin_line,
+                          std::string_view origin_func,
+                          std::string_view stack_trace,
+                          bool has_custom_to_string) noexcept {
+    if (!request_active_) {
+        return -1;
+    }
+    if (errors_.size() >= kMaxErrorsPerRequest) {
+        ++dropped_errors_;
+        if (kind == ErrorKind::Exception) {
+            record_exception_meta(-1, type_name, message, file, line, has_custom_to_string);
+        }
+        return -1;
+    }
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t ts = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+    const uint32_t fiber_id =
+        (!fiber_stacks_.empty() && active_fiber_index_ < fiber_stacks_.size())
+            ? fiber_stacks_[active_fiber_index_].fiber_id
+            : 0;
+    try {
+        ErrorRecord rec;
+        rec.timestamp_ns = ts;
+        rec.code = code;
+        rec.line = line;
+        rec.origin_line = origin_line;
+        rec.fiber_id = fiber_id;
+        rec.rethrow_count = 0;
+        rec.kind = kind;
+        rec.severity = severity;
+        rec.flags = flags;
+        rec.type_name = truncate_utf8(type_name, 256);
+        rec.message = sanitize_error_message(message, kMaxErrorMsgBytes);
+        rec.file = truncate_utf8(file, 512);
+        rec.origin_file = truncate_utf8(origin_file, 512);
+        rec.origin_func = truncate_utf8(origin_func, 256);
+        rec.stack_trace = truncate_utf8(stack_trace, kMaxErrorStackBytes);
+        const int64_t idx = static_cast<int64_t>(errors_.size());
+        errors_.push_back(std::move(rec));
+        if (kind == ErrorKind::Exception) {
+            record_exception_meta(idx, type_name, message, file, line, has_custom_to_string);
+        }
+        return idx;
+    } catch (...) {
+        ++dropped_errors_;
+        return -1;
+    }
+}
+
+void Runtime::on_error_rethrow(uint32_t error_idx) noexcept {
+    if (!request_active_ || error_idx >= errors_.size()) {
+        return;
+    }
+    auto& rec = errors_[error_idx];
+    rec.flags = static_cast<uint8_t>(rec.flags | static_cast<uint8_t>(ErrorFlags::Rethrown));
+    if (rec.rethrow_count < std::numeric_limits<uint16_t>::max()) {
+        ++rec.rethrow_count;
+    }
+    if (rec.kind == ErrorKind::Exception) {
+        const uint64_t seq = ++throw_seq_;
+        for (size_t i = exc_meta_.size(); i > 0; --i) {
+            if (exc_meta_[i - 1].error_idx == static_cast<int64_t>(error_idx)) {
+                exc_meta_[i - 1].last_throw_seq = seq;
+                break;
+            }
+        }
+    }
+}
+
+void Runtime::mark_error_uncaught(uint32_t error_idx) noexcept {
+    if (!request_active_ || error_idx >= errors_.size()) {
+        return;
+    }
+    auto& rec = errors_[error_idx];
+    rec.flags = static_cast<uint8_t>(rec.flags | static_cast<uint8_t>(ErrorFlags::Uncaught));
+    rec.severity = ErrorSeverity::Fatal;
+}
+
+void Runtime::mark_error_fatal(uint32_t error_idx) noexcept {
+    if (!request_active_ || error_idx >= errors_.size()) {
+        return;
+    }
+    errors_[error_idx].severity = ErrorSeverity::Fatal;
+}
+
+bool Runtime::try_mark_uncaught_exception(std::string_view file,
+                                          uint32_t line,
+                                          std::string_view error_message) noexcept {
+    if (!request_active_ || (exc_meta_.empty() && dropped_exc_meta_.empty())) {
+        return false;
+    }
+    try {
+        const std::string norm_file = truncate_utf8(file, 512);
+        const std::string line_str = std::to_string(line);
+
+        // Helper: find the latest position where this candidate's standard PHP exception
+        // header appears in PHP's "Uncaught ...\n\nNext ..." message. Outermost uncaught
+        // exception is ALWAYS the last header in the chain.
+        auto match_header_pos = [&](const ExceptionMeta& m) -> size_t {
+            if (error_message.empty() || m.display_class.empty()) {
+                return std::string_view::npos;
+            }
+            std::string expected;
+            expected.reserve(m.display_class.size() + m.raw_msg_prefix.size() +
+                             norm_file.size() + line_str.size() + 10);
+            expected.append(m.display_class);
+            if (!m.is_anonymous) {
+                if (!m.raw_msg_prefix.empty()) {
+                    expected.append(": ");
+                    expected.append(m.raw_msg_prefix);
+                    if (!m.raw_msg_truncated) {
+                        expected.append(" in ");
+                        expected.append(norm_file);
+                        expected.push_back(':');
+                        expected.append(line_str);
+                    }
+                } else if (!m.raw_msg_truncated) {
+                    expected.append(" in ");
+                    expected.append(norm_file);
+                    expected.push_back(':');
+                    expected.append(line_str);
+                }
+            }
+
+            size_t best_pos = std::string_view::npos;
+            if (error_message.size() >= 9 + expected.size() &&
+                error_message.substr(0, 9) == "Uncaught " &&
+                error_message.compare(9, expected.size(), expected) == 0) {
+                best_pos = 9;
+            }
+            size_t search = 0;
+            while (search < error_message.size()) {
+                const size_t next = error_message.find("\n\nNext ", search);
+                if (next == std::string_view::npos) {
+                    break;
+                }
+                const size_t hdr_pos = next + 7;
+                if (hdr_pos + expected.size() <= error_message.size() &&
+                    error_message.compare(hdr_pos, expected.size(), expected) == 0) {
+                    best_pos = hdr_pos;
+                }
+                search = hdr_pos;
+            }
+            return best_pos;
+        };
+
+        const ExceptionMeta* best_exact = nullptr;
+        size_t best_exact_pos = 0;
+        const ExceptionMeta* best_custom = nullptr;
+        const ExceptionMeta* best_fallback = nullptr;
+
+        auto consider = [&](const ExceptionMeta& m) {
+            if (m.file != norm_file || m.line != line) {
+                return;
+            }
+            const size_t pos = match_header_pos(m);
+            if (pos != std::string_view::npos) {
+                if (best_exact == nullptr || pos > best_exact_pos ||
+                    (pos == best_exact_pos && m.last_throw_seq > best_exact->last_throw_seq)) {
+                    best_exact = &m;
+                    best_exact_pos = pos;
+                }
+            }
+            if (m.has_custom_to_string) {
+                if (best_custom == nullptr || m.last_throw_seq > best_custom->last_throw_seq) {
+                    best_custom = &m;
+                }
+            }
+            if (best_fallback == nullptr || m.last_throw_seq > best_fallback->last_throw_seq) {
+                best_fallback = &m;
+            }
+        };
+
+        for (const auto& m : exc_meta_) {
+            consider(m);
+        }
+        for (const auto& m : dropped_exc_meta_) {
+            consider(m);
+        }
+
+        const ExceptionMeta* chosen = best_exact;
+        if (chosen == nullptr) {
+            if (best_custom != nullptr) {
+                chosen = best_custom;
+            } else if (error_message.empty()) {
+                // Direct unit-test / metadata-only call without formatted message.
+                chosen = best_fallback;
+            }
+        }
+        if (chosen == nullptr) {
+            return false;
+        }
+        if (chosen->error_idx >= 0 &&
+            static_cast<size_t>(chosen->error_idx) < errors_.size()) {
+            mark_error_uncaught(static_cast<uint32_t>(chosen->error_idx));
+        }
+        // Even when chosen->error_idx == -1 (dropped at cap), return true so we do not
+        // duplicate the wrapper E_ERROR or falsely promote an earlier caught exception.
+        return true;
+    } catch (...) {
+    }
+    return false;
 }
 
 void Runtime::on_pdo_prepare_begin(uintptr_t frame_ptr,
@@ -973,6 +1250,8 @@ RuntimeStats Runtime::stats() const noexcept {
         .dropped_queries = dropped_queries_,
         .http_count = static_cast<uint64_t>(http_requests_.size()),
         .dropped_http = dropped_http_,
+        .error_count = static_cast<uint64_t>(errors_.size()),
+        .dropped_errors = dropped_errors_,
         .memory_sample_count = static_cast<uint64_t>(buffer_.memory_view().size()),
         .socket_sent_count = socket_sent_count_,
         .socket_failed_count = socket_failed_count_,
@@ -981,7 +1260,7 @@ RuntimeStats Runtime::stats() const noexcept {
         .pid = pid_,
         .active = request_active_,
         .incomplete = trace_incomplete_ || (buffer_.dropped() > 0) || (dropped_queries_ > 0) ||
-                      (dropped_http_ > 0),
+                      (dropped_http_ > 0) || (dropped_errors_ > 0),
         .memory_enabled = memory_enabled_,
         .mode = current_mode_,
     };

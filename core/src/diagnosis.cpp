@@ -554,8 +554,14 @@ const std::vector<DiagnosisRuleInfo>& registered_diagnosis_rules() noexcept {
          "Function with high retained self memory growth at Zend Observer boundaries"},
         {"mem.churn", DiagnosticCategory::Memory, "High Memory Allocation Churn",
          "Function with high balanced observed growth and release (near-zero net delta)"},
+        {"err.uncaught_exception", DiagnosticCategory::Errors, "Uncaught Exception or Fatal Error",
+         "An uncaught Throwable or fatal PHP error terminated or failed the request"},
+        {"err.repeated_errors", DiagnosticCategory::Errors, "Repeated Exceptions or PHP Errors",
+         "Same exception or PHP warning/deprecation occurred repeatedly at the same origin"},
+        {"err.php_errors", DiagnosticCategory::Errors, "PHP Warnings, Deprecations, or Caught Exceptions",
+         "Non-suppressed PHP runtime warnings, deprecations, notices, or caught exceptions"},
         {"req.truncated_trace", DiagnosticCategory::Request, "Incomplete or Truncated Trace",
-         "Events, SQL queries, or HTTP records were truncated or call stack was unbalanced"},
+         "Events, SQL queries, HTTP spans, or error records were truncated or call stack was unbalanced"},
     };
     return kRules;
 }
@@ -658,7 +664,12 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     const bool http_truncated =
         analysis.http_truncated ||
         ((trace.header.flags & static_cast<uint8_t>(TraceFlags::HttpTruncated)) != 0);
-    const bool any_truncated = events_truncated || db_truncated || http_truncated;
+    const bool errors_truncated =
+        analysis.errors_truncated ||
+        (trace.header.version >= kTraceFormatVersion &&
+         (trace.header.flags & static_cast<uint8_t>(TraceFlags::ErrorsTruncated)) != 0);
+    const bool any_truncated =
+        events_truncated || db_truncated || http_truncated || errors_truncated;
     result.summary.incomplete_trace = any_truncated;
 
     auto emit = [&](Diagnostic d) {
@@ -684,6 +695,11 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             }
         } else if (d.category == DiagnosticCategory::Network) {
             if (http_truncated) {
+                d.confidence = downgrade_confidence(d.confidence, 1);
+                d.truncated_evidence = true;
+            }
+        } else if (d.category == DiagnosticCategory::Errors) {
+            if (errors_truncated) {
                 d.confidence = downgrade_confidence(d.confidence, 1);
                 d.truncated_evidence = true;
             }
@@ -2357,13 +2373,178 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     }
 
     // ------------------------------------------------------------------
+    // 6b. Exception and PHP error rules (CK20)
+    // ------------------------------------------------------------------
+    for (const auto& g : analysis.error_analysis.groups) {
+        const uint64_t unsuppressed =
+            (g.count > g.suppressed_count) ? (g.count - g.suppressed_count) : 0;
+        if (unsuppressed == 0 && g.uncaught_count == 0 && g.severity != ErrorSeverity::Fatal) {
+            continue;
+        }
+
+        const std::string& eff_file = !g.origin_file.empty() ? g.origin_file : g.file;
+        const uint32_t eff_line = !g.origin_file.empty() ? g.origin_line : g.line;
+
+        auto fill_related_errors = [&](Diagnostic& d, bool fatal_only, bool active_only) {
+            for (const uint32_t idx : g.error_indices) {
+                if (idx >= trace.errors.size()) {
+                    continue;
+                }
+                const auto& rec = trace.errors[idx];
+                const bool is_fatal =
+                    (rec.flags & static_cast<uint8_t>(ErrorFlags::Uncaught)) != 0 ||
+                    rec.severity == ErrorSeverity::Fatal;
+                const bool is_supp =
+                    (rec.flags & static_cast<uint8_t>(ErrorFlags::Suppressed)) != 0;
+                if (fatal_only && !is_fatal) {
+                    continue;
+                }
+                if (active_only && is_supp) {
+                    continue;
+                }
+                push_limited(d.related_errors, idx, config.max_related_items);
+            }
+            if (d.related_errors.empty()) {
+                for (const uint32_t idx : g.error_indices) {
+                    push_limited(d.related_errors, idx, config.max_related_items);
+                }
+            }
+        };
+
+        auto pick_sample_message = [&](const Diagnostic& d) -> const std::string& {
+            for (const uint32_t idx : d.related_errors) {
+                if (idx < trace.errors.size() && !trace.errors[idx].message.empty()) {
+                    return trace.errors[idx].message;
+                }
+            }
+            return g.sample_message;
+        };
+
+        if (g.uncaught_count > 0 || g.severity == ErrorSeverity::Fatal) {
+            Diagnostic d;
+            fill_related_errors(d, true, false);
+            const std::string& sample_msg = pick_sample_message(d);
+            d.rule_id = "err.uncaught_exception";
+            d.group_key = "err.uncaught_exception:" + g.type_name + "\x1f" + eff_file + "\x1f" +
+                          std::to_string(eff_line);
+            d.severity = DiagnosticSeverity::Critical;
+            d.category = DiagnosticCategory::Errors;
+            d.confidence = DiagnosticConfidence::High;
+            d.impact_score = (g.uncaught_count > 0) ? 98U : 95U;
+            d.title = (g.kind == ErrorKind::Exception ? "Uncaught exception: " : "Fatal PHP error: ") +
+                      g.type_name;
+            d.origin_file = eff_file;
+            d.origin_line = eff_line;
+            d.origin_func = g.origin_func;
+            d.description = g.type_name +
+                            (sample_msg.empty() ? "" : (": " + sample_msg));
+            d.recommendation =
+                (g.kind == ErrorKind::Exception)
+                    ? "Handle or fix the root cause of this uncaught exception so the request "
+                      "fails gracefully instead of aborting."
+                    : "Fix this fatal PHP runtime error; it terminated request execution.";
+            d.evidence = {
+                ev_str("type", g.type_name),
+                ev_str("kind", error_kind_str(g.kind)),
+                ev_num("count", std::to_string(g.count), static_cast<int64_t>(g.count), "count"),
+                ev_num("uncaught",
+                       std::to_string(g.uncaught_count),
+                       static_cast<int64_t>(g.uncaught_count),
+                       "count"),
+            };
+            if (!sample_msg.empty()) {
+                d.evidence.push_back(ev_str("message", sample_msg));
+            }
+            emit(std::move(d));
+        } else if (g.is_repeated) {
+            const bool is_crit = (unsuppressed >= 10);
+            Diagnostic d;
+            fill_related_errors(d, false, true);
+            const std::string& sample_msg = pick_sample_message(d);
+            d.rule_id = "err.repeated_errors";
+            d.group_key = "err.repeated_errors:" + g.type_name + "\x1f" + eff_file + "\x1f" +
+                          std::to_string(eff_line);
+            d.severity = is_crit ? DiagnosticSeverity::Critical : DiagnosticSeverity::Warning;
+            d.category = DiagnosticCategory::Errors;
+            d.confidence = DiagnosticConfidence::High;
+            d.impact_score =
+                clamp_score(52.0 + std::min<double>(33.0, static_cast<double>(unsuppressed) * 2.5));
+            d.title = "Repeated " + g.type_name + " (" + std::to_string(unsuppressed) + "x)";
+            d.origin_file = eff_file;
+            d.origin_line = eff_line;
+            d.origin_func = g.origin_func;
+            d.description = g.type_name + " occurred " + std::to_string(unsuppressed) +
+                            " times at the same call site" +
+                            (sample_msg.empty() ? "." : (": " + sample_msg));
+            d.recommendation =
+                (g.kind == ErrorKind::Exception)
+                    ? "Avoid exception-driven control flow inside loops; validate preconditions "
+                      "before throwing to eliminate repeated stack unwinding overhead."
+                    : "Resolve this repeated PHP warning/deprecation at its origin to reduce error "
+                      "handler overhead and log noise.";
+            d.evidence = {
+                ev_str("type", g.type_name),
+                ev_str("kind", error_kind_str(g.kind)),
+                ev_num("count",
+                       std::to_string(unsuppressed),
+                       static_cast<int64_t>(unsuppressed),
+                       "count"),
+            };
+            if (!sample_msg.empty()) {
+                d.evidence.push_back(ev_str("message", sample_msg));
+            }
+            emit(std::move(d));
+        } else {
+            const bool is_warn = (g.severity == ErrorSeverity::Error ||
+                                  g.severity == ErrorSeverity::Warning);
+            Diagnostic d;
+            fill_related_errors(d, false, true);
+            const std::string& sample_msg = pick_sample_message(d);
+            d.rule_id = "err.php_errors";
+            d.group_key = "err.php_errors:" + g.type_name + "\x1f" + eff_file + "\x1f" +
+                          std::to_string(eff_line);
+            d.severity = is_warn ? DiagnosticSeverity::Warning : DiagnosticSeverity::Info;
+            d.category = DiagnosticCategory::Errors;
+            d.confidence = DiagnosticConfidence::High;
+            d.impact_score = (g.severity == ErrorSeverity::Error)
+                                 ? 58U
+                                 : (g.severity == ErrorSeverity::Warning ? 45U : 30U);
+            d.title = (g.kind == ErrorKind::Exception ? "Caught exception: " : "PHP ") +
+                      g.type_name;
+            d.origin_file = eff_file;
+            d.origin_line = eff_line;
+            d.origin_func = g.origin_func;
+            d.description = g.type_name + " (" + std::to_string(unsuppressed) + "x)" +
+                            (sample_msg.empty() ? "" : (": " + sample_msg));
+            d.recommendation =
+                (g.kind == ErrorKind::Exception)
+                    ? "Verify whether this caught exception indicates an avoidable error path or "
+                      "missing validation."
+                    : "Address this PHP " + std::string(error_severity_str(g.severity)) +
+                          " for cleaner runtime behavior and PHP version compatibility.";
+            d.evidence = {
+                ev_str("type", g.type_name),
+                ev_str("severity", error_severity_str(g.severity)),
+                ev_num("count",
+                       std::to_string(unsuppressed),
+                       static_cast<int64_t>(unsuppressed),
+                       "count"),
+            };
+            if (!sample_msg.empty()) {
+                d.evidence.push_back(ev_str("message", sample_msg));
+            }
+            emit(std::move(d));
+        }
+    }
+
+    // ------------------------------------------------------------------
     // 7. Request completeness rule (domain-aware truncation advice)
     // ------------------------------------------------------------------
     if (any_truncated) {
         Diagnostic d;
         d.rule_id = "req.truncated_trace";
         d.group_key = "req.truncated_trace:request";
-        d.severity = (!analysis.balanced || db_truncated || http_truncated)
+        d.severity = (!analysis.balanced || db_truncated || http_truncated || errors_truncated)
                          ? DiagnosticSeverity::Warning
                          : DiagnosticSeverity::Info;
         d.category = DiagnosticCategory::Request;
@@ -2385,6 +2566,9 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         if (http_truncated) {
             add_part("HTTP spans truncated (4,096/request cap)");
         }
+        if (errors_truncated) {
+            add_part("errors truncated (1,024/request cap)");
+        }
         if (analysis.unclosed_frames > 0) {
             add_part(std::to_string(analysis.unclosed_frames) + " unclosed frames");
         }
@@ -2397,15 +2581,18 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         d.description = "Trace capture was incomplete (" + parts +
                         "). Affected domain diagnostics remain reported from observed data with "
                         "reduced confidence.";
-        if (events_truncated && (db_truncated || http_truncated)) {
+        if (events_truncated && (db_truncated || http_truncated || errors_truncated)) {
             d.recommendation =
                 "Increase inspector.buffer_capacity (or use inspector.mode=always_on) for dropped "
-                "function events, and reduce per-request SQL/HTTP volume below the 4,096 capture "
-                "cap.";
+                "function events, and reduce per-request SQL/HTTP/error volume below capture caps.";
         } else if (events_truncated) {
             d.recommendation =
                 "Increase inspector.buffer_capacity or use inspector.mode=always_on to avoid "
                 "dropping tail events on large requests.";
+        } else if (errors_truncated) {
+            d.recommendation =
+                "Per-request error capture reached its 1,024-record cap. Fix repeated warnings or "
+                "exceptions inside loops for full visibility.";
         } else {
             d.recommendation =
                 "Per-request SQL/HTTP capture reached its 4,096-record cap. Reduce query or "
@@ -2422,6 +2609,10 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
                    ""),
             ev_num("queries_truncated", db_truncated ? "true" : "false", db_truncated ? 1 : 0, ""),
             ev_num("http_truncated", http_truncated ? "true" : "false", http_truncated ? 1 : 0, ""),
+            ev_num("errors_truncated",
+                   errors_truncated ? "true" : "false",
+                   errors_truncated ? 1 : 0,
+                   ""),
             ev_num("unobserved_tail_ns",
                    fmt_ms(analysis.unobserved_tail_ns),
                    static_cast<int64_t>(analysis.unobserved_tail_ns),
@@ -2457,6 +2648,8 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     bool has_php_diag = false;
     bool has_mem_diag = false;
     bool has_mem_crit = false;
+    bool has_err_diag = false;
+    bool has_err_fatal = false;
 
     for (const auto& d : result.diagnostics) {
         if (d.severity == DiagnosticSeverity::Critical) {
@@ -2481,6 +2674,11 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             if (d.severity == DiagnosticSeverity::Critical) {
                 has_mem_crit = true;
             }
+        } else if (d.category == DiagnosticCategory::Errors) {
+            has_err_diag = true;
+            if (d.rule_id == "err.uncaught_exception") {
+                has_err_fatal = true;
+            }
         }
     }
 
@@ -2495,7 +2693,8 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     const double http_s = share_of(http_wall_ns);
     const double php_s = share_of(php_other_ns);
     const int active_diag_domains = (has_db_diag ? 1 : 0) + (has_http_diag ? 1 : 0) +
-                                    (has_php_diag ? 1 : 0) + (has_mem_diag ? 1 : 0);
+                                    (has_php_diag ? 1 : 0) + (has_mem_diag ? 1 : 0) +
+                                    (has_err_diag ? 1 : 0);
 
     auto append_overlap_note = [&](std::string& hl) {
         if (bd.io_overlap_ns > 0) {
@@ -2524,10 +2723,16 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
                            ? "Trace was truncated; no bottlenecks detected in observed data"
                            : "No significant bottlenecks detected";
         append_overlap_note(sum.headline);
+    } else if (has_err_fatal) {
+        sum.primary_bottleneck = BottleneckKind::Errors;
+        sum.headline = result.diagnostics[0].title;
     } else if (active_diag_domains == 1) {
         // When evidence points exclusively to one domain, report that domain directly
         // rather than misattributing uninstrumented residual wall time to PHP.
-        if (has_db_diag) {
+        if (has_err_diag) {
+            sum.primary_bottleneck = BottleneckKind::Errors;
+            sum.headline = result.diagnostics[0].title;
+        } else if (has_db_diag) {
             sum.primary_bottleneck = BottleneckKind::Database;
             sum.headline =
                 "Database bottleneck (" + fmt_pct(bd.database_pct) + " wall in SQL)";
@@ -2929,6 +3134,12 @@ std::string diagnosis_to_json(const DiagnosisResult& result, bool pretty) {
         out.append("\"related_symbols\"");
         out.append(colon);
         append_u32_array(out, d.related_symbols, pretty);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"related_errors\"");
+        out.append(colon);
+        append_u32_array(out, d.related_errors, pretty);
 
         append_indent(out, pretty, 2);
         out.push_back('}');

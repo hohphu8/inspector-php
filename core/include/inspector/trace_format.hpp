@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "inspector/error.hpp"
 #include "inspector/event.hpp"
 #include "inspector/http.hpp"
 #include "inspector/query.hpp"
@@ -19,7 +20,8 @@ inline constexpr uint8_t kTraceMagic[8] = {'I', 'N', 'S', 'P', 'T', 'R', 'C', '\
 inline constexpr uint16_t kTraceFormatVersionV1 = 1;
 inline constexpr uint16_t kTraceFormatVersionV2 = 2;
 inline constexpr uint16_t kTraceFormatVersionV3 = 3;
-inline constexpr uint16_t kTraceFormatVersion = 4;
+inline constexpr uint16_t kTraceFormatVersionV4 = 4;
+inline constexpr uint16_t kTraceFormatVersion = 5;
 
 enum class TraceFlags : uint8_t {
     None = 0,
@@ -28,6 +30,7 @@ enum class TraceFlags : uint8_t {
     QueriesTruncated = 1U << 2,
     HttpTruncated = 1U << 3,
     HasMemory = 1U << 4,
+    ErrorsTruncated = 1U << 5,
 };
 
 struct TraceHeader {
@@ -125,6 +128,30 @@ static_assert(alignof(HttpRecordHeader) == 8, "HttpRecordHeader must be 8-byte a
 static_assert(std::is_trivially_copyable_v<HttpRecordHeader>);
 static_assert(std::is_standard_layout_v<HttpRecordHeader>);
 
+struct ErrorRecordHeader {
+    uint64_t timestamp_ns;
+    int64_t code;
+    uint32_t line;
+    uint32_t origin_line;
+    uint32_t fiber_id;
+    uint16_t rethrow_count;
+    uint16_t type_name_len;
+    uint16_t message_len;
+    uint16_t file_len;
+    uint16_t origin_file_len;
+    uint16_t origin_func_len;
+    uint16_t stack_trace_len;
+    uint8_t kind;
+    uint8_t severity;
+    uint8_t flags;
+    uint8_t reserved[3];
+};
+
+static_assert(sizeof(ErrorRecordHeader) == 48, "ErrorRecordHeader must be 48 bytes");
+static_assert(alignof(ErrorRecordHeader) == 8, "ErrorRecordHeader must be 8-byte aligned");
+static_assert(std::is_trivially_copyable_v<ErrorRecordHeader>);
+static_assert(std::is_standard_layout_v<ErrorRecordHeader>);
+
 struct TraceData {
     TraceHeader header{};
     std::string method;
@@ -134,6 +161,7 @@ struct TraceData {
     std::vector<QueryRecord> queries;
     std::vector<HttpRecord> http_requests;
     std::vector<int64_t> memory_samples;
+    std::vector<ErrorRecord> errors;
 };
 
 bool serialize_trace(const TraceHeader& header,
@@ -144,7 +172,8 @@ bool serialize_trace(const TraceHeader& header,
                      std::vector<uint8_t>& out,
                      std::span<const QueryRecord> queries = {},
                      std::span<const HttpRecord> http_requests = {},
-                     std::span<const int64_t> memory_samples = {}) noexcept;
+                     std::span<const int64_t> memory_samples = {},
+                     std::span<const ErrorRecord> errors = {}) noexcept;
 
 bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept;
 
@@ -156,7 +185,8 @@ bool write_trace_file(std::string_view path,
                       std::span<const Event> events,
                       std::span<const QueryRecord> queries = {},
                       std::span<const HttpRecord> http_requests = {},
-                      std::span<const int64_t> memory_samples = {}) noexcept;
+                      std::span<const int64_t> memory_samples = {},
+                      std::span<const ErrorRecord> errors = {}) noexcept;
 
 bool read_trace_file(std::string_view path, TraceData& out) noexcept;
 

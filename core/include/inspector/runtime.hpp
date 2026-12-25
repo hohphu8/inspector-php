@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "inspector/error.hpp"
 #include "inspector/event_buffer.hpp"
 #include "inspector/http.hpp"
 #include "inspector/query.hpp"
@@ -41,6 +42,8 @@ struct RuntimeStats {
     uint64_t dropped_queries = 0;
     uint64_t http_count = 0;
     uint64_t dropped_http = 0;
+    uint64_t error_count = 0;
+    uint64_t dropped_errors = 0;
     uint64_t memory_sample_count = 0;
     uint64_t socket_sent_count = 0;
     uint64_t socket_failed_count = 0;
@@ -80,7 +83,10 @@ public:
     static constexpr size_t kInitialCallStackReserve = 512;
     static constexpr size_t kMaxQueriesPerRequest = 4096;
     static constexpr size_t kMaxHttpRequestsPerRequest = 4096;
+    static constexpr size_t kMaxErrorsPerRequest = 1024;
     static constexpr size_t kMaxSqlBytes = 8192;
+    static constexpr size_t kMaxErrorMsgBytes = 512;
+    static constexpr size_t kMaxErrorStackBytes = 2048;
     static constexpr size_t kMaxPendingMultiHttp = 4096;
 
     Runtime() noexcept = default;
@@ -168,6 +174,26 @@ public:
         return pending_multi_http_.size();
     }
 
+    int64_t on_error(ErrorKind kind,
+                     ErrorSeverity severity,
+                     uint8_t flags,
+                     int64_t code,
+                     std::string_view type_name,
+                     std::string_view message,
+                     std::string_view file,
+                     uint32_t line,
+                     std::string_view origin_file,
+                     uint32_t origin_line,
+                     std::string_view origin_func,
+                     std::string_view stack_trace,
+                     bool has_custom_to_string = false) noexcept;
+    void on_error_rethrow(uint32_t error_idx) noexcept;
+    void mark_error_uncaught(uint32_t error_idx) noexcept;
+    void mark_error_fatal(uint32_t error_idx) noexcept;
+    bool try_mark_uncaught_exception(std::string_view file,
+                                     uint32_t line,
+                                     std::string_view error_message = {}) noexcept;
+
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool is_memory_enabled() const noexcept { return memory_enabled_; }
     [[nodiscard]] bool is_request_active() const noexcept { return request_active_; }
@@ -182,6 +208,7 @@ public:
     [[nodiscard]] const std::vector<HttpRecord>& http_requests() const noexcept {
         return http_requests_;
     }
+    [[nodiscard]] const std::vector<ErrorRecord>& errors() const noexcept { return errors_; }
     [[nodiscard]] const std::string& last_trace_path() const noexcept { return last_trace_path_; }
     [[nodiscard]] size_t fiber_slot_count() const noexcept { return fiber_stacks_.size(); }
 
@@ -235,7 +262,25 @@ private:
         std::string origin_func;
     };
 
+    struct ExceptionMeta {
+        int64_t error_idx = -1;  // >= 0 for recorded exceptions, -1 for dropped-at-cap exceptions
+        uint64_t last_throw_seq = 0;
+        std::string display_class;
+        std::string raw_msg_prefix;
+        bool raw_msg_truncated = false;
+        bool is_anonymous = false;
+        bool has_custom_to_string = false;
+        std::string file;
+        uint32_t line = 0;
+    };
+
     FiberStack* find_or_create_fiber(uintptr_t ctx) noexcept;
+    void record_exception_meta(int64_t error_idx,
+                               std::string_view type_name,
+                               std::string_view raw_message,
+                               std::string_view file,
+                               uint32_t line,
+                               bool has_custom_to_string) noexcept;
     void record_http_completion(uint64_t start_ns,
                                 uint64_t end_ns,
                                 uint32_t handle_id,
@@ -258,6 +303,10 @@ private:
     std::unordered_map<uint64_t, PendingMultiHttp> pending_multi_http_;
     uint64_t next_multi_req_id_ = 1;
     std::unordered_set<uint32_t> seen_curl_handles_;
+    std::vector<ErrorRecord> errors_;
+    std::vector<ExceptionMeta> exc_meta_;
+    std::vector<ExceptionMeta> dropped_exc_meta_;
+    uint64_t throw_seq_ = 0;
     size_t active_fiber_index_ = 0;
     uint32_t next_fiber_id_ = 1;
     std::string last_trace_path_;
@@ -267,6 +316,7 @@ private:
     uint64_t last_request_duration_ns_ = 0;
     uint64_t dropped_queries_ = 0;
     uint64_t dropped_http_ = 0;
+    uint64_t dropped_errors_ = 0;
     uint64_t socket_sent_count_ = 0;
     uint64_t socket_failed_count_ = 0;
     uint32_t pid_ = 0;
