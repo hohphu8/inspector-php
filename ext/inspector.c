@@ -155,9 +155,125 @@ static zend_long g_opt_headerfunction = -1;
 static zend_long g_opt_readfunction = -1;
 static zend_long g_opt_progressfunction = -1;
 static zend_long g_opt_xferinfofunction = -1;
+static zend_long g_opt_httpheader = -1;
+static zend_long g_opt_url = -1;
 static bool g_curl_opt_consts_loaded = false;
 static zend_long g_mysqli_async_flag = -1;
 static bool g_mysqli_consts_loaded = false;
+
+typedef struct inspector_curl_hdr_state_t {
+    zend_string **headers;
+    size_t header_count;
+    zend_string *url;
+    bool injected;
+    bool headers_unknown;
+    bool url_unknown;
+} inspector_curl_hdr_state_t;
+
+typedef struct inspector_setopt_arr_snap_t {
+    uintptr_t frame_ptr;
+    bool hdr_other_has_object;
+    bool url_other_has_object;
+    bool has_hdr_ref;
+    bool hdr_snap_unknown;
+    zend_string **hdr_snap;
+    size_t hdr_snap_count;
+    bool has_url_ref;
+    bool url_snap_unknown;
+    zend_string *url_snap;
+} inspector_setopt_arr_snap_t;
+
+static HashTable g_curl_hdr_state;
+static bool g_curl_hdr_state_init = false;
+static inspector_setopt_arr_snap_t *g_setopt_arr_snaps = NULL;
+static size_t g_setopt_arr_snaps_count = 0;
+static size_t g_setopt_arr_snaps_cap = 0;
+static zif_handler g_orig_curl_setopt_array = NULL;
+static zend_function *g_curl_setopt_array_fn = NULL;
+static uintptr_t *g_wrapped_setopt_arr_ex = NULL;
+static size_t g_wrapped_setopt_arr_count = 0;
+static size_t g_wrapped_setopt_arr_cap = 0;
+
+static void inspector_clear_wrapped_setopt_arr_ex(void)
+{
+    if (g_wrapped_setopt_arr_ex != NULL) {
+        efree(g_wrapped_setopt_arr_ex);
+        g_wrapped_setopt_arr_ex = NULL;
+    }
+    g_wrapped_setopt_arr_count = 0;
+    g_wrapped_setopt_arr_cap = 0;
+}
+
+static void inspector_setopt_arr_snap_free(inspector_setopt_arr_snap_t *s)
+{
+    if (s->hdr_snap != NULL) {
+        for (size_t i = 0; i < s->hdr_snap_count; ++i) {
+            if (s->hdr_snap[i] != NULL) {
+                zend_string_release(s->hdr_snap[i]);
+            }
+        }
+        efree(s->hdr_snap);
+        s->hdr_snap = NULL;
+    }
+    s->hdr_snap_count = 0;
+    if (s->url_snap != NULL) {
+        zend_string_release(s->url_snap);
+        s->url_snap = NULL;
+    }
+}
+
+static void inspector_clear_setopt_arr_snaps(void)
+{
+    if (g_setopt_arr_snaps != NULL) {
+        for (size_t i = 0; i < g_setopt_arr_snaps_count; ++i) {
+            inspector_setopt_arr_snap_free(&g_setopt_arr_snaps[i]);
+        }
+        efree(g_setopt_arr_snaps);
+        g_setopt_arr_snaps = NULL;
+    }
+    g_setopt_arr_snaps_count = 0;
+    g_setopt_arr_snaps_cap = 0;
+}
+
+static void inspector_curl_hdr_free_strings(inspector_curl_hdr_state_t *st)
+{
+    if (st->headers != NULL) {
+        for (size_t i = 0; i < st->header_count; ++i) {
+            if (st->headers[i] != NULL) {
+                zend_string_release(st->headers[i]);
+            }
+        }
+        efree(st->headers);
+        st->headers = NULL;
+    }
+    st->header_count = 0;
+}
+
+static void inspector_curl_hdr_state_dtor(zval *zv)
+{
+    if (Z_TYPE_P(zv) == IS_PTR && Z_PTR_P(zv) != NULL) {
+        inspector_curl_hdr_state_t *st = (inspector_curl_hdr_state_t *)Z_PTR_P(zv);
+        inspector_curl_hdr_free_strings(st);
+        if (st->url != NULL) {
+            zend_string_release(st->url);
+            st->url = NULL;
+        }
+        efree(st);
+    }
+}
+
+static void inspector_clear_curl_hdr_state(void)
+{
+    if (!g_curl_hdr_state_init) {
+        return;
+    }
+    zend_ulong obj_key;
+    ZEND_HASH_FOREACH_NUM_KEY(&g_curl_hdr_state, obj_key) {
+        zend_weakrefs_hash_del(&g_curl_hdr_state, zend_weakref_key_to_object(obj_key));
+    } ZEND_HASH_FOREACH_END();
+    zend_hash_destroy(&g_curl_hdr_state);
+    g_curl_hdr_state_init = false;
+}
 
 static void inspector_multi_pending_dtor(zval *zv)
 {
@@ -2948,6 +3064,332 @@ static void inspector_mark_multi_error_from_exception(zend_object *ex_obj)
     }
 }
 
+static void inspector_load_curl_opt_consts(void);
+
+static inspector_curl_hdr_state_t *inspector_curl_hdr_state_get(zend_object *ch_obj, bool create)
+{
+    if (!g_curl_hdr_state_init || ch_obj == NULL) {
+        return NULL;
+    }
+    const zend_ulong wkey = zend_object_to_weakref_key(ch_obj);
+    zval *existing = zend_hash_index_find(&g_curl_hdr_state, wkey);
+    if (existing != NULL && Z_TYPE_P(existing) == IS_PTR) {
+        return (inspector_curl_hdr_state_t *)Z_PTR_P(existing);
+    }
+    if (!create) {
+        return NULL;
+    }
+    inspector_curl_hdr_state_t *st =
+        (inspector_curl_hdr_state_t *)ecalloc(1, sizeof(inspector_curl_hdr_state_t));
+    zval ptr_zv;
+    ZVAL_PTR(&ptr_zv, st);
+    zend_weakrefs_hash_add(&g_curl_hdr_state, ch_obj, &ptr_zv);
+    return st;
+}
+
+static void inspector_curl_hdr_snapshot_headers(inspector_curl_hdr_state_t *st, zval *val)
+{
+    inspector_curl_hdr_free_strings(st);
+    st->headers_unknown = false;
+    st->injected = false;
+
+    if (val == NULL) {
+        return;
+    }
+    zval *v = val;
+    ZVAL_DEREF(v);
+    if (Z_TYPE_P(v) == IS_NULL) {
+        return;
+    }
+    if (Z_TYPE_P(v) != IS_ARRAY) {
+        st->headers_unknown = true;
+        return;
+    }
+
+    const uint32_t n = zend_hash_num_elements(Z_ARRVAL_P(v));
+    if (n == 0) {
+        return;
+    }
+    zend_string **buf = (zend_string **)ecalloc(n, sizeof(zend_string *));
+    size_t count = 0;
+    bool unknown = false;
+
+    zval *item;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(v), item) {
+        zval *iv = item;
+        ZVAL_DEREF(iv);
+        if (Z_TYPE_P(iv) == IS_STRING) {
+            buf[count++] = zend_string_init(Z_STRVAL_P(iv), Z_STRLEN_P(iv), 0);
+        } else if (Z_TYPE_P(iv) == IS_LONG || Z_TYPE_P(iv) == IS_DOUBLE ||
+                   Z_TYPE_P(iv) == IS_TRUE || Z_TYPE_P(iv) == IS_FALSE ||
+                   Z_TYPE_P(iv) == IS_NULL) {
+            /* Plain scalars convert without invoking any PHP user code. */
+            buf[count++] = zval_get_string(iv);
+        } else {
+            /* Object (e.g. Stringable) or non-scalar: never invoke __toString() again or
+             * retain user objects; mark headers unknown so auto-injection skips safely. */
+            unknown = true;
+            break;
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    if (unknown) {
+        for (size_t i = 0; i < count; ++i) {
+            zend_string_release(buf[i]);
+        }
+        efree(buf);
+        st->headers_unknown = true;
+        return;
+    }
+
+    st->headers = buf;
+    st->header_count = count;
+}
+
+static void inspector_curl_hdr_record_opt(zend_object *ch_obj, zend_long opt, zval *val)
+{
+    if (!g_curl_hdr_state_init || ch_obj == NULL || val == NULL) {
+        return;
+    }
+    inspector_load_curl_opt_consts();
+    if (g_opt_httpheader >= 0 && opt == g_opt_httpheader) {
+        inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, true);
+        if (st != NULL) {
+            inspector_curl_hdr_snapshot_headers(st, val);
+        }
+    } else if (g_opt_url >= 0 && opt == g_opt_url) {
+        inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, true);
+        if (st != NULL) {
+            if (st->url != NULL) {
+                zend_string_release(st->url);
+                st->url = NULL;
+            }
+            zval *v = val;
+            ZVAL_DEREF(v);
+            if (Z_TYPE_P(v) == IS_STRING) {
+                st->url = zend_string_init(Z_STRVAL_P(v), Z_STRLEN_P(v), 0);
+                st->url_unknown = false;
+            } else if (Z_TYPE_P(v) == IS_NULL) {
+                st->url_unknown = false;
+            } else {
+                st->url_unknown = true;
+            }
+        }
+    }
+}
+
+static void inspector_curl_hdr_mark_opt_unknown(zend_object *ch_obj, zend_long opt)
+{
+    if (!g_curl_hdr_state_init || ch_obj == NULL) {
+        return;
+    }
+    inspector_load_curl_opt_consts();
+    if (g_opt_httpheader >= 0 && opt == g_opt_httpheader) {
+        inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, true);
+        if (st != NULL) {
+            inspector_curl_hdr_free_strings(st);
+            st->headers_unknown = true;
+            st->injected = false;
+        }
+    } else if (g_opt_url >= 0 && opt == g_opt_url) {
+        inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, true);
+        if (st != NULL) {
+            if (st->url != NULL) {
+                zend_string_release(st->url);
+                st->url = NULL;
+            }
+            st->url_unknown = true;
+        }
+    }
+}
+
+static bool inspector_curl_headers_have_traceparent(const inspector_curl_hdr_state_t *st)
+{
+    if (st == NULL || st->headers == NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < st->header_count; ++i) {
+        const zend_string *zs = st->headers[i];
+        if (zs == NULL) {
+            continue;
+        }
+        const char *s = ZSTR_VAL(zs);
+        size_t len = ZSTR_LEN(zs);
+        while (len > 0 && (*s == ' ' || *s == '\t')) {
+            ++s;
+            --len;
+        }
+        if (len >= 12 && strncasecmp(s, "traceparent:", 12) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool inspector_curl_call_setopt_headers(zval *ch_zv, zval *headers_arr)
+{
+    inspector_load_curl_opt_consts();
+    if (ch_zv == NULL || headers_arr == NULL || g_opt_httpheader < 0) {
+        return false;
+    }
+    zend_function *fn = (zend_function *)zend_hash_str_find_ptr(
+        CG(function_table), "curl_setopt", sizeof("curl_setopt") - 1);
+    if (fn == NULL) {
+        return false;
+    }
+
+    zval args[3];
+    ZVAL_COPY_VALUE(&args[0], ch_zv);
+    ZVAL_LONG(&args[1], g_opt_httpheader);
+    ZVAL_COPY_VALUE(&args[2], headers_arr);
+    zval rv;
+    ZVAL_UNDEF(&rv);
+
+    zend_object *saved_ex = EG(exception);
+    EG(exception) = NULL;
+    const bool prev_probe = g_in_internal_probe;
+    g_in_internal_probe = true;
+    zend_call_known_function(fn, NULL, NULL, &rv, 3, args, NULL);
+    g_in_internal_probe = prev_probe;
+    if (EG(exception) != NULL) {
+        zend_clear_exception();
+    }
+    EG(exception) = saved_ex;
+
+    const bool ok = (Z_TYPE(rv) == IS_TRUE);
+    zval_ptr_dtor(&rv);
+    return ok;
+}
+
+static void inspector_curl_restore_headers_now(zval *ch_zv, inspector_curl_hdr_state_t *st)
+{
+    if (ch_zv == NULL || st == NULL || !st->injected) {
+        return;
+    }
+    st->injected = false;
+    if (st->headers_unknown) {
+        return;
+    }
+    zval orig_arr;
+    array_init_size(&orig_arr, (uint32_t)st->header_count);
+    for (size_t i = 0; i < st->header_count; ++i) {
+        if (st->headers[i] != NULL) {
+            add_next_index_str(&orig_arr, zend_string_copy(st->headers[i]));
+        }
+    }
+    (void)inspector_curl_call_setopt_headers(ch_zv, &orig_arr);
+    zval_ptr_dtor(&orig_arr);
+}
+
+/* Called right BEFORE a transfer starts (curl_exec_begin or first curl_multi_exec_begin).
+ * Replaces or lazily restores injected headers on reused handles (especially after
+ * errored transfers where post-transfer restore was skipped to keep curl_errno/curl_error
+ * 100% intact for the application). */
+static uint64_t inspector_curl_prepare_for_transfer(zval *ch_zv)
+{
+    if (!g_req_active || !g_curl_hdr_state_init || ch_zv == NULL || Z_TYPE_P(ch_zv) != IS_OBJECT) {
+        return 0;
+    }
+    zend_object *ch_obj = Z_OBJ_P(ch_zv);
+    inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, true);
+    if (st == NULL) {
+        return 0;
+    }
+
+    const bool can_propagate =
+        INSPECTOR_G(distributed_tracing) && INSPECTOR_G(propagate_traceparent) &&
+        !st->headers_unknown && !st->url_unknown &&
+        !inspector_curl_headers_have_traceparent(st);
+
+    bool allow_url = false;
+    if (can_propagate) {
+        const char *url_ptr = NULL;
+        size_t url_len = 0;
+        zval info_url;
+        ZVAL_UNDEF(&info_url);
+        if (st->url != NULL && ZSTR_LEN(st->url) > 0) {
+            url_ptr = ZSTR_VAL(st->url);
+            url_len = ZSTR_LEN(st->url);
+        } else {
+            zend_function *info_fn = (zend_function *)zend_hash_str_find_ptr(
+                CG(function_table), "curl_getinfo", sizeof("curl_getinfo") - 1);
+            zval *eff_const = zend_get_constant_str("CURLINFO_EFFECTIVE_URL",
+                                                    sizeof("CURLINFO_EFFECTIVE_URL") - 1);
+            if (info_fn != NULL && eff_const != NULL && Z_TYPE_P(eff_const) == IS_LONG) {
+                zval args[2];
+                ZVAL_COPY_VALUE(&args[0], ch_zv);
+                ZVAL_LONG(&args[1], Z_LVAL_P(eff_const));
+                zend_object *saved_ex = EG(exception);
+                EG(exception) = NULL;
+                const bool prev_probe = g_in_internal_probe;
+                g_in_internal_probe = true;
+                zend_call_known_function(info_fn, NULL, NULL, &info_url, 2, args, NULL);
+                g_in_internal_probe = prev_probe;
+                if (EG(exception) != NULL) {
+                    zend_clear_exception();
+                }
+                EG(exception) = saved_ex;
+                if (Z_TYPE(info_url) == IS_STRING && Z_STRLEN(info_url) > 0) {
+                    url_ptr = Z_STRVAL(info_url);
+                    url_len = Z_STRLEN(info_url);
+                }
+            }
+        }
+        allow_url = (url_ptr != NULL && url_len > 0) &&
+                    inspector_bridge_should_propagate_url(
+                        url_ptr, url_len, INSPECTOR_G(propagate_hosts));
+        if (Z_TYPE(info_url) != IS_UNDEF) {
+            zval_ptr_dtor(&info_url);
+        }
+    }
+
+    if (!can_propagate || !allow_url) {
+        if (st->injected) {
+            inspector_curl_restore_headers_now(ch_zv, st);
+        }
+        return 0;
+    }
+
+    const uint64_t child_id = inspector_bridge_allocate_child_span_id();
+    if (child_id == 0) {
+        if (st->injected) {
+            inspector_curl_restore_headers_now(ch_zv, st);
+        }
+        return 0;
+    }
+    char tp_buf[80];
+    const size_t tp_len =
+        inspector_bridge_format_child_traceparent(child_id, tp_buf, sizeof(tp_buf));
+    if (tp_len == 0) {
+        if (st->injected) {
+            inspector_curl_restore_headers_now(ch_zv, st);
+        }
+        return 0;
+    }
+
+    zval new_hdrs;
+    array_init_size(&new_hdrs, (uint32_t)(st->header_count + 1));
+    for (size_t i = 0; i < st->header_count; ++i) {
+        if (st->headers[i] != NULL) {
+            add_next_index_str(&new_hdrs, zend_string_copy(st->headers[i]));
+        }
+    }
+    char hdr_line[96];
+    const int hdr_n = snprintf(hdr_line, sizeof(hdr_line), "traceparent: %.*s", (int)tp_len, tp_buf);
+    if (hdr_n > 0 && (size_t)hdr_n < sizeof(hdr_line)) {
+        add_next_index_stringl(&new_hdrs, hdr_line, (size_t)hdr_n);
+    }
+
+    const bool ok = inspector_curl_call_setopt_headers(ch_zv, &new_hdrs);
+    zval_ptr_dtor(&new_hdrs);
+    if (!ok) {
+        return 0;
+    }
+
+    st->injected = true;
+    return child_id;
+}
+
 static void inspector_on_curl_exec_begin(zend_execute_data *ex)
 {
     if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
@@ -2967,6 +3409,8 @@ static void inspector_on_curl_exec_begin(zend_execute_data *ex)
         return;
     }
 
+    const uint64_t child_id = inspector_curl_prepare_for_transfer(ch_arg);
+
     const char *origin_file = NULL;
     size_t origin_file_len = 0;
     uint32_t origin_line = 0;
@@ -2977,6 +3421,7 @@ static void inspector_on_curl_exec_begin(zend_execute_data *ex)
 
     inspector_bridge_curl_exec_begin((uintptr_t)ex,
                                      0,
+                                     child_id,
                                      origin_file,
                                      origin_file_len,
                                      origin_line,
@@ -3010,6 +3455,16 @@ static void inspector_on_curl_exec_end(zend_execute_data *ex, zval *retval)
         zval errno_zv;
         inspector_probe_curl_handle(
             ch_arg, 0, initial_is_error, false, false, &res, &info_zv, &errno_zv);
+        /* Restore immediately ONLY on error-free transfers (curl_errno == 0 and no failure);
+         * on cURL errors, leave curl_setopt untouched so curl_errno/curl_error stay 100% intact
+         * and fall back to lazy restore on next transfer or curl_copy_handle. */
+        if (res.curl_errno == 0 && !initial_is_error && EG(exception) == NULL &&
+            g_curl_hdr_state_init) {
+            inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(Z_OBJ_P(ch_arg), false);
+            if (st != NULL && st->injected) {
+                inspector_curl_restore_headers_now(ch_arg, st);
+            }
+        }
         inspector_bridge_curl_exec_end((uintptr_t)ex, &res);
 
         zval_ptr_dtor(&info_zv);
@@ -3101,6 +3556,60 @@ static void inspector_on_curl_multi_exec_begin(zend_execute_data *ex)
 
     uint64_t mh_id = 0;
     if (inspector_extract_curl_multi_handle(ex, false, &mh_id)) {
+        /* Prepare traceparent propagation once per unstarted handle right before its
+         * first curl_multi_exec, so late CURLOPT_URL / CURLOPT_HTTPHEADER changes set
+         * after curl_multi_add_handle are observed accurately without re-allocating IDs
+         * on subsequent poll iterations. */
+        if (g_curl_hdr_state_init && g_multi_pending_init &&
+            zend_hash_num_elements(&g_multi_pending) > 0) {
+            typedef struct {
+                zend_ulong obj_key;
+                uint64_t multi_req_id;
+            } start_pair_t;
+            start_pair_t stack_pairs[32];
+            start_pair_t *pairs = stack_pairs;
+            size_t cap = 32;
+            size_t count = 0;
+
+            zend_ulong obj_key;
+            zval *val;
+            ZEND_HASH_FOREACH_NUM_KEY_VAL(&g_multi_pending, obj_key, val) {
+                if (Z_TYPE_P(val) != IS_LONG || Z_LVAL_P(val) <= 0) {
+                    continue;
+                }
+                const uint64_t id = (uint64_t)Z_LVAL_P(val);
+                if (inspector_bridge_curl_multi_pending_mh(id) != mh_id ||
+                    inspector_bridge_curl_multi_pending_started(id)) {
+                    continue;
+                }
+                if (count == cap) {
+                    const size_t new_cap = cap * 2;
+                    start_pair_t *next = (start_pair_t *)emalloc(new_cap * sizeof(start_pair_t));
+                    memcpy(next, pairs, count * sizeof(start_pair_t));
+                    if (pairs != stack_pairs) {
+                        efree(pairs);
+                    }
+                    pairs = next;
+                    cap = new_cap;
+                }
+                pairs[count].obj_key = obj_key;
+                pairs[count].multi_req_id = id;
+                ++count;
+            } ZEND_HASH_FOREACH_END();
+
+            for (size_t i = 0; i < count; ++i) {
+                zend_object *ch_obj = zend_weakref_key_to_object(pairs[i].obj_key);
+                GC_ADDREF(ch_obj);
+                zval ch_zv;
+                ZVAL_OBJ(&ch_zv, ch_obj);
+                const uint64_t child_id = inspector_curl_prepare_for_transfer(&ch_zv);
+                inspector_bridge_curl_multi_set_child_span_id(pairs[i].multi_req_id, child_id);
+                OBJ_RELEASE(ch_obj);
+            }
+            if (pairs != stack_pairs) {
+                efree(pairs);
+            }
+        }
         inspector_bridge_curl_multi_exec_begin(mh_id);
     }
 }
@@ -3195,6 +3704,14 @@ static void inspector_on_curl_multi_info_read_end(zend_execute_data *ex, zval *r
                                                     &res,
                                                     &info_zv,
                                                     &errno_zv);
+                        if (curl_result == 0 && res.curl_errno == 0 && !initial_error &&
+                            EG(exception) == NULL && g_curl_hdr_state_init) {
+                            inspector_curl_hdr_state_t *st =
+                                inspector_curl_hdr_state_get(ch_obj, false);
+                            if (st != NULL && st->injected) {
+                                inspector_curl_restore_headers_now(handle_zv, st);
+                            }
+                        }
                         inspector_bridge_curl_multi_finish(id, &res);
 
                         zval_ptr_dtor(&info_zv);
@@ -3252,6 +3769,14 @@ static void inspector_on_curl_multi_remove_end(zend_execute_data *ex, zval *retv
                         zval errno_zv;
                         inspector_probe_curl_handle(
                             ch_arg, 0, false, true, true, &res, &info_zv, &errno_zv);
+                        if (res.curl_errno == 0 && !res.is_error && EG(exception) == NULL &&
+                            g_curl_hdr_state_init) {
+                            inspector_curl_hdr_state_t *st =
+                                inspector_curl_hdr_state_get(ch_obj, false);
+                            if (st != NULL && st->injected) {
+                                inspector_curl_restore_headers_now(ch_arg, st);
+                            }
+                        }
                         inspector_bridge_curl_multi_finish(id, &res);
                         zval_ptr_dtor(&info_zv);
                         zval_ptr_dtor(&errno_zv);
@@ -3338,6 +3863,13 @@ static void inspector_on_curl_multi_close_begin(zend_execute_data *ex)
             zval errno_zv;
             inspector_probe_curl_handle(
                 &ch_zv, 0, false, true, true, &res, &info_zv, &errno_zv);
+            if (res.curl_errno == 0 && !res.is_error && EG(exception) == NULL &&
+                g_curl_hdr_state_init) {
+                inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, false);
+                if (st != NULL && st->injected) {
+                    inspector_curl_restore_headers_now(&ch_zv, st);
+                }
+            }
             inspector_bridge_curl_multi_finish(pairs[i].multi_req_id, &res);
 
             zval_ptr_dtor(&info_zv);
@@ -3379,6 +3911,14 @@ static void inspector_load_curl_opt_consts(void)
     if ((c = zend_get_constant_str("CURLOPT_XFERINFOFUNCTION", sizeof("CURLOPT_XFERINFOFUNCTION") - 1)) != NULL &&
         Z_TYPE_P(c) == IS_LONG) {
         g_opt_xferinfofunction = Z_LVAL_P(c);
+    }
+    if ((c = zend_get_constant_str("CURLOPT_HTTPHEADER", sizeof("CURLOPT_HTTPHEADER") - 1)) != NULL &&
+        Z_TYPE_P(c) == IS_LONG) {
+        g_opt_httpheader = Z_LVAL_P(c);
+    }
+    if ((c = zend_get_constant_str("CURLOPT_URL", sizeof("CURLOPT_URL") - 1)) != NULL &&
+        Z_TYPE_P(c) == IS_LONG) {
+        g_opt_url = Z_LVAL_P(c);
     }
     g_curl_opt_consts_loaded = true;
 }
@@ -3467,16 +4007,28 @@ static void inspector_on_curl_setopt_end(zend_execute_data *ex, zval *retval)
     if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
         return;
     }
-    if (EG(exception) == NULL && retval != NULL && ZEND_CALL_NUM_ARGS(ex) >= 3) {
-        zval *rv = retval;
-        ZVAL_DEREF(rv);
-        if (Z_TYPE_P(rv) == IS_TRUE) {
-            zval *opt_zv = ZEND_CALL_ARG(ex, 2);
-            zval *val_zv = ZEND_CALL_ARG(ex, 3);
-            if (opt_zv != NULL && val_zv != NULL) {
-                ZVAL_DEREF(opt_zv);
-                if (Z_TYPE_P(opt_zv) == IS_LONG && inspector_is_curl_callback_opt(Z_LVAL_P(opt_zv))) {
-                    inspector_register_vendor_curl_cb_from_zval(val_zv);
+    if (ZEND_CALL_NUM_ARGS(ex) >= 3) {
+        bool ok = (EG(exception) == NULL && retval != NULL);
+        if (ok) {
+            zval *rv = retval;
+            ZVAL_DEREF(rv);
+            ok = (Z_TYPE_P(rv) == IS_TRUE);
+        }
+        zval *opt_zv = ZEND_CALL_ARG(ex, 2);
+        zval *val_zv = ZEND_CALL_ARG(ex, 3);
+        if (opt_zv != NULL) {
+            ZVAL_DEREF(opt_zv);
+            if (Z_TYPE_P(opt_zv) == IS_LONG) {
+                zval *ch_arg = NULL;
+                zend_object *ch_obj =
+                    inspector_extract_curl_handle(ex, &ch_arg, NULL) ? Z_OBJ_P(ch_arg) : NULL;
+                if (ok && val_zv != NULL) {
+                    if (inspector_is_curl_callback_opt(Z_LVAL_P(opt_zv))) {
+                        inspector_register_vendor_curl_cb_from_zval(val_zv);
+                    }
+                    if (ch_obj != NULL) {
+                        inspector_curl_hdr_record_opt(ch_obj, Z_LVAL_P(opt_zv), val_zv);
+                    }
                 }
             }
         }
@@ -3484,6 +4036,96 @@ static void inspector_on_curl_setopt_end(zend_execute_data *ex, zval *retval)
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_end(ex, retval);
     }
+}
+
+static bool inspector_zval_has_reference(zval *zv)
+{
+    if (zv == NULL) {
+        return false;
+    }
+    if (Z_TYPE_P(zv) == IS_REFERENCE) {
+        return true;
+    }
+    if (Z_TYPE_P(zv) == IS_ARRAY) {
+        zval *el;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(zv), el) {
+            if (Z_TYPE_P(el) == IS_REFERENCE) {
+                return true;
+            }
+        } ZEND_HASH_FOREACH_END();
+    }
+    return false;
+}
+
+static bool inspector_zval_has_object(zval *zv)
+{
+    if (zv == NULL) {
+        return false;
+    }
+    zval *v = zv;
+    ZVAL_DEREF(v);
+    if (Z_TYPE_P(v) == IS_OBJECT) {
+        return true;
+    }
+    if (Z_TYPE_P(v) == IS_ARRAY) {
+        zval *el;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(v), el) {
+            zval *ev = el;
+            ZVAL_DEREF(ev);
+            if (Z_TYPE_P(ev) == IS_OBJECT) {
+                return true;
+            }
+        } ZEND_HASH_FOREACH_END();
+    }
+    return false;
+}
+
+static bool inspector_hdr_val_matches_snap(zval *val,
+                                           zend_string *const *snap,
+                                           size_t snap_count)
+{
+    if (val == NULL) {
+        return snap_count == 0;
+    }
+    zval *v = val;
+    ZVAL_DEREF(v);
+    if (Z_TYPE_P(v) == IS_NULL) {
+        return snap_count == 0;
+    }
+    if (Z_TYPE_P(v) != IS_ARRAY) {
+        return false;
+    }
+    if (zend_hash_num_elements(Z_ARRVAL_P(v)) != snap_count) {
+        return false;
+    }
+    size_t idx = 0;
+    zval *item;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(v), item) {
+        zval *iv = item;
+        ZVAL_DEREF(iv);
+        zend_string *cur = NULL;
+        bool need_release = false;
+        if (Z_TYPE_P(iv) == IS_STRING) {
+            cur = Z_STR_P(iv);
+        } else if (Z_TYPE_P(iv) == IS_LONG || Z_TYPE_P(iv) == IS_DOUBLE ||
+                   Z_TYPE_P(iv) == IS_TRUE || Z_TYPE_P(iv) == IS_FALSE ||
+                   Z_TYPE_P(iv) == IS_NULL) {
+            cur = zval_get_string(iv);
+            need_release = true;
+        } else {
+            return false;
+        }
+        const bool same =
+            (snap[idx] != NULL && cur != NULL && zend_string_equals(snap[idx], cur));
+        if (need_release && cur != NULL) {
+            zend_string_release(cur);
+        }
+        if (!same) {
+            return false;
+        }
+        ++idx;
+    } ZEND_HASH_FOREACH_END();
+    return true;
 }
 
 static void inspector_on_curl_setopt_array_begin(zend_execute_data *ex)
@@ -3494,6 +4136,235 @@ static void inspector_on_curl_setopt_array_begin(zend_execute_data *ex)
     if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
         inspector_deep_fcall_begin(ex);
     }
+    if (!g_curl_hdr_state_init || ZEND_CALL_NUM_ARGS(ex) < 2) {
+        return;
+    }
+    zval *opts_zv = ZEND_CALL_ARG(ex, 2);
+    if (opts_zv == NULL) {
+        return;
+    }
+    ZVAL_DEREF(opts_zv);
+    if (Z_TYPE_P(opts_zv) != IS_ARRAY) {
+        return;
+    }
+    HashTable *ht = Z_ARRVAL_P(opts_zv);
+    if (zend_hash_num_elements(ht) <= 1) {
+        return;
+    }
+    inspector_load_curl_opt_consts();
+    zval *hdr_val = (g_opt_httpheader >= 0) ? zend_hash_index_find(ht, (zend_ulong)g_opt_httpheader) : NULL;
+    zval *url_val = (g_opt_url >= 0) ? zend_hash_index_find(ht, (zend_ulong)g_opt_url) : NULL;
+    const bool has_hdr_ref = inspector_zval_has_reference(hdr_val);
+    const bool has_url_ref = inspector_zval_has_reference(url_val);
+    if (!has_hdr_ref && !has_url_ref) {
+        return;
+    }
+
+    if (g_setopt_arr_snaps_count == g_setopt_arr_snaps_cap) {
+        const size_t new_cap = (g_setopt_arr_snaps_cap == 0) ? 4 : g_setopt_arr_snaps_cap * 2;
+        g_setopt_arr_snaps = (inspector_setopt_arr_snap_t *)erealloc(
+            g_setopt_arr_snaps, new_cap * sizeof(inspector_setopt_arr_snap_t));
+        g_setopt_arr_snaps_cap = new_cap;
+    }
+    inspector_setopt_arr_snap_t *snap = &g_setopt_arr_snaps[g_setopt_arr_snaps_count++];
+    memset(snap, 0, sizeof(*snap));
+    snap->frame_ptr = (uintptr_t)ex;
+    snap->has_hdr_ref = has_hdr_ref;
+    snap->has_url_ref = has_url_ref;
+
+    zend_ulong opt_key;
+    zend_string *str_key;
+    zval *val;
+    ZEND_HASH_FOREACH_KEY_VAL(ht, opt_key, str_key, val) {
+        if (str_key == NULL && inspector_zval_has_object(val)) {
+            if ((zend_long)opt_key != g_opt_httpheader) {
+                snap->hdr_other_has_object = true;
+            }
+            if ((zend_long)opt_key != g_opt_url) {
+                snap->url_other_has_object = true;
+            }
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    if (has_hdr_ref && !snap->hdr_other_has_object) {
+        zval *hv = hdr_val;
+        ZVAL_DEREF(hv);
+        if (Z_TYPE_P(hv) == IS_ARRAY) {
+            const uint32_t n = zend_hash_num_elements(Z_ARRVAL_P(hv));
+            if (n > 0) {
+                zend_string **buf = (zend_string **)ecalloc(n, sizeof(zend_string *));
+                size_t cnt = 0;
+                zval *item;
+                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(hv), item) {
+                    zval *iv = item;
+                    ZVAL_DEREF(iv);
+                    if (Z_TYPE_P(iv) == IS_STRING) {
+                        buf[cnt++] = zend_string_init(Z_STRVAL_P(iv), Z_STRLEN_P(iv), 0);
+                    } else if (Z_TYPE_P(iv) == IS_LONG || Z_TYPE_P(iv) == IS_DOUBLE ||
+                               Z_TYPE_P(iv) == IS_TRUE || Z_TYPE_P(iv) == IS_FALSE ||
+                               Z_TYPE_P(iv) == IS_NULL) {
+                        buf[cnt++] = zval_get_string(iv);
+                    } else {
+                        snap->hdr_snap_unknown = true;
+                        break;
+                    }
+                } ZEND_HASH_FOREACH_END();
+                if (snap->hdr_snap_unknown) {
+                    for (size_t i = 0; i < cnt; ++i) {
+                        zend_string_release(buf[i]);
+                    }
+                    efree(buf);
+                } else {
+                    snap->hdr_snap = buf;
+                    snap->hdr_snap_count = cnt;
+                }
+            }
+        } else if (Z_TYPE_P(hv) != IS_NULL) {
+            snap->hdr_snap_unknown = true;
+        }
+    }
+
+    if (has_url_ref && !snap->url_other_has_object) {
+        zval *uv = url_val;
+        ZVAL_DEREF(uv);
+        if (Z_TYPE_P(uv) == IS_STRING) {
+            snap->url_snap = zend_string_init(Z_STRVAL_P(uv), Z_STRLEN_P(uv), 0);
+        } else if (Z_TYPE_P(uv) != IS_NULL) {
+            snap->url_snap_unknown = true;
+        }
+    }
+}
+
+static void inspector_curl_setopt_array_wrapper(INTERNAL_FUNCTION_PARAMETERS)
+{
+    if (UNEXPECTED(g_orig_curl_setopt_array == NULL)) {
+        RETURN_FALSE;
+    }
+    if (!g_req_active || g_in_internal_probe || !g_curl_hdr_state_init || ZEND_NUM_ARGS() != 2) {
+        g_orig_curl_setopt_array(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
+    zval *ch_zv = ZEND_CALL_ARG(execute_data, 1);
+    zval *opts_zv = ZEND_CALL_ARG(execute_data, 2);
+    if (ch_zv == NULL || opts_zv == NULL) {
+        g_orig_curl_setopt_array(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+    zval *ch_d = ch_zv;
+    ZVAL_DEREF(ch_d);
+    zval *opts_d = opts_zv;
+    ZVAL_DEREF(opts_d);
+    if (Z_TYPE_P(ch_d) != IS_OBJECT || Z_OBJCE_P(ch_d) == NULL ||
+        Z_OBJCE_P(ch_d)->name == NULL ||
+        !zend_string_equals_literal_ci(Z_OBJCE_P(ch_d)->name, "CurlHandle") ||
+        Z_TYPE_P(opts_d) != IS_ARRAY ||
+        zend_hash_num_elements(Z_ARRVAL_P(opts_d)) <= 1) {
+        g_orig_curl_setopt_array(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
+    zend_object *ch_obj = Z_OBJ_P(ch_d);
+    inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(ch_obj, false);
+    if (st == NULL || !st->injected) {
+        g_orig_curl_setopt_array(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
+    inspector_load_curl_opt_consts();
+    HashTable *ht = Z_ARRVAL_P(opts_d);
+    const bool touches_tracked =
+        (g_opt_httpheader >= 0 && zend_hash_index_exists(ht, (zend_ulong)g_opt_httpheader)) ||
+        (g_opt_url >= 0 && zend_hash_index_exists(ht, (zend_ulong)g_opt_url));
+    if (!touches_tracked) {
+        g_orig_curl_setopt_array(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
+    /* Handle has a pending lazily-restored traceparent from a prior failed transfer and
+     * $options touches CURLOPT_HTTPHEADER/CURLOPT_URL alongside other options. Execute
+     * entry-by-entry via the original handler so we observe the exact point of any error
+     * without disturbing curl_errno/curl_error, exception semantics, or user headers. */
+    if (g_wrapped_setopt_arr_count == g_wrapped_setopt_arr_cap) {
+        const size_t new_cap = (g_wrapped_setopt_arr_cap == 0) ? 4 : g_wrapped_setopt_arr_cap * 2;
+        g_wrapped_setopt_arr_ex = (uintptr_t *)erealloc(
+            g_wrapped_setopt_arr_ex, new_cap * sizeof(uintptr_t));
+        g_wrapped_setopt_arr_cap = new_cap;
+    }
+    g_wrapped_setopt_arr_ex[g_wrapped_setopt_arr_count++] = (uintptr_t)execute_data;
+
+    zval opts_hold;
+    ZVAL_COPY(&opts_hold, opts_d);
+    zval saved_arg2 = *ZEND_CALL_ARG(execute_data, 2);
+
+    RETVAL_TRUE;
+    zend_ulong opt_key;
+    zend_string *str_key;
+    zval *val;
+    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL(opts_hold), opt_key, str_key, val) {
+        if (Z_TYPE_P(val) == IS_INDIRECT) {
+            val = Z_INDIRECT_P(val);
+        }
+        zval single_arr;
+        array_init_size(&single_arr, 1);
+        zval elem;
+        ZVAL_COPY(&elem, val);
+        if (str_key != NULL) {
+            zend_hash_update(Z_ARRVAL(single_arr), str_key, &elem);
+        } else {
+            zend_hash_index_update(Z_ARRVAL(single_arr), opt_key, &elem);
+        }
+
+        zval_ptr_dtor(return_value);
+        ZVAL_UNDEF(return_value);
+
+        *ZEND_CALL_ARG(execute_data, 2) = single_arr;
+        g_orig_curl_setopt_array(execute_data, return_value);
+        *ZEND_CALL_ARG(execute_data, 2) = saved_arg2;
+        zval_ptr_dtor(&single_arr);
+
+        const bool step_ok = (EG(exception) == NULL && Z_TYPE_P(return_value) == IS_TRUE);
+        if (!step_ok) {
+            break;
+        }
+        if (str_key == NULL) {
+            const zend_long opt = (zend_long)opt_key;
+            if (inspector_is_curl_callback_opt(opt)) {
+                inspector_register_vendor_curl_cb_from_zval(val);
+            }
+            inspector_curl_hdr_record_opt(ch_obj, opt, val);
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    zval_ptr_dtor(&opts_hold);
+}
+
+static void inspector_install_curl_setopt_array_wrapper(void)
+{
+    if (g_orig_curl_setopt_array != NULL || CG(function_table) == NULL) {
+        return;
+    }
+    zend_function *fn = (zend_function *)zend_hash_str_find_ptr(
+        CG(function_table), "curl_setopt_array", sizeof("curl_setopt_array") - 1);
+    if (fn != NULL && fn->type == ZEND_INTERNAL_FUNCTION &&
+        fn->internal_function.handler != NULL &&
+        fn->internal_function.handler != inspector_curl_setopt_array_wrapper) {
+        g_orig_curl_setopt_array = fn->internal_function.handler;
+        g_curl_setopt_array_fn = fn;
+        fn->internal_function.handler = inspector_curl_setopt_array_wrapper;
+    }
+}
+
+static void inspector_uninstall_curl_setopt_array_wrapper(void)
+{
+    if (g_curl_setopt_array_fn != NULL && g_orig_curl_setopt_array != NULL) {
+        if (g_curl_setopt_array_fn->internal_function.handler ==
+            inspector_curl_setopt_array_wrapper) {
+            g_curl_setopt_array_fn->internal_function.handler = g_orig_curl_setopt_array;
+        }
+    }
+    g_curl_setopt_array_fn = NULL;
+    g_orig_curl_setopt_array = NULL;
 }
 
 static void inspector_on_curl_setopt_array_end(zend_execute_data *ex, zval *retval)
@@ -3501,22 +4372,252 @@ static void inspector_on_curl_setopt_array_end(zend_execute_data *ex, zval *retv
     if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
         return;
     }
-    if (EG(exception) == NULL && retval != NULL && ZEND_CALL_NUM_ARGS(ex) >= 2) {
+
+    bool was_wrapped = false;
+    for (size_t i = g_wrapped_setopt_arr_count; i > 0; --i) {
+        if (g_wrapped_setopt_arr_ex[i - 1] == (uintptr_t)ex) {
+            if (i < g_wrapped_setopt_arr_count) {
+                memmove(&g_wrapped_setopt_arr_ex[i - 1],
+                        &g_wrapped_setopt_arr_ex[i],
+                        (g_wrapped_setopt_arr_count - i) * sizeof(uintptr_t));
+            }
+            --g_wrapped_setopt_arr_count;
+            was_wrapped = true;
+            break;
+        }
+    }
+
+    bool have_snap = false;
+    inspector_setopt_arr_snap_t snap;
+    memset(&snap, 0, sizeof(snap));
+    for (size_t i = g_setopt_arr_snaps_count; i > 0; --i) {
+        if (g_setopt_arr_snaps[i - 1].frame_ptr == (uintptr_t)ex) {
+            snap = g_setopt_arr_snaps[i - 1];
+            if (i < g_setopt_arr_snaps_count) {
+                memmove(&g_setopt_arr_snaps[i - 1],
+                        &g_setopt_arr_snaps[i],
+                        (g_setopt_arr_snaps_count - i) * sizeof(inspector_setopt_arr_snap_t));
+            }
+            --g_setopt_arr_snaps_count;
+            have_snap = true;
+            break;
+        }
+    }
+
+    if (!was_wrapped && ZEND_CALL_NUM_ARGS(ex) >= 2) {
+        bool ok = (EG(exception) == NULL && retval != NULL);
+        if (ok) {
+            zval *rv = retval;
+            ZVAL_DEREF(rv);
+            ok = (Z_TYPE_P(rv) == IS_TRUE);
+        }
+        zval *opts_zv = ZEND_CALL_ARG(ex, 2);
+        zval *ch_arg = NULL;
+        zend_object *ch_obj =
+            inspector_extract_curl_handle(ex, &ch_arg, NULL) ? Z_OBJ_P(ch_arg) : NULL;
+        if (opts_zv != NULL) {
+            ZVAL_DEREF(opts_zv);
+            if (Z_TYPE_P(opts_zv) == IS_ARRAY) {
+                inspector_load_curl_opt_consts();
+                HashTable *ht = Z_ARRVAL_P(opts_zv);
+                const uint32_t total_entries = zend_hash_num_elements(ht);
+                uint32_t entry_idx = 0;
+                zend_ulong opt_key;
+                zend_string *str_key;
+                zval *val;
+                ZEND_HASH_FOREACH_KEY_VAL(ht, opt_key, str_key, val) {
+                    if (str_key == NULL) {
+                        const zend_long opt = (zend_long)opt_key;
+                        if (ok) {
+                            if (inspector_is_curl_callback_opt(opt)) {
+                                inspector_register_vendor_curl_cb_from_zval(val);
+                            }
+                            if (ch_obj != NULL) {
+                                bool force_unknown = false;
+                                if (have_snap && g_opt_httpheader >= 0 &&
+                                    opt == g_opt_httpheader && snap.has_hdr_ref) {
+                                    if (snap.hdr_other_has_object || snap.hdr_snap_unknown ||
+                                        !inspector_hdr_val_matches_snap(
+                                            val, snap.hdr_snap, snap.hdr_snap_count)) {
+                                        force_unknown = true;
+                                    }
+                                } else if (have_snap && g_opt_url >= 0 &&
+                                           opt == g_opt_url && snap.has_url_ref) {
+                                    if (snap.url_other_has_object || snap.url_snap_unknown) {
+                                        force_unknown = true;
+                                    } else {
+                                        zval *uv = val;
+                                        ZVAL_DEREF(uv);
+                                        if (snap.url_snap == NULL) {
+                                            force_unknown = (Z_TYPE_P(uv) != IS_NULL);
+                                        } else {
+                                            force_unknown =
+                                                (Z_TYPE_P(uv) != IS_STRING ||
+                                                 !zend_string_equals(snap.url_snap, Z_STR_P(uv)));
+                                        }
+                                    }
+                                }
+                                if (force_unknown) {
+                                    inspector_curl_hdr_mark_opt_unknown(ch_obj, opt);
+                                } else {
+                                    inspector_curl_hdr_record_opt(ch_obj, opt, val);
+                                }
+                            }
+                        } else if (ch_obj != NULL) {
+                            /* On failed curl_setopt_array:
+                             * - If an entry is the LAST element in $opts, PHP could not have
+                             *   applied it (otherwise curl_setopt_array would have succeeded).
+                             * - For CURLOPT_HTTPHEADER, a non-array value can never be applied.
+                             * Keep existing tracked state intact in both cases so any previously
+                             * injected traceparent is never orphaned. */
+                            const bool has_later = (entry_idx + 1 < total_entries);
+                            if (has_later) {
+                                if (g_opt_httpheader >= 0 && opt == g_opt_httpheader) {
+                                    zval *hv = val;
+                                    ZVAL_DEREF(hv);
+                                    if (Z_TYPE_P(hv) == IS_ARRAY) {
+                                        inspector_curl_hdr_mark_opt_unknown(ch_obj, opt);
+                                    }
+                                } else if (g_opt_url >= 0 && opt == g_opt_url) {
+                                    inspector_curl_hdr_mark_opt_unknown(ch_obj, opt);
+                                }
+                            }
+                        }
+                    }
+                    ++entry_idx;
+                } ZEND_HASH_FOREACH_END();
+            }
+        }
+    }
+
+    if (have_snap) {
+        inspector_setopt_arr_snap_free(&snap);
+    }
+
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_curl_init_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_curl_init_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (EG(exception) == NULL && retval != NULL && ZEND_CALL_NUM_ARGS(ex) >= 1 && g_curl_hdr_state_init) {
         zval *rv = retval;
         ZVAL_DEREF(rv);
-        if (Z_TYPE_P(rv) == IS_TRUE) {
-            zval *opts_zv = ZEND_CALL_ARG(ex, 2);
-            if (opts_zv != NULL) {
-                ZVAL_DEREF(opts_zv);
-                if (Z_TYPE_P(opts_zv) == IS_ARRAY) {
-                    zend_ulong opt_key;
-                    zend_string *str_key;
-                    zval *val;
-                    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(opts_zv), opt_key, str_key, val) {
-                        if (str_key == NULL && inspector_is_curl_callback_opt((zend_long)opt_key)) {
-                            inspector_register_vendor_curl_cb_from_zval(val);
+        if (Z_TYPE_P(rv) == IS_OBJECT && Z_OBJCE_P(rv) != NULL &&
+            Z_OBJCE_P(rv)->name != NULL &&
+            zend_string_equals_literal_ci(Z_OBJCE_P(rv)->name, "CurlHandle")) {
+            zval *url_zv = ZEND_CALL_ARG(ex, 1);
+            if (url_zv != NULL) {
+                ZVAL_DEREF(url_zv);
+                inspector_curl_hdr_state_t *st = inspector_curl_hdr_state_get(Z_OBJ_P(rv), true);
+                if (st != NULL) {
+                    if (st->url != NULL) {
+                        zend_string_release(st->url);
+                        st->url = NULL;
+                    }
+                    if (Z_TYPE_P(url_zv) == IS_STRING && Z_STRLEN_P(url_zv) > 0) {
+                        st->url = zend_string_init(Z_STRVAL_P(url_zv), Z_STRLEN_P(url_zv), 0);
+                        st->url_unknown = false;
+                    } else if (Z_TYPE_P(url_zv) != IS_NULL && Z_TYPE_P(url_zv) != IS_STRING) {
+                        st->url_unknown = true;
+                    }
+                }
+            }
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_curl_reset_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_curl_reset_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (EG(exception) == NULL && g_curl_hdr_state_init) {
+        zval *ch_arg = NULL;
+        if (inspector_extract_curl_handle(ex, &ch_arg, NULL)) {
+            zend_weakrefs_hash_del(&g_curl_hdr_state, Z_OBJ_P(ch_arg));
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_curl_copy_handle_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_curl_copy_handle_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
+        return;
+    }
+    if (EG(exception) == NULL && retval != NULL && g_curl_hdr_state_init) {
+        zval *src_arg = NULL;
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (inspector_extract_curl_handle(ex, &src_arg, NULL) &&
+            Z_TYPE_P(rv) == IS_OBJECT && Z_OBJCE_P(rv) != NULL &&
+            Z_OBJCE_P(rv)->name != NULL &&
+            zend_string_equals_literal_ci(Z_OBJCE_P(rv)->name, "CurlHandle")) {
+            inspector_curl_hdr_state_t *src = inspector_curl_hdr_state_get(Z_OBJ_P(src_arg), false);
+            if (src != NULL) {
+                inspector_curl_hdr_state_t *dst = inspector_curl_hdr_state_get(Z_OBJ_P(rv), true);
+                if (dst != NULL) {
+                    inspector_curl_hdr_free_strings(dst);
+                    if (src->header_count > 0 && src->headers != NULL) {
+                        dst->headers = (zend_string **)ecalloc(src->header_count, sizeof(zend_string *));
+                        for (size_t i = 0; i < src->header_count; ++i) {
+                            if (src->headers[i] != NULL) {
+                                dst->headers[i] = zend_string_copy(src->headers[i]);
+                            }
                         }
-                    } ZEND_HASH_FOREACH_END();
+                        dst->header_count = src->header_count;
+                    }
+                    if (src->url != NULL) {
+                        dst->url = zend_string_copy(src->url);
+                    }
+                    dst->headers_unknown = src->headers_unknown;
+                    dst->url_unknown = src->url_unknown;
+                    dst->injected = src->injected;
+                    /* Restore the NEW copy immediately (never src!) so src's curl_errno stays
+                     * intact while the copy never inherits our injected traceparent header. */
+                    if (dst->injected) {
+                        inspector_curl_restore_headers_now(rv, dst);
+                    }
                 }
             }
         }
@@ -5568,6 +6669,21 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
             handlers.end = inspector_on_curl_setopt_array_end;
             return handlers;
         }
+        if (zend_string_equals_literal_ci(func->common.function_name, "curl_init")) {
+            handlers.begin = inspector_on_curl_init_begin;
+            handlers.end = inspector_on_curl_init_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "curl_reset")) {
+            handlers.begin = inspector_on_curl_reset_begin;
+            handlers.end = inspector_on_curl_reset_end;
+            return handlers;
+        }
+        if (zend_string_equals_literal_ci(func->common.function_name, "curl_copy_handle")) {
+            handlers.begin = inspector_on_curl_copy_handle_begin;
+            handlers.end = inspector_on_curl_copy_handle_end;
+            return handlers;
+        }
     }
 
     if (mode == INSPECTOR_MODE_ALWAYS_ON) {
@@ -5700,12 +6816,22 @@ PHP_INI_BEGIN()
         OnUpdateBool, trigger_on_error, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_BOOLEAN("inspector.trigger_on_n_plus_one", "0", PHP_INI_SYSTEM | PHP_INI_PERDIR,
         OnUpdateBool, trigger_on_n_plus_one, zend_inspector_globals, inspector_globals)
+    STD_PHP_INI_BOOLEAN("inspector.trigger_on_traceparent", "0", PHP_INI_SYSTEM | PHP_INI_PERDIR,
+        OnUpdateBool, trigger_on_traceparent, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.sample_rate", "", PHP_INI_SYSTEM | PHP_INI_PERDIR,
         OnUpdateSampleRate, sample_rate, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.include_uris", "", PHP_INI_SYSTEM | PHP_INI_PERDIR,
         OnUpdateString, include_uris, zend_inspector_globals, inspector_globals)
     STD_PHP_INI_ENTRY("inspector.exclude_uris", "", PHP_INI_SYSTEM | PHP_INI_PERDIR,
         OnUpdateString, exclude_uris, zend_inspector_globals, inspector_globals)
+    STD_PHP_INI_BOOLEAN("inspector.distributed_tracing", "1", PHP_INI_SYSTEM | PHP_INI_PERDIR,
+        OnUpdateBool, distributed_tracing, zend_inspector_globals, inspector_globals)
+    STD_PHP_INI_ENTRY("inspector.service_name", "", PHP_INI_SYSTEM | PHP_INI_PERDIR,
+        OnUpdateString, service_name, zend_inspector_globals, inspector_globals)
+    STD_PHP_INI_BOOLEAN("inspector.propagate_traceparent", "0", PHP_INI_SYSTEM | PHP_INI_PERDIR,
+        OnUpdateBool, propagate_traceparent, zend_inspector_globals, inspector_globals)
+    STD_PHP_INI_ENTRY("inspector.propagate_hosts", "", PHP_INI_SYSTEM | PHP_INI_PERDIR,
+        OnUpdateString, propagate_hosts, zend_inspector_globals, inspector_globals)
 PHP_INI_END()
 
 static PHP_GINIT_FUNCTION(inspector)
@@ -5729,15 +6855,43 @@ static PHP_GINIT_FUNCTION(inspector)
     inspector_globals->trigger_memory_mb = 0;
     inspector_globals->trigger_on_error = false;
     inspector_globals->trigger_on_n_plus_one = false;
+    inspector_globals->trigger_on_traceparent = false;
     inspector_globals->sample_rate = NULL;
     inspector_globals->include_uris = NULL;
     inspector_globals->exclude_uris = NULL;
+    inspector_globals->distributed_tracing = true;
+    inspector_globals->service_name = NULL;
+    inspector_globals->propagate_traceparent = false;
+    inspector_globals->propagate_hosts = NULL;
 }
 
 PHP_FUNCTION(inspector_trigger)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_BOOL(inspector_bridge_trigger_manual());
+}
+
+PHP_FUNCTION(inspector_traceparent)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+    inspector_trace_context_view_t tc;
+    inspector_bridge_get_trace_context(&tc);
+    RETURN_STRING(tc.traceparent);
+}
+
+PHP_FUNCTION(inspector_trace_context)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+    inspector_trace_context_view_t tc;
+    inspector_bridge_get_trace_context(&tc);
+
+    array_init_size(return_value, 6);
+    add_assoc_string(return_value, "trace_id", tc.trace_id);
+    add_assoc_string(return_value, "span_id", tc.span_id);
+    add_assoc_string(return_value, "parent_span_id", tc.parent_span_id);
+    add_assoc_long(return_value, "trace_flags", (zend_long)tc.trace_flags);
+    add_assoc_string(return_value, "traceparent", tc.traceparent);
+    add_assoc_string(return_value, "service_name", tc.service_name);
 }
 
 PHP_FUNCTION(inspector_status)
@@ -5782,7 +6936,18 @@ PHP_FUNCTION(inspector_status)
         if ((stats.trigger_reasons & INSPECTOR_TRIGGER_REASON_SAMPLED) != 0) {
             add_next_index_string(&reasons, "sampled");
         }
+        if ((stats.trigger_reasons & INSPECTOR_TRIGGER_REASON_PROPAGATED) != 0) {
+            add_next_index_string(&reasons, "propagated");
+        }
         add_assoc_zval(return_value, "trigger_reasons", &reasons);
+    }
+    {
+        inspector_trace_context_view_t tc;
+        inspector_bridge_get_trace_context(&tc);
+        add_assoc_string(return_value, "trace_id", tc.trace_id);
+        add_assoc_string(return_value, "span_id", tc.span_id);
+        add_assoc_string(return_value, "parent_span_id", tc.parent_span_id);
+        add_assoc_string(return_value, "service_name", tc.service_name);
     }
     add_assoc_string(return_value, "socket", INSPECTOR_G(socket) ? INSPECTOR_G(socket) : "");
     add_assoc_string(return_value, "trace_dir", INSPECTOR_G(trace_dir) ? INSPECTOR_G(trace_dir) : "");
@@ -5915,6 +7080,12 @@ PHP_FUNCTION(inspector_http_requests)
         add_assoc_bool(&item, "handle_reused", (h.flags & 2U) != 0);
         add_assoc_bool(&item, "connection_reused", (h.flags & 4U) != 0);
         add_assoc_bool(&item, "async", (h.flags & 8U) != 0);
+        {
+            char csid_buf[17];
+            const size_t csid_len =
+                inspector_bridge_format_span_id(h.child_span_id, csid_buf, sizeof(csid_buf));
+            add_assoc_stringl(&item, "child_span_id", csid_buf, csid_len);
+        }
         add_next_index_zval(return_value, &item);
     }
 }
@@ -6110,6 +7281,7 @@ PHP_MINIT_FUNCTION(inspector)
             g_orig_error_cb = zend_error_cb;
             zend_error_cb = inspector_error_cb;
             g_error_cb_installed = true;
+            inspector_install_curl_setopt_array_wrapper();
         }
         g_observer_registered = true;
     }
@@ -6119,6 +7291,7 @@ PHP_MINIT_FUNCTION(inspector)
 
 PHP_MSHUTDOWN_FUNCTION(inspector)
 {
+    inspector_uninstall_curl_setopt_array_wrapper();
     if (g_error_cb_installed) {
         if (zend_error_cb == inspector_error_cb) {
             zend_error_cb = g_orig_error_cb;
@@ -6183,6 +7356,9 @@ PHP_RINIT_FUNCTION(inspector)
     g_fatal_cand_count = 0;
     g_formatted_exception_idx = -1;
     inspector_clear_seen_curl_handles();
+    inspector_clear_setopt_arr_snaps();
+    inspector_clear_wrapped_setopt_arr_ex();
+    inspector_clear_curl_hdr_state();
     inspector_clear_multi_pending();
     inspector_clear_multi_handles();
     inspector_clear_vendor_curl_cbs();
@@ -6213,6 +7389,7 @@ PHP_RINIT_FUNCTION(inspector)
         (INSPECTOR_G(trigger_memory_mb) > 0) ? (uint64_t)INSPECTOR_G(trigger_memory_mb) : 0;
     tcfg.on_error = INSPECTOR_G(trigger_on_error);
     tcfg.on_n_plus_one = INSPECTOR_G(trigger_on_n_plus_one);
+    tcfg.on_traceparent = INSPECTOR_G(trigger_on_traceparent);
     tcfg.sample_rate = INSPECTOR_G(sample_rate);
     tcfg.include_uris = INSPECTOR_G(include_uris);
     tcfg.exclude_uris = INSPECTOR_G(exclude_uris);
@@ -6225,6 +7402,11 @@ PHP_RINIT_FUNCTION(inspector)
     char hdr_buf[512];
     const char *hdr_val = "";
     size_t hdr_val_len = 0;
+
+    char *env_tp = NULL;
+    char tp_buf[256];
+    const char *tp_val = "";
+    size_t tp_val_len = 0;
 
     char qry_buf[512];
     const char *qry_val = "";
@@ -6248,6 +7430,14 @@ PHP_RINIT_FUNCTION(inspector)
             req_uri_len = strlen(req_uri);
         }
 
+        const bool is_cli_server =
+            (sapi_module.register_server_variables != NULL &&
+             sapi_module.name != NULL &&
+             strcmp(sapi_module.name, "cli-server") == 0);
+        zval tmp_srv;
+        bool tmp_srv_loaded = false;
+        ZVAL_UNDEF(&tmp_srv);
+
         if (tcfg.header_name != NULL && tcfg.header_name[0] != '\0') {
             char env_key[128];
             const size_t env_key_len =
@@ -6257,20 +7447,18 @@ PHP_RINIT_FUNCTION(inspector)
                 if (h != NULL) {
                     hdr_val = h;
                     hdr_val_len = strlen(h);
-                } else if (sapi_module.register_server_variables != NULL &&
-                           sapi_module.name != NULL &&
-                           strcmp(sapi_module.name, "cli-server") == 0) {
+                } else if (is_cli_server) {
                     /* php -S exposes request headers via register_server_variables rather than
                      * sapi_getenv. During RINIT, php_hash_environment() has not run input_filter_init()
                      * yet, so temporarily use php_default_input_filter to populate tmp_srv without
                      * touching ext/filter state. */
-                    zval tmp_srv;
                     array_init(&tmp_srv);
                     unsigned int (*orig_input_filter)(int, const char *, char **, size_t, size_t *) =
                         sapi_module.input_filter;
                     sapi_module.input_filter = php_default_input_filter;
                     sapi_module.register_server_variables(&tmp_srv);
                     sapi_module.input_filter = orig_input_filter;
+                    tmp_srv_loaded = true;
                     zval *hv = zend_hash_str_find(Z_ARRVAL(tmp_srv), env_key, env_key_len);
                     if (hv != NULL) {
                         ZVAL_DEREF(hv);
@@ -6282,9 +7470,43 @@ PHP_RINIT_FUNCTION(inspector)
                             hdr_val_len = Z_STRLEN_P(hv);
                         }
                     }
-                    zval_ptr_dtor(&tmp_srv);
                 }
             }
+        }
+
+        if (INSPECTOR_G(distributed_tracing)) {
+            const char *tp = inspector_sapi_or_cli_getenv(
+                "HTTP_TRACEPARENT", sizeof("HTTP_TRACEPARENT") - 1, &env_tp);
+            if (tp != NULL) {
+                tp_val = tp;
+                tp_val_len = strlen(tp);
+            } else if (is_cli_server) {
+                if (!tmp_srv_loaded) {
+                    array_init(&tmp_srv);
+                    unsigned int (*orig_input_filter)(int, const char *, char **, size_t, size_t *) =
+                        sapi_module.input_filter;
+                    sapi_module.input_filter = php_default_input_filter;
+                    sapi_module.register_server_variables(&tmp_srv);
+                    sapi_module.input_filter = orig_input_filter;
+                    tmp_srv_loaded = true;
+                }
+                zval *tv = zend_hash_str_find(
+                    Z_ARRVAL(tmp_srv), "HTTP_TRACEPARENT", sizeof("HTTP_TRACEPARENT") - 1);
+                if (tv != NULL) {
+                    ZVAL_DEREF(tv);
+                    if (Z_TYPE_P(tv) == IS_STRING && Z_STRLEN_P(tv) > 0 &&
+                        Z_STRLEN_P(tv) < sizeof(tp_buf)) {
+                        memcpy(tp_buf, Z_STRVAL_P(tv), Z_STRLEN_P(tv));
+                        tp_buf[Z_STRLEN_P(tv)] = '\0';
+                        tp_val = tp_buf;
+                        tp_val_len = Z_STRLEN_P(tv);
+                    }
+                }
+            }
+        }
+
+        if (tmp_srv_loaded) {
+            zval_ptr_dtor(&tmp_srv);
         }
 
         if (tcfg.query_param != NULL && tcfg.query_param[0] != '\0') {
@@ -6327,6 +7549,7 @@ PHP_RINIT_FUNCTION(inspector)
         }
     }
 
+    const char *svc_name = INSPECTOR_G(service_name) ? INSPECTOR_G(service_name) : "";
     const int64_t start_mem = mem_ready ? (int64_t)zend_memory_usage(0) : 0;
     g_req_active = inspector_bridge_request_begin_triggered(INSPECTOR_G(enabled),
                                                             mode,
@@ -6339,16 +7562,27 @@ PHP_RINIT_FUNCTION(inspector)
                                                             qry_val,
                                                             qry_val_len,
                                                             cki_val,
-                                                            cki_val_len);
+                                                            cki_val_len,
+                                                            INSPECTOR_G(distributed_tracing),
+                                                            tp_val,
+                                                            tp_val_len,
+                                                            svc_name,
+                                                            strlen(svc_name));
     g_req_memory_enabled = g_req_active && mem_ready;
 
     if (env_uri != NULL) efree(env_uri);
     if (env_hdr != NULL) efree(env_hdr);
+    if (env_tp != NULL) efree(env_tp);
     if (env_cookie != NULL) efree(env_cookie);
 
     if (g_req_active) {
         zend_hash_init(&g_seen_curl_handles, 16, NULL, NULL, 0);
         g_seen_curl_handles_init = true;
+        if (INSPECTOR_G(distributed_tracing) && INSPECTOR_G(propagate_traceparent)) {
+            inspector_install_curl_setopt_array_wrapper();
+            zend_hash_init(&g_curl_hdr_state, 16, NULL, inspector_curl_hdr_state_dtor, 0);
+            g_curl_hdr_state_init = true;
+        }
         zend_hash_init(&g_multi_pending, 16, NULL, inspector_multi_pending_dtor, 0);
         g_multi_pending_init = true;
         zend_hash_init(&g_multi_handles, 16, NULL, inspector_multi_handle_dtor, 0);
@@ -6404,6 +7638,9 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
     inspector_clear_multi_pending();
     inspector_clear_multi_handles();
     inspector_clear_vendor_curl_cbs();
+    inspector_clear_setopt_arr_snaps();
+    inspector_clear_wrapped_setopt_arr_ex();
+    inspector_clear_curl_hdr_state();
     inspector_clear_seen_curl_handles();
     char *env_uri = sapi_getenv("REQUEST_URI", sizeof("REQUEST_URI") - 1);
     char *env_method = NULL;

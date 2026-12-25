@@ -125,7 +125,7 @@ exec(escapeshellarg($cli) . ' ' . escapeshellarg($traceBase) . ' --summary --hot
 $textBase = implode("\n", $outBase);
 
 echo "cli_rc=" . $rc1 . "\n";
-echo "trace_v4=" . (strpos($textBase, 'Trace v7') !== false ? 'yes' : 'no') . "\n";
+echo "trace_v4=" . (strpos($textBase, 'Trace v8') !== false ? 'yes' : 'no') . "\n";
 echo "net_mem_summary=" . (strpos($textBase, 'Net mem:') !== false && strpos($textBase, 'observer delta') !== false ? 'yes' : 'no') . "\n";
 echo "has_alloc_pos=" . (preg_match('/allocInA.*$/m', $textBase) && preg_match('/\+\d+\.\d+KB\s+\+\d+\.\d+KB\s+allocInA/m', $textBase) ? 'yes' : 'no') . "\n";
 echo "has_free_neg=" . (preg_match('/-\d+\.\d+KB\s+-\d+\.\d+KB\s+freeInB/m', $textBase) ? 'yes' : 'no') . "\n";

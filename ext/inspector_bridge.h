@@ -91,6 +91,7 @@ enum {
     INSPECTOR_TRIGGER_REASON_MEMORY = 1U << 3,
     INSPECTOR_TRIGGER_REASON_N_PLUS_ONE = 1U << 4,
     INSPECTOR_TRIGGER_REASON_SAMPLED = 1U << 5,
+    INSPECTOR_TRIGGER_REASON_PROPAGATED = 1U << 6,
 };
 
 typedef struct inspector_trigger_config_t {
@@ -103,6 +104,7 @@ typedef struct inspector_trigger_config_t {
     uint64_t memory_mb;
     bool on_error;
     bool on_n_plus_one;
+    bool on_traceparent;
     const char *sample_rate;
     const char *include_uris;
     const char *exclude_uris;
@@ -156,6 +158,7 @@ typedef struct inspector_http_exec_result_t {
     uint16_t status_code;
     uint16_t curl_errno;
     uint16_t redirect_count;
+    uint64_t child_span_id;
     bool handle_reused;
     bool connection_reused;
     bool is_error;
@@ -177,6 +180,7 @@ typedef struct inspector_http_view_t {
     uint16_t curl_errno;
     uint16_t redirect_count;
     uint8_t flags;
+    uint64_t child_span_id;
     const char *method;
     const char *host;
     const char *path;
@@ -307,8 +311,33 @@ bool inspector_bridge_request_begin_triggered(bool enabled,
                                               const char *query_val,
                                               size_t query_val_len,
                                               const char *cookie_val,
-                                              size_t cookie_val_len);
+                                              size_t cookie_val_len,
+                                              bool distributed_tracing,
+                                              const char *incoming_traceparent,
+                                              size_t incoming_traceparent_len,
+                                              const char *service_name,
+                                              size_t service_name_len);
 bool inspector_bridge_trigger_manual(void);
+
+typedef struct inspector_trace_context_view_t {
+    char trace_id[33];
+    char span_id[17];
+    char parent_span_id[17];
+    char traceparent[56];
+    char service_name[129];
+    uint8_t trace_flags;
+    bool has_trace_id;
+} inspector_trace_context_view_t;
+
+void inspector_bridge_get_trace_context(inspector_trace_context_view_t *out);
+uint64_t inspector_bridge_allocate_child_span_id(void);
+size_t inspector_bridge_format_child_traceparent(uint64_t child_span_id,
+                                                 char *out_buf,
+                                                 size_t out_cap);
+size_t inspector_bridge_format_span_id(uint64_t span_id, char *out_buf, size_t out_cap);
+bool inspector_bridge_should_propagate_url(const char *url,
+                                           size_t url_len,
+                                           const char *propagate_hosts);
 void inspector_bridge_request_end(const inspector_request_meta_t *meta);
 bool inspector_bridge_is_request_active(void);
 
@@ -377,6 +406,7 @@ void inspector_bridge_record_dropped_query(void);
 
 void inspector_bridge_curl_exec_begin(uintptr_t frame_ptr,
                                       uint32_t handle_id,
+                                      uint64_t child_span_id,
                                       const char *origin_file,
                                       size_t origin_file_len,
                                       uint32_t origin_line,
@@ -394,6 +424,7 @@ uint64_t inspector_bridge_curl_multi_add(uint64_t mh_key,
 void inspector_bridge_curl_multi_exec_begin(uint64_t mh_key);
 void inspector_bridge_curl_multi_exec_end(uint64_t mh_key);
 void inspector_bridge_curl_multi_mark_error(uint64_t multi_req_id);
+void inspector_bridge_curl_multi_set_child_span_id(uint64_t multi_req_id, uint64_t child_span_id);
 bool inspector_bridge_curl_multi_pending_started(uint64_t multi_req_id);
 uint64_t inspector_bridge_curl_multi_pending_mh(uint64_t multi_req_id);
 void inspector_bridge_curl_multi_cancel(uint64_t multi_req_id);

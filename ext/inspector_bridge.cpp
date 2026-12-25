@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "inspector/runtime.hpp"
+#include "inspector/trace_context.hpp"
 #include "inspector/trigger.hpp"
 
 namespace {
@@ -47,6 +48,7 @@ inspector::HttpExecResult to_cpp_http_result(const inspector_http_exec_result_t 
         cpp_res.status_code = res->status_code;
         cpp_res.curl_errno = res->curl_errno;
         cpp_res.redirect_count = res->redirect_count;
+        cpp_res.child_span_id = res->child_span_id;
         cpp_res.handle_reused = res->handle_reused;
         cpp_res.connection_reused = res->connection_reused;
         cpp_res.is_error = res->is_error;
@@ -254,7 +256,12 @@ bool inspector_bridge_request_begin_triggered(bool enabled,
                                               const char *query_val,
                                               size_t query_val_len,
                                               const char *cookie_val,
-                                              size_t cookie_val_len) {
+                                              size_t cookie_val_len,
+                                              bool distributed_tracing,
+                                              const char *incoming_traceparent,
+                                              size_t incoming_traceparent_len,
+                                              const char *service_name,
+                                              size_t service_name_len) {
     inspector::TriggerConfig cpp_cfg{};
     if (cfg != nullptr) {
         if (cfg->mode != nullptr && cfg->mode[0] != '\0') {
@@ -276,6 +283,7 @@ bool inspector_bridge_request_begin_triggered(bool enabled,
         cpp_cfg.memory_mb = cfg->memory_mb;
         cpp_cfg.on_error = cfg->on_error;
         cpp_cfg.on_n_plus_one = cfg->on_n_plus_one;
+        cpp_cfg.on_traceparent = cfg->on_traceparent;
         if (cfg->sample_rate != nullptr && cfg->sample_rate[0] != '\0') {
             char *endp = nullptr;
             const double parsed = std::strtod(cfg->sample_rate, &endp);
@@ -298,11 +306,114 @@ bool inspector_bridge_request_begin_triggered(bool enabled,
                                                 make_sv(uri, uri_len),
                                                 make_sv(header_val, header_val_len),
                                                 make_sv(query_val, query_val_len),
-                                                make_sv(cookie_val, cookie_val_len));
+                                                make_sv(cookie_val, cookie_val_len),
+                                                distributed_tracing,
+                                                make_sv(incoming_traceparent, incoming_traceparent_len),
+                                                make_sv(service_name, service_name_len));
 }
 
 bool inspector_bridge_trigger_manual(void) {
     return g_runtime.trigger_manual();
+}
+
+void inspector_bridge_get_trace_context(inspector_trace_context_view_t *out) {
+    if (out == nullptr) {
+        return;
+    }
+    std::memset(out, 0, sizeof(*out));
+    const inspector::TraceContext &tc = g_runtime.trace_context();
+    out->trace_flags = tc.trace_flags;
+    out->has_trace_id = tc.has_trace_id();
+    if (!tc.has_trace_id()) {
+        return;
+    }
+    try {
+        const std::string tid = inspector::format_trace_id(tc.trace_id_hi, tc.trace_id_lo);
+        const std::string sid = inspector::format_span_id(tc.span_id);
+        const std::string pid = inspector::format_span_id(tc.parent_span_id);
+        const std::string tp = g_runtime.current_traceparent();
+        if (tid.size() < sizeof(out->trace_id)) {
+            std::memcpy(out->trace_id, tid.data(), tid.size());
+        }
+        if (sid.size() < sizeof(out->span_id)) {
+            std::memcpy(out->span_id, sid.data(), sid.size());
+        }
+        if (pid.size() < sizeof(out->parent_span_id)) {
+            std::memcpy(out->parent_span_id, pid.data(), pid.size());
+        }
+        if (tp.size() < sizeof(out->traceparent)) {
+            std::memcpy(out->traceparent, tp.data(), tp.size());
+        }
+        const size_t slen = std::min(tc.service_name.size(), sizeof(out->service_name) - 1);
+        if (slen > 0) {
+            std::memcpy(out->service_name, tc.service_name.data(), slen);
+        }
+    } catch (...) {
+    }
+}
+
+uint64_t inspector_bridge_allocate_child_span_id(void) {
+    return g_runtime.allocate_child_span_id();
+}
+
+size_t inspector_bridge_format_child_traceparent(uint64_t child_span_id,
+                                                 char *out_buf,
+                                                 size_t out_cap) {
+    if (out_buf == nullptr || out_cap == 0 || child_span_id == 0) {
+        return 0;
+    }
+    const inspector::TraceContext &tc = g_runtime.trace_context();
+    if (!tc.has_trace_id()) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+    try {
+        const std::string tp =
+            inspector::format_traceparent(tc.trace_id_hi, tc.trace_id_lo, child_span_id, 0x01U);
+        if (tp.empty() || tp.size() >= out_cap) {
+            out_buf[0] = '\0';
+            return 0;
+        }
+        std::memcpy(out_buf, tp.data(), tp.size());
+        out_buf[tp.size()] = '\0';
+        return tp.size();
+    } catch (...) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+}
+
+size_t inspector_bridge_format_span_id(uint64_t span_id, char *out_buf, size_t out_cap) {
+    if (out_buf == nullptr || out_cap == 0 || span_id == 0) {
+        if (out_buf != nullptr && out_cap > 0) {
+            out_buf[0] = '\0';
+        }
+        return 0;
+    }
+    try {
+        const std::string s = inspector::format_span_id(span_id);
+        if (s.empty() || s.size() >= out_cap) {
+            out_buf[0] = '\0';
+            return 0;
+        }
+        std::memcpy(out_buf, s.data(), s.size());
+        out_buf[s.size()] = '\0';
+        return s.size();
+    } catch (...) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+}
+
+bool inspector_bridge_should_propagate_url(const char *url,
+                                           size_t url_len,
+                                           const char *propagate_hosts) {
+    const std::string_view sv = make_sv(url, url_len);
+    if (!inspector::is_http_or_https_url(sv)) {
+        return false;
+    }
+    return inspector::match_propagate_host(
+        sv, propagate_hosts != nullptr ? std::string_view(propagate_hosts) : std::string_view{});
 }
 
 void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
@@ -487,6 +598,7 @@ void inspector_bridge_record_dropped_query(void) {
 
 void inspector_bridge_curl_exec_begin(uintptr_t frame_ptr,
                                       uint32_t handle_id,
+                                      uint64_t child_span_id,
                                       const char *origin_file,
                                       size_t origin_file_len,
                                       uint32_t origin_line,
@@ -496,7 +608,8 @@ void inspector_bridge_curl_exec_begin(uintptr_t frame_ptr,
                                  handle_id,
                                  make_sv(origin_file, origin_file_len),
                                  origin_line,
-                                 make_sv(origin_func, origin_func_len));
+                                 make_sv(origin_func, origin_func_len),
+                                 child_span_id);
 }
 
 void inspector_bridge_curl_exec_end(uintptr_t frame_ptr,
@@ -526,6 +639,10 @@ void inspector_bridge_curl_multi_exec_end(uint64_t mh_key) {
 
 void inspector_bridge_curl_multi_mark_error(uint64_t multi_req_id) {
     g_runtime.on_curl_multi_mark_error(multi_req_id);
+}
+
+void inspector_bridge_curl_multi_set_child_span_id(uint64_t multi_req_id, uint64_t child_span_id) {
+    g_runtime.on_curl_multi_set_child_span_id(multi_req_id, child_span_id);
 }
 
 bool inspector_bridge_curl_multi_pending_started(uint64_t multi_req_id) {
@@ -685,6 +802,7 @@ bool inspector_bridge_get_http(size_t index, inspector_http_view_t *out) {
     out->curl_errno = h.curl_errno;
     out->redirect_count = h.redirect_count;
     out->flags = h.flags;
+    out->child_span_id = h.child_span_id;
     out->method = h.method.c_str();
     out->host = h.host.c_str();
     out->path = h.path.c_str();

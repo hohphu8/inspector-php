@@ -15,3 +15,7 @@ function inspector_errors(): array {}
 function inspector_redis_commands(): array {}
 
 function inspector_trigger(): bool {}
+
+function inspector_traceparent(): string {}
+
+function inspector_trace_context(): array {}

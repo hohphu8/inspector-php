@@ -27,9 +27,14 @@ ZEND_BEGIN_MODULE_GLOBALS(inspector)
     zend_long trigger_memory_mb;
     bool trigger_on_error;
     bool trigger_on_n_plus_one;
+    bool trigger_on_traceparent;
     char *sample_rate;
     char *include_uris;
     char *exclude_uris;
+    bool distributed_tracing;
+    char *service_name;
+    bool propagate_traceparent;
+    char *propagate_hosts;
 ZEND_END_MODULE_GLOBALS(inspector)
 
 ZEND_EXTERN_MODULE_GLOBALS(inspector)
