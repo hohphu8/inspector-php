@@ -2005,6 +2005,7 @@ void test_retention_pin_vacuum_and_migration() {
         inspectord::StoredTraceSummary sum;
         CHECK(migrated.get_trace_summary(1, sum));
         CHECK(sum.uri == "/legacy-v4");
+        CHECK(sum.endpoint == "GET /legacy-v4");
         CHECK(!sum.pinned);
         bool mig_found = false;
         CHECK(migrated.set_trace_pinned(1, true, &mig_found) && mig_found);
@@ -2016,7 +2017,7 @@ void test_retention_pin_vacuum_and_migration() {
         sqlite3_stmt* vs = nullptr;
         CHECK(sqlite3_prepare_v2(chk, "PRAGMA user_version;", -1, &vs, nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(vs) == SQLITE_ROW);
-        CHECK(sqlite3_column_int(vs, 0) == 7);
+        CHECK(sqlite3_column_int(vs, 0) == 8);
         sqlite3_finalize(vs);
         sqlite3_close(chk);
     }
@@ -2487,6 +2488,490 @@ void test_redis_v6_api_chrome_trace_and_compare() {
     remove_db_files(db_path);
 }
 
+void test_trends_v8_migration_percentiles_and_api() {
+    // 1. Endpoint normalization checks
+    CHECK(inspectord::normalize_trace_endpoint("get", "/api/posts/123?page=2&token=abc") ==
+          "GET /api/posts/{id}");
+    CHECK(inspectord::normalize_trace_endpoint(
+              "POST", "/api/orders/550e8400-e29b-41d4-a716-446655440000/items") ==
+          "POST /api/orders/{uuid}/items");
+    CHECK(inspectord::normalize_trace_endpoint("CLI", "/app/worker.php") == "CLI /app/worker.php");
+    CHECK(inspectord::normalize_trace_endpoint("", "") == "GET /");
+
+    auto build_rich_trace = [](const char* method,
+                               const char* uri,
+                               uint64_t duration_ns,
+                               bool with_sql_n1,
+                               bool with_http_err,
+                               bool with_redis) {
+        inspector::Runtime rt;
+        CHECK(rt.init(256));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t fn = rt.intern_symbol(0xA10, "App", "handle", "/app/Ctrl.php", 10, 0);
+        rt.on_func_begin(0xF1, fn, 0);
+        if (with_sql_n1) {
+            for (int i = 0; i < 4; ++i) {
+                const uintptr_t qf = 0xF100 + static_cast<uintptr_t>(i);
+                rt.on_pdo_query_begin(
+                    qf,
+                    inspector::QueryOp::Execute,
+                    "SELECT * FROM comments WHERE post_id = " + std::to_string(i + 1),
+                    0,
+                    "/app/Ctrl.php",
+                    24,
+                    "App::handle");
+                rt.on_pdo_query_end(qf, i == 3);
+            }
+        }
+        if (with_http_err) {
+            rt.on_curl_exec_begin(0xF200, 1, "/app/Ctrl.php", 35, "App::handle");
+            inspector::HttpExecResult hres{};
+            hres.method = "POST";
+            hres.raw_url = "https://api.payments.test/v1/charges/42";
+            hres.scheme = "https";
+            hres.libcurl_total_ns = 2'700'000ULL;
+            hres.dns_ns = 100'000ULL;
+            hres.connect_ns = 200'000ULL;
+            hres.tls_ns = 300'000ULL;
+            hres.ttfb_ns = 2'000'000ULL;
+            hres.download_ns = 100'000ULL;
+            hres.upload_bytes = 128;
+            hres.download_bytes = 64;
+            hres.status_code = 503;
+            hres.is_error = true;
+            rt.on_curl_exec_end(0xF200, hres);
+        }
+        if (with_redis) {
+            for (int i = 0; i < 4; ++i) {
+                const uintptr_t rf = 0xF300 + static_cast<uintptr_t>(i);
+                rt.on_redis_begin(rf,
+                                  inspector::RedisClient::PhpRedis,
+                                  "GET",
+                                  "post:" + std::to_string(i + 1),
+                                  1,
+                                  1,
+                                  0,
+                                  "127.0.0.1:6379",
+                                  "/app/Ctrl.php",
+                                  48,
+                                  "App::handle");
+                rt.on_redis_end(rf,
+                                static_cast<uint8_t>(i < 3 ? inspector::RedisFlags::Hit
+                                                           : inspector::RedisFlags::Miss));
+            }
+        }
+        rt.on_func_end(0xF1, 0);
+        rt.on_request_end();
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.pid = 7301;
+        hdr.duration_ns = duration_ns;
+        hdr.peak_memory_bytes = 4 * 1024 * 1024;
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(hdr,
+                                         method,
+                                         uri,
+                                         rt.symbols(),
+                                         rt.buffer().view(),
+                                         raw,
+                                         rt.queries(),
+                                         rt.http_requests(),
+                                         {},
+                                         {},
+                                         rt.redis_commands()));
+        rt.shutdown();
+        return raw;
+    };
+
+    // 2. Test v7 -> v8 migration backfill of endpoint and SQL/HTTP/Redis stats tables.
+    const std::string v7_db =
+        "/tmp/inspectord_ck22_v7_mig_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(v7_db);
+    {
+        const auto raw = build_rich_trace("GET", "/api/posts/777?sort=asc", 25'000'000ULL, true, true, true);
+        sqlite3* db = nullptr;
+        CHECK(sqlite3_open(v7_db.c_str(), &db) == SQLITE_OK);
+        const char* v7_schema = R"SQL(
+            CREATE TABLE traces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pid INTEGER NOT NULL,
+                mode INTEGER NOT NULL,
+                flags INTEGER NOT NULL,
+                method TEXT NOT NULL,
+                uri TEXT NOT NULL,
+                wall_start_ns INTEGER NOT NULL,
+                duration_ns INTEGER NOT NULL,
+                peak_memory_bytes INTEGER NOT NULL,
+                symbol_count INTEGER NOT NULL,
+                event_count INTEGER NOT NULL,
+                dropped_events INTEGER NOT NULL,
+                total_calls INTEGER NOT NULL,
+                balanced INTEGER NOT NULL,
+                incomplete INTEGER NOT NULL,
+                fiber_switches INTEGER NOT NULL,
+                query_count INTEGER NOT NULL DEFAULT 0,
+                query_time_ns INTEGER NOT NULL DEFAULT 0,
+                n_plus_one_count INTEGER NOT NULL DEFAULT 0,
+                query_errors INTEGER NOT NULL DEFAULT 0,
+                http_count INTEGER NOT NULL DEFAULT 0,
+                http_time_ns INTEGER NOT NULL DEFAULT 0,
+                http_errors INTEGER NOT NULL DEFAULT 0,
+                http_repeated_count INTEGER NOT NULL DEFAULT 0,
+                error_count INTEGER NOT NULL DEFAULT 0,
+                uncaught_count INTEGER NOT NULL DEFAULT 0,
+                redis_count INTEGER NOT NULL DEFAULT 0,
+                redis_time_ns INTEGER NOT NULL DEFAULT 0,
+                redis_errors INTEGER NOT NULL DEFAULT 0,
+                top_symbol TEXT NOT NULL DEFAULT '',
+                top_self_ns INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                raw_trace BLOB NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER))
+            );
+            PRAGMA user_version = 7;
+        )SQL";
+        CHECK(sqlite3_exec(db, v7_schema, nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_stmt* ins = nullptr;
+        CHECK(sqlite3_prepare_v2(
+                  db,
+                  "INSERT INTO traces (pid,mode,flags,method,uri,wall_start_ns,duration_ns,"
+                  "peak_memory_bytes,symbol_count,event_count,dropped_events,total_calls,"
+                  "balanced,incomplete,fiber_switches,query_count,n_plus_one_count,query_errors,"
+                  "http_count,http_errors,redis_count,raw_trace) "
+                  "VALUES (7301,0,0,'GET','/api/posts/777?sort=asc',100,25000000,4194304,1,2,0,1,1,0,0,"
+                  "4,1,1,1,1,4,?1);",
+                  -1,
+                  &ins,
+                  nullptr) == SQLITE_OK);
+        CHECK(sqlite3_bind_blob(ins, 1, raw.data(), static_cast<int>(raw.size()), SQLITE_TRANSIENT) ==
+              SQLITE_OK);
+        CHECK(sqlite3_step(ins) == SQLITE_DONE);
+        sqlite3_finalize(ins);
+        sqlite3_close(db);
+
+        inspectord::Storage migrated;
+        CHECK(migrated.open(v7_db));
+        inspectord::StoredTraceSummary sum;
+        CHECK(migrated.get_trace_summary(1, sum));
+        CHECK(sum.endpoint == "GET /api/posts/{id}");
+
+        inspectord::TrendsQuery tq;
+        tq.window_seconds = 0;  // all time
+        const auto tr = migrated.get_trends(tq);
+        CHECK(tr.overview.total_requests == 1);
+        CHECK(tr.endpoints.size() == 1);
+        CHECK(tr.endpoints[0].endpoint == "GET /api/posts/{id}");
+        CHECK(tr.top_sql.size() == 1);
+        CHECK(tr.top_sql[0].n_plus_one_requests == 1);
+        CHECK(tr.top_sql[0].error_count == 1);
+        CHECK(tr.top_http.size() == 1);
+        CHECK(tr.top_http[0].host == "api.payments.test");
+        CHECK(tr.top_http[0].endpoint == "/v1/charges/{id}");
+        CHECK(tr.top_http[0].error_count == 1);
+        CHECK(tr.top_redis.size() == 1);
+        CHECK(tr.top_redis[0].command == "GET");
+        CHECK(tr.top_redis[0].key_pattern == "post:<id>");
+        CHECK(tr.top_redis[0].hit_count == 3);
+        CHECK(tr.top_redis[0].miss_count == 1);
+        CHECK(tr.top_redis[0].hit_rate_pct > 74.9 && tr.top_redis[0].hit_rate_pct < 75.1);
+        migrated.close();
+    }
+    remove_db_files(v7_db);
+
+    // 3. Percentiles, chronological trend delta, time windows, endpoint filtering, CASCADE, and API.
+    const std::string db_path =
+        "/tmp/inspectord_ck22_trends_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    inspectord::Storage storage;
+    CHECK(storage.open(db_path));
+
+    // Insert 8 traces for GET /api/posts/{id}: first 4 at 100ms, last 4 at 50ms -> -50% p50 trend.
+    // Plus 2 traces for POST /api/checkout (200ms with HTTP error) and 1 old trace (2h ago).
+    const int64_t now_ts = 1'700'000'000;
+    std::vector<int64_t> ids;
+    for (int i = 0; i < 8; ++i) {
+        const uint64_t dur = (i < 4) ? 100'000'000ULL : 50'000'000ULL;
+        const std::string uri = "/api/posts/" + std::to_string(100 + i) + "?tab=all";
+        const auto raw = build_rich_trace("GET", uri.c_str(), dur, i < 4, false, true);
+        inspector::TraceData td;
+        CHECK(inspector::deserialize_trace(raw, td));
+        const int64_t id = storage.insert_trace(td, inspector::analyze_trace(td), raw);
+        CHECK(id > 0);
+        ids.push_back(id);
+    }
+    for (int i = 0; i < 2; ++i) {
+        const auto raw =
+            build_rich_trace("POST", "/api/checkout", 200'000'000ULL, false, true, false);
+        inspector::TraceData td;
+        CHECK(inspector::deserialize_trace(raw, td));
+        const int64_t id = storage.insert_trace(td, inspector::analyze_trace(td), raw);
+        CHECK(id > 0);
+        ids.push_back(id);
+    }
+    {
+        // Old trace 2 hours ago (excluded by 1h window, included by all-time window)
+        const auto raw =
+            build_rich_trace("GET", "/api/legacy/99", 500'000'000ULL, false, false, false);
+        inspector::TraceData td;
+        CHECK(inspector::deserialize_trace(raw, td));
+        const int64_t id = storage.insert_trace(td, inspector::analyze_trace(td), raw);
+        CHECK(id > 0);
+        ids.push_back(id);
+    }
+
+    // Set deterministic created_at timestamps directly for exact window/chronological testing.
+    {
+        sqlite3* raw_db = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK);
+        for (size_t i = 0; i < 8; ++i) {
+            const std::string sql = "UPDATE traces SET created_at = " +
+                                    std::to_string(now_ts - 600 + static_cast<int64_t>(i) * 60) +
+                                    " WHERE id = " + std::to_string(ids[i]) + ";";
+            CHECK(sqlite3_exec(raw_db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        for (size_t i = 8; i < 10; ++i) {
+            const std::string sql = "UPDATE traces SET created_at = " +
+                                    std::to_string(now_ts - 120 + static_cast<int64_t>(i - 8) * 30) +
+                                    " WHERE id = " + std::to_string(ids[i]) + ";";
+            CHECK(sqlite3_exec(raw_db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        {
+            const std::string sql = "UPDATE traces SET created_at = " +
+                                    std::to_string(now_ts - 7200) +
+                                    " WHERE id = " + std::to_string(ids[10]) + ";";
+            CHECK(sqlite3_exec(raw_db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        sqlite3_close(raw_db);
+    }
+
+    // Query 1h window across all endpoints.
+    {
+        inspectord::TrendsQuery q;
+        q.window_seconds = 3600;
+        q.now_epoch_sec = now_ts;
+        q.bucket_count = 12;
+        q.sort_by = "p95";
+        const auto res = storage.get_trends(q);
+        CHECK(res.overview.total_requests == 10);  // excludes 2h-old /api/legacy/99
+        CHECK(res.overview.unique_endpoints == 2);
+        CHECK(res.overview.min_ns == 50'000'000ULL);
+        CHECK(res.overview.max_ns == 200'000'000ULL);
+        CHECK(res.overview.p50_ns == 100'000'000ULL);
+        CHECK(res.overview.p95_ns == 200'000'000ULL);
+        CHECK(res.overview.n_plus_one_requests == 4);
+        CHECK(res.overview.error_requests == 6);  // 4 SQL errors + 2 HTTP errors
+        CHECK(res.buckets.size() == 12);
+        CHECK(res.endpoints.size() == 2);
+        // Sorted by p95 desc: POST /api/checkout (200ms) first, GET /api/posts/{id} (100ms) second.
+        CHECK(res.endpoints[0].endpoint == "POST /api/checkout");
+        CHECK(res.endpoints[0].request_count == 2);
+        CHECK(res.endpoints[0].p95_ns == 200'000'000ULL);
+        CHECK(res.endpoints[1].endpoint == "GET /api/posts/{id}");
+        CHECK(res.endpoints[1].request_count == 8);
+        CHECK(res.endpoints[1].has_trend);
+        CHECK(res.endpoints[1].trend_p50_pct < -49.9 && res.endpoints[1].trend_p50_pct > -50.1);
+        CHECK(res.top_sql.size() == 1);
+        CHECK(res.top_sql[0].total_executions == 16);
+        CHECK(res.top_sql[0].n_plus_one_requests == 4);
+        CHECK(res.top_http.size() == 1);
+        CHECK(res.top_http[0].total_calls == 2);
+        CHECK(res.top_http[0].error_count == 2);
+        CHECK(res.top_redis.size() == 1);
+        CHECK(res.top_redis[0].total_calls == 32);
+        CHECK(res.top_redis[0].hit_count == 24);
+        CHECK(res.top_redis[0].miss_count == 8);
+        CHECK(res.slowest_traces.size() == 10);
+        CHECK(res.slowest_traces[0].duration_ns == 200'000'000ULL);
+        CHECK(res.recent_traces.size() == 10);
+    }
+
+    // Query filtered to GET /api/posts/{id} in 1h window.
+    {
+        inspectord::TrendsQuery q;
+        q.window_seconds = 3600;
+        q.now_epoch_sec = now_ts;
+        q.endpoint_filter = "GET /api/posts/{id}";
+        const auto res = storage.get_trends(q);
+        CHECK(res.overview.total_requests == 8);
+        CHECK(res.overview.has_trend);
+        CHECK(res.overview.prev_p50_ns == 100'000'000ULL);
+        CHECK(res.overview.curr_p50_ns == 50'000'000ULL);
+        CHECK(res.overview.trend_p50_pct < -49.9 && res.overview.trend_p50_pct > -50.1);
+        CHECK(res.top_http.empty());
+        CHECK(res.top_sql.size() == 1);
+        CHECK(res.top_redis.size() == 1);
+    }
+
+    // Query all-time window includes the 2h-old trace; test count sort, error-rate sort,
+    // and full buckets=4..120 range with strict bucket_start < bucket_end.
+    {
+        inspectord::TrendsQuery q;
+        q.window_seconds = 0;
+        q.now_epoch_sec = now_ts;
+        q.sort_by = "count";
+        q.bucket_count = 4;
+        const auto res = storage.get_trends(q);
+        CHECK(res.ok && !res.truncated);
+        CHECK(res.overview.total_requests == 11);
+        CHECK(res.overview.unique_endpoints == 3);
+        CHECK(res.endpoints[0].endpoint == "GET /api/posts/{id}");
+        CHECK(res.buckets.size() == 4);
+        for (const auto& b : res.buckets) {
+            CHECK(b.bucket_start < b.bucket_end);
+        }
+    }
+    {
+        // POST /api/checkout has 2/2 = 100% errors vs GET /api/posts/{id} 4/8 = 50% errors.
+        inspectord::TrendsQuery q;
+        q.window_seconds = 3600;
+        q.now_epoch_sec = now_ts;
+        q.sort_by = "errors";
+        q.bucket_count = 120;
+        const auto res = storage.get_trends(q);
+        CHECK(res.ok);
+        CHECK(res.buckets.size() == 120);
+        for (const auto& b : res.buckets) {
+            CHECK(b.bucket_start < b.bucket_end);
+        }
+        CHECK(res.endpoints.size() == 2);
+        CHECK(res.endpoints[0].endpoint == "POST /api/checkout");
+        CHECK(res.endpoints[1].endpoint == "GET /api/posts/{id}");
+    }
+    {
+        // Multi-origin repeated HTTP & Redis inside one trace must count as 1 repeated request.
+        sqlite3* raw_db = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK);
+        CHECK(sqlite3_exec(
+                  raw_db,
+                  "INSERT INTO trace_http_stats (trace_id, method, host, endpoint, origin_file, "
+                  "origin_line, origin_func, exec_count, total_ns, max_ns, error_count, is_repeated) "
+                  "VALUES (9, 'GET', 'multi.test', '/dup', '/a.php', 10, 'f', 3, 3000, 1000, 0, 1), "
+                  "       (9, 'GET', 'multi.test', '/dup', '/a.php', 11, 'f', 3, 3000, 1000, 0, 1);"
+                  "INSERT INTO trace_redis_stats (trace_id, command, key_pattern, client, "
+                  "origin_file, origin_line, origin_func, exec_count, total_ns, max_ns, "
+                  "error_count, hit_count, miss_count, is_repeated) "
+                  "VALUES (1, 'HGET', 'cfg:<id>', 'phpredis', '/a.php', 20, 'g', 3, 3000, 1000, 0, 3, 0, 1), "
+                  "       (1, 'HGET', 'cfg:<id>', 'phpredis', '/a.php', 21, 'g', 3, 3000, 1000, 0, 3, 0, 1);",
+                  nullptr,
+                  nullptr,
+                  nullptr) == SQLITE_OK);
+        sqlite3_close(raw_db);
+
+        inspectord::TrendsQuery q;
+        q.window_seconds = 3600;
+        q.now_epoch_sec = now_ts;
+        const auto res = storage.get_trends(q);
+        CHECK(res.ok);
+        bool saw_multi_http = false;
+        for (const auto& h : res.top_http) {
+            if (h.host == "multi.test" && h.endpoint == "/dup") {
+                saw_multi_http = true;
+                CHECK(h.total_calls == 6);
+                CHECK(h.request_count == 1);
+                CHECK(h.repeated_requests == 1);
+            }
+        }
+        CHECK(saw_multi_http);
+        bool saw_multi_redis = false;
+        for (const auto& r : res.top_redis) {
+            if (r.command == "HGET" && r.key_pattern == "cfg:<id>") {
+                saw_multi_redis = true;
+                CHECK(r.total_calls == 6);
+                CHECK(r.request_count == 1);
+                CHECK(r.repeated_requests == 1);
+            }
+        }
+        CHECK(saw_multi_redis);
+    }
+
+    // A short custom window must never create future buckets.
+    {
+        inspectord::TrendsQuery q;
+        q.now_epoch_sec = now_ts - 90;
+        q.window_seconds = 5;
+        q.bucket_count = 30;
+        const auto res = storage.get_trends(q);
+        CHECK(res.ok && res.overview.total_requests > 0);
+        CHECK(res.buckets.size() == 5);
+        CHECK(res.buckets.front().bucket_start == res.since_ts);
+        CHECK(res.buckets.back().bucket_end == res.until_ts);
+        uint64_t total = 0;
+        for (const auto& b : res.buckets) {
+            CHECK(b.bucket_end == b.bucket_start + 1);
+            total += b.count;
+        }
+        CHECK(total == res.overview.total_requests);
+    }
+
+    // 4. Live HTTP GET /api/trends and GET /api/traces endpoint field.
+    {
+        inspectord::HttpServer http;
+        CHECK(http.start("127.0.0.1", 0, db_path, ""));
+        const uint16_t port = http.bound_port();
+        std::atomic<bool> stop_flag{false};
+        std::thread http_thread([&]() { http.run(stop_flag); });
+
+        const std::string tr_all = http_request_local(
+            port, "GET /api/trends?window=all&sort=count&buckets=10 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(tr_all.find("200 OK") != std::string::npos);
+        CHECK(tr_all.find("\"total_requests\":11") != std::string::npos);
+        CHECK(tr_all.find("\"unique_endpoints\":3") != std::string::npos);
+        CHECK(tr_all.find("\"endpoint\":\"GET /api/posts/{id}\"") != std::string::npos);
+        CHECK(tr_all.find("\"top_sql\":[") != std::string::npos);
+        CHECK(tr_all.find("\"top_http\":[") != std::string::npos);
+        CHECK(tr_all.find("\"top_redis\":[") != std::string::npos);
+
+        const std::string tr_ep = http_request_local(
+            port,
+            "GET /api/trends?window=all&endpoint=GET%20%2Fapi%2Fposts%2F%7Bid%7D HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(tr_ep.find("200 OK") != std::string::npos);
+        CHECK(tr_ep.find("\"total_requests\":8") != std::string::npos);
+        CHECK(tr_ep.find("\"trend_p50_pct\":-50") != std::string::npos);
+
+        const std::string bad_win = http_request_local(
+            port, "GET /api/trends?window=invalid HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(bad_win.find("400 Bad Request") != std::string::npos);
+
+        const std::string bad_sort = http_request_local(
+            port, "GET /api/trends?sort=bogus HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(bad_sort.find("400 Bad Request") != std::string::npos);
+
+        const std::string bad_lim = http_request_local(
+            port, "GET /api/trends?limit=0 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(bad_lim.find("400 Bad Request") != std::string::npos);
+
+        const std::string list_resp = http_request_local(
+            port, "GET /api/traces?limit=5 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(list_resp.find("200 OK") != std::string::npos);
+        CHECK(list_resp.find("\"endpoint\":") != std::string::npos);
+
+        stop_flag.store(true, std::memory_order_relaxed);
+        http.wakeup();
+        http_thread.join();
+        http.stop();
+    }
+
+    // 5. Clear traces must ON DELETE CASCADE all trends stats tables (zero orphans).
+    CHECK(storage.clear_traces(true));
+    storage.close();
+    {
+        sqlite3* chk = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &chk) == SQLITE_OK);
+        for (const char* tbl : {"trace_query_stats", "trace_http_stats", "trace_redis_stats"}) {
+            sqlite3_stmt* st = nullptr;
+            const std::string q = std::string("SELECT COUNT(*) FROM ") + tbl + ";";
+            CHECK(sqlite3_prepare_v2(chk, q.c_str(), -1, &st, nullptr) == SQLITE_OK);
+            CHECK(sqlite3_step(st) == SQLITE_ROW);
+            CHECK(sqlite3_column_int64(st, 0) == 0);
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(chk);
+    }
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -2508,6 +2993,7 @@ int main() {
     test_concurrent_ingest_cleanup_compare_and_sse();
     test_errors_v5_api_chrome_trace_and_compare();
     test_redis_v6_api_chrome_trace_and_compare();
+    test_trends_v8_migration_percentiles_and_api();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

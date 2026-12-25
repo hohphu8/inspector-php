@@ -20,7 +20,7 @@ PHP CLI / PHP-FPM Worker (ext/modules/inspector.so)
   |  Non-blocking fail-open AF_UNIX send (or .itrace v6 file dump)
   v
 inspectord (C++20 epoll collector + SQLite WAL + HTTP/SSE API)
-  |  /api/traces, /api/traces/{id}, /api/traces/{id}/diagnosis, /api/compare, /api/events
+  |  /api/traces, /api/traces/{id}, /api/traces/{id}/diagnosis, /api/compare, /api/trends, /api/events
   v
 DevTools Web UI (ui/, zero dependencies) + inspector-dump CLI
 ```
@@ -33,8 +33,9 @@ DevTools Web UI (ui/, zero dependencies) + inspector-dump CLI
 - **Sync and async outbound HTTP (`curl_exec`, `curl_multi_*`)**: traces Guzzle `CurlHandler` / `CurlMultiHandler` and Laravel `Http::pool()` with privacy-first URL sanitization, `DNS / TCP / TLS / TTFB / Download` phase timings, merged union wall time, and peak concurrency.
 - **Opt-in memory delta profiling**: enable `inspector.memory_enabled=1` to record aligned `int64_t` Zend memory snapshots (introduced in `.itrace` v4) for Fiber-aware net/self memory hotspots and Memory Growth / Memory Released Flame Graphs.
 - **Automated bottleneck analysis and Compare Insights**: deterministic 24-rule C++20 diagnosis engine across PHP, Database, Network, Redis, Memory, Errors, and truncation, plus line-shift-resilient before/after request comparison (`fixed`, `new`, `regressed`, `improved`, `incomplete`).
+- **Request History & Performance Trends**: SQLite v8 endpoint normalization and aggregated `p50`/`p95`/`p99` latency, error rate, chronological regression trend, time-series chart, and top SQL/HTTP/Redis offenders across `15m` to `All` windows with zero PHP overhead.
 - **Fail-open multi-worker PHP-FPM support**: fork-safe PID tracking, bounded non-blocking Unix domain socket writes so a stopped or stalled daemon never hangs PHP workers, and decoupled batched SQLite ingest.
-- **Zero-dependency DevTools Web UI**: realtime SSE stream, Perfetto-style Timeline/Flame Graph (SQL, HTTP, Redis, and Error tracks, minimap, wheel zoom, range measurement, search, Perfetto JSON export), Database, Hotspots, virtualized Call Tree, Compare, Network Waterfall, Insights, Errors, and Redis tabs with deep linking.
+- **Zero-dependency DevTools Web UI**: realtime SSE stream, Performance Trends dashboard (`T`), Perfetto-style Timeline/Flame Graph (SQL, HTTP, Redis, and Error tracks, minimap, wheel zoom, range measurement, search, Perfetto JSON export), Database, Hotspots, virtualized Call Tree, Compare, Network Waterfall, Insights, Errors, and Redis tabs with deep linking.
 
 ## Quick start
 
@@ -94,7 +95,7 @@ inspector.socket=/tmp/php-inspector.sock
 inspector.memory_enabled=1
 ```
 
-Open `http://127.0.0.1:9090` to explore all 9 DevTools tabs (keyboard shortcuts `1`-`9`, `?` for full shortcut list):
+Open `http://127.0.0.1:9090` to explore the Performance Trends dashboard (`T`) and all 9 DevTools tabs (keyboard shortcuts `1`-`9`, `?` for full shortcut list):
 
 1. `Timeline / Flame Graph` (`1`): chronological Timeline, Left-Heavy Time / Memory Growth / Memory Released Flame Graphs, SQL, HTTP, Redis, and Error tracks, Perfetto JSON export.
 2. `Database` (`2`): PDO/MySQLi query timeline, N+1 and error alerts, SQL copy.
@@ -141,6 +142,7 @@ Inspect offline `.itrace` files (v1-v6 compatible) or run CI/scripted diagnosis:
 | `GET /api/traces/{id}/diagnosis` | On-demand 24-rule bottleneck diagnosis JSON |
 | `GET /api/traces/{id}/chrome-trace` | Perfetto / Chrome Trace JSON export |
 | `GET /api/compare?base=A&target=B` | Structured diff of functions, SQL, HTTP, Redis, errors, and Insights |
+| `GET /api/trends?window=1h&endpoint=...&sort=p95` | Aggregated `p50`/`p95`/`p99` latency, time-series buckets, endpoint rollups, and top SQL/HTTP/Redis offenders |
 | `GET /api/events` | Server-Sent Events stream for live trace and storage updates |
 | `DELETE /api/traces[?include_pinned=1]` | Clear unpinned traces by default (pass `?include_pinned=1` to delete pinned traces too) |
 
@@ -188,7 +190,7 @@ make clean             # Remove build artifacts
 - `cli/`: C++20 `inspector-dump` CLI tool.
 - `ui/`: Zero-dependency HTML/CSS/JS DevTools frontend.
 - `benchmarks/`: Core microbenchmarks, PHP/FPM overhead suites, and Laravel/MySQLi verification harnesses.
-- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck21.md`).
+- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck22.md`).
 
 ## Documentation, contributing, and security
 
