@@ -22,6 +22,7 @@
         <span id="baseline-pill-text">Baseline</span>
         <button id="btn-unpin-baseline" class="pill-close" title="Clear baseline">&times;</button>
       </div>
+      <button id="btn-toggle-trends" class="btn" title="Toggle Performance Trends dashboard (T)">Trends</button>
       <button id="btn-refresh" class="btn" title="Refresh trace list (R)">Refresh</button>
       <button id="btn-clear" class="btn btn-danger" title="Clear unpinned traces (Shift+Click to also clear pinned traces)">Clear</button>
       <button id="btn-shortcuts" class="btn btn-icon" title="Keyboard shortcuts (?)">?</button>
@@ -68,7 +69,186 @@
     <section class="detail">
       <div id="empty-state" class="empty-state">
         <p>Select a request on the left or execute a PHP request with <code>inspector.enabled=1</code>.</p>
-        <p class="muted hint-line">Press <kbd>?</kbd> for shortcuts · <kbd>B</kbd> to toggle sidebar.</p>
+        <p class="muted hint-line">Press <kbd>T</kbd> for Performance Trends · <kbd>?</kbd> for shortcuts · <kbd>B</kbd> to toggle sidebar.</p>
+      </div>
+
+      <div id="trends-view" class="trends-view hidden">
+        <div class="trends-header">
+          <div class="trends-title-wrap">
+            <div class="trends-title">
+              <span>Performance Trends</span>
+              <span id="trends-scope-badge" class="badge badge-muted">1h</span>
+            </div>
+            <div id="trends-subtitle" class="muted meta-line">Aggregated latency percentiles, error rate, and top offenders across stored traces.</div>
+          </div>
+          <div class="trends-controls">
+            <div id="trends-window-group" class="segmented" title="Select aggregation time window">
+              <button class="seg-btn" data-trends-window="15m">15m</button>
+              <button class="seg-btn active" data-trends-window="1h">1h</button>
+              <button class="seg-btn" data-trends-window="6h">6h</button>
+              <button class="seg-btn" data-trends-window="24h">24h</button>
+              <button class="seg-btn" data-trends-window="7d">7d</button>
+              <button class="seg-btn" data-trends-window="all">All</button>
+            </div>
+            <div id="trends-ep-pill" class="baseline-pill hidden">
+              <span id="trends-ep-pill-text"></span>
+              <button id="btn-clear-trends-ep" class="pill-close" title="Clear endpoint filter">&times;</button>
+            </div>
+            <button id="btn-trends-refresh" class="btn btn-sm" title="Refresh trends (R)">Refresh</button>
+            <button id="btn-trends-back" class="btn btn-sm" title="Return to trace detail (T)">Back to Trace</button>
+          </div>
+        </div>
+
+        <div id="trends-notice" class="notice hidden"></div>
+        <div id="trends-kpi-strip" class="kpi-strip"></div>
+
+        <div class="trends-chart-card">
+          <div class="trends-chart-head">
+            <h3>Latency &amp; Throughput Timeline</h3>
+            <div class="trends-chart-legend">
+              <span><i class="tr-dot tr-p50"></i>p50</span>
+              <span><i class="tr-dot tr-p95"></i>p95</span>
+              <span><i class="tr-dot tr-vol"></i>Requests</span>
+              <span><i class="tr-dot tr-err"></i>Errors</span>
+            </div>
+          </div>
+          <div id="trends-chart-wrap" class="trends-chart-wrap">
+            <canvas id="trends-chart"></canvas>
+            <div id="trends-chart-tooltip" class="tooltip hidden"></div>
+          </div>
+        </div>
+
+        <div class="trends-section">
+          <div class="compare-section-head">
+            <h3>Endpoints <span id="trends-ep-count" class="badge badge-muted">0</span></h3>
+            <span class="muted">Click any endpoint row to drill down · click headers to sort</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Endpoint</th>
+                  <th class="num" data-trends-sort="count">Reqs</th>
+                  <th class="num" data-trends-sort="p50">p50</th>
+                  <th class="num sorted" data-trends-sort="p95">p95</th>
+                  <th class="num" data-trends-sort="p99">p99</th>
+                  <th class="num" data-trends-sort="avg">Avg</th>
+                  <th class="num" data-trends-sort="total_time">Total</th>
+                  <th class="num" title="p50 change: second half vs first half of selected window">Trend</th>
+                  <th class="num" data-trends-sort="errors">Err %</th>
+                  <th class="num" data-trends-sort="n1">N+1</th>
+                  <th class="num">Avg Mem</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="trends-endpoints-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="trends-section">
+          <div class="compare-section-head">
+            <h3>Top Offenders Across Window</h3>
+            <div id="trends-offender-tabs" class="segmented">
+              <button class="seg-btn active" data-offender-tab="sql">SQL &amp; N+1 <span id="trends-sql-badge" class="badge badge-muted">0</span></button>
+              <button class="seg-btn" data-offender-tab="http">HTTP Services <span id="trends-http-badge" class="badge badge-muted">0</span></button>
+              <button class="seg-btn" data-offender-tab="redis">Redis Patterns <span id="trends-redis-badge" class="badge badge-muted">0</span></button>
+            </div>
+          </div>
+
+          <div id="trends-offender-sql" class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Driver</th>
+                  <th class="num">Execs</th>
+                  <th class="num">Reqs</th>
+                  <th class="num">N+1 Reqs</th>
+                  <th class="num">Errors</th>
+                  <th class="num">Total</th>
+                  <th class="num">Avg</th>
+                  <th class="num">Max</th>
+                  <th>Origin</th>
+                  <th>SQL Fingerprint</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="trends-sql-body"></tbody>
+            </table>
+          </div>
+
+          <div id="trends-offender-http" class="table-wrap hidden">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Host</th>
+                  <th>Endpoint</th>
+                  <th class="num">Calls</th>
+                  <th class="num">Reqs</th>
+                  <th class="num">Errors</th>
+                  <th class="num">Repeated</th>
+                  <th class="num">Total</th>
+                  <th class="num">Avg</th>
+                  <th class="num">Max</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="trends-http-body"></tbody>
+            </table>
+          </div>
+
+          <div id="trends-offender-redis" class="table-wrap hidden">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Client</th>
+                  <th>Command</th>
+                  <th>Key Pattern</th>
+                  <th class="num">Calls</th>
+                  <th class="num">Reqs</th>
+                  <th class="num">Hit Rate</th>
+                  <th class="num">Errors</th>
+                  <th class="num">Repeated</th>
+                  <th class="num">Total</th>
+                  <th class="num">Avg</th>
+                  <th class="num">Max</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="trends-redis-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="trends-section">
+          <div class="compare-section-head">
+            <h3>Sample Traces</h3>
+            <div id="trends-trace-mode" class="segmented">
+              <button class="seg-btn active" data-trends-traces="slowest">Slowest</button>
+              <button class="seg-btn" data-trends-traces="recent">Recent</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="num">ID</th>
+                  <th>Method</th>
+                  <th>URI</th>
+                  <th class="num">Duration</th>
+                  <th class="num">Peak Mem</th>
+                  <th class="num">SQL</th>
+                  <th class="num">HTTP</th>
+                  <th class="num">Redis</th>
+                  <th>Health</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="trends-traces-body"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
 
       <div id="trace-view" class="trace-view hidden">
@@ -367,6 +547,7 @@
         </div>
         <div class="shortcut-group">
           <h4>Navigation & Global</h4>
+          <div class="shortcut-row"><span>Toggle Performance Trends</span><span><kbd>T</kbd></span></div>
           <div class="shortcut-row"><span>Toggle Requests sidebar</span><span><kbd>B</kbd> or <kbd>Ctrl</kbd>+<kbd>B</kbd></span></div>
           <div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd> <kbd>7</kbd> <kbd>8</kbd> <kbd>9</kbd></span></div>
           <div class="shortcut-row"><span>Previous / next request</span><span><kbd>K</kbd> / <kbd>J</kbd> or <kbd>Up</kbd> / <kbd>Down</kbd></span></div>

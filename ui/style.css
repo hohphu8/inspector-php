@@ -2045,3 +2045,167 @@ input[type="search"]:focus {
   flex: 0 0 auto;
   max-height: max(180px, 50vh);
 }
+
+/* ---- Performance Trends Dashboard (CK22) ---- */
+
+.trends-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 18px 28px;
+  overflow-y: auto;
+  height: 100%;
+  min-width: 0;
+}
+
+.trends-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.trends-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.trends-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.trends-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.trends-chart-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.trends-chart-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.trends-chart-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.trends-chart-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.tr-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.tr-p50 { background: #38bdf8; }
+.tr-p95 { background: #f59e0b; }
+.tr-vol { background: rgba(59, 130, 246, 0.45); border: 1px solid #3b82f6; }
+.tr-err { background: #ef4444; }
+
+.trends-chart-wrap {
+  position: relative;
+  width: 100%;
+  height: 220px;
+  min-height: 200px;
+}
+
+#trends-chart {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+
+.trends-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.trends-section .table-wrap {
+  max-height: 360px;
+}
+
+.trends-ep-cell {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  max-width: 340px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trends-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.trend-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.trend-pill.faster {
+  background: rgba(34, 197, 94, 0.16);
+  color: #86efac;
+}
+
+.trend-pill.slower {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+}
+
+.trend-pill.flat {
+  background: rgba(148, 163, 184, 0.15);
+  color: var(--muted);
+}
+
+.trends-row-active {
+  background: rgba(59, 130, 246, 0.14) !important;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.data-table th[data-trends-sort] {
+  cursor: pointer;
+}

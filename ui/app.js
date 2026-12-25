@@ -152,6 +152,29 @@
     storageCleaning: false,
     storageFetchTimer: null,
 
+    // Performance Trends dashboard (CK22)
+    trendsOpen: false,
+    trendsWindow: ["15m", "1h", "6h", "24h", "7d", "all"].includes(initialPrefs.trendsWindow)
+      ? initialPrefs.trendsWindow
+      : "1h",
+    trendsEndpoint: "",
+    trendsSort: "p95",
+    trendsOffenderTab: "sql",
+    trendsTraceMode: "slowest",
+    trendsData: null,
+    trendsDataScope: null,
+    trendsLoading: false,
+    trendsError: "",
+    trendsAbort: null,
+    trendsSeq: 0,
+    trendsInFlight: false,
+    trendsInFlightSilent: false,
+    trendsInFlightScope: null,
+    trendsRefreshPending: false,
+    trendsFetchTimer: null,
+    trendsHoverBucket: -1,
+    trendsChartGeo: null,
+
     // Drag states
     canvasDrag: null,
     minimapDrag: null,
@@ -176,6 +199,35 @@
     btnRefresh: document.getElementById("btn-refresh"),
     btnClear: document.getElementById("btn-clear"),
     btnShortcuts: document.getElementById("btn-shortcuts"),
+    btnToggleTrends: document.getElementById("btn-toggle-trends"),
+    trendsView: document.getElementById("trends-view"),
+    trendsScopeBadge: document.getElementById("trends-scope-badge"),
+    trendsSubtitle: document.getElementById("trends-subtitle"),
+    trendsWindowGroup: document.getElementById("trends-window-group"),
+    trendsEpPill: document.getElementById("trends-ep-pill"),
+    trendsEpPillText: document.getElementById("trends-ep-pill-text"),
+    btnClearTrendsEp: document.getElementById("btn-clear-trends-ep"),
+    btnTrendsRefresh: document.getElementById("btn-trends-refresh"),
+    btnTrendsBack: document.getElementById("btn-trends-back"),
+    trendsNotice: document.getElementById("trends-notice"),
+    trendsKpiStrip: document.getElementById("trends-kpi-strip"),
+    trendsChartWrap: document.getElementById("trends-chart-wrap"),
+    trendsChart: document.getElementById("trends-chart"),
+    trendsChartTooltip: document.getElementById("trends-chart-tooltip"),
+    trendsEpCount: document.getElementById("trends-ep-count"),
+    trendsEndpointsBody: document.getElementById("trends-endpoints-body"),
+    trendsOffenderTabs: document.getElementById("trends-offender-tabs"),
+    trendsSqlBadge: document.getElementById("trends-sql-badge"),
+    trendsHttpBadge: document.getElementById("trends-http-badge"),
+    trendsRedisBadge: document.getElementById("trends-redis-badge"),
+    trendsOffenderSql: document.getElementById("trends-offender-sql"),
+    trendsOffenderHttp: document.getElementById("trends-offender-http"),
+    trendsOffenderRedis: document.getElementById("trends-offender-redis"),
+    trendsSqlBody: document.getElementById("trends-sql-body"),
+    trendsHttpBody: document.getElementById("trends-http-body"),
+    trendsRedisBody: document.getElementById("trends-redis-body"),
+    trendsTraceMode: document.getElementById("trends-trace-mode"),
+    trendsTracesBody: document.getElementById("trends-traces-body"),
     reqCount: document.getElementById("req-count"),
     traceList: document.getElementById("trace-list"),
     emptyState: document.getElementById("empty-state"),
@@ -651,8 +703,20 @@
       state.liveNeedsResync = false;
       fetchTraces(true);
       fetchStorage();
+      if (state.trendsOpen) {
+        loadTrends(true);
+      }
       showToast(added > 0 ? `Live stream resumed (+${added} traces)` : "Live stream resumed");
     } else {
+      if (state.trendsFetchTimer) {
+        clearTimeout(state.trendsFetchTimer);
+        state.trendsFetchTimer = null;
+      }
+      state.trendsRefreshPending = false;
+      if (state.trendsInFlight && state.trendsInFlightSilent && state.trendsAbort) {
+        // Keep the controller until loadTrends' finally clears the in-flight state.
+        state.trendsAbort.abort();
+      }
       showToast("Live stream paused");
     }
     updatePauseButton();
@@ -665,6 +729,7 @@
     const queryErrors = queries.reduce((acc, q) => acc + (q.error ? 1 : 0), 0);
     return {
       id: detail.summary.id,
+      summary_loaded: true,
       method: detail.summary.method,
       uri: detail.summary.uri,
       duration_ns: detail.summary.duration_ns,
@@ -701,6 +766,7 @@
   function makeBaselineFromSummary(s) {
     return {
       id: s.id,
+      summary_loaded: true,
       method: s.method,
       uri: s.uri,
       duration_ns: s.duration_ns,
@@ -744,7 +810,10 @@
     if (
       !state.baseline ||
       state.baseline.id !== baseId ||
-      (state.baseline.mem_loaded && state.baseline.err_loaded && state.baseline.redis_loaded)
+      (state.baseline.summary_loaded !== false &&
+        state.baseline.mem_loaded &&
+        state.baseline.err_loaded &&
+        state.baseline.redis_loaded)
     ) {
       return;
     }
@@ -756,22 +825,19 @@
     try {
       const resp = await fetch(`/api/traces/${baseId}`, { signal: controller.signal });
       if (seq !== state.baselineSeq || !state.baseline || state.baseline.id !== baseId) return;
+      if (resp.status === 404) {
+        clearBaselineState();
+        renderTraceList();
+        renderDetail();
+        renderActiveTab();
+        showToast(`Baseline trace #${baseId} no longer exists`);
+        return;
+      }
       if (!resp.ok) return;
       const detail = await resp.json();
       if (seq !== state.baselineSeq || !state.baseline || state.baseline.id !== baseId) return;
-      const a = detail.analysis || {};
-      state.baseline.has_memory = Boolean(a.has_memory);
-      state.baseline.has_total_net_memory = Boolean(a.has_total_net_memory);
-      state.baseline.total_net_memory_bytes = a.has_total_net_memory
-        ? a.total_net_memory_bytes
-        : null;
-      state.baseline.mem_loaded = true;
-      state.baseline.has_error_capture = a.has_error_capture !== false;
-      state.baseline.errors_truncated = Boolean(a.errors_truncated);
-      state.baseline.err_loaded = true;
-      state.baseline.has_redis_capture = a.has_redis_capture !== false;
-      state.baseline.redis_truncated = Boolean(a.redis_truncated);
-      state.baseline.redis_loaded = true;
+      state.baseline = makeBaselineSnapshot(detail);
+      renderTraceList();
       if (state.detail) {
         renderDetail();
       }
@@ -783,7 +849,10 @@
   function updateBaselineUI() {
     if (state.baseline) {
       els.baselinePillText.textContent = `Baseline #${state.baseline.id}`;
-      els.baselinePill.title = `${state.baseline.method} ${state.baseline.uri} (${fmtMs(state.baseline.duration_ns)} ms)`;
+      els.baselinePill.title =
+        state.baseline.summary_loaded === false
+          ? `Loading baseline #${state.baseline.id}...`
+          : `${state.baseline.method} ${state.baseline.uri} (${fmtMs(state.baseline.duration_ns)} ms)`;
       els.baselinePill.classList.remove("hidden");
     } else {
       els.baselinePill.classList.add("hidden");
@@ -1731,17 +1800,34 @@
     renderActiveTab();
   }
 
+  function syncMainViewVisibility() {
+    if (els.btnToggleTrends) {
+      els.btnToggleTrends.classList.toggle("btn-primary", state.trendsOpen);
+    }
+    if (state.trendsOpen) {
+      if (els.trendsView) els.trendsView.classList.remove("hidden");
+      els.emptyState.classList.add("hidden");
+      els.traceView.classList.add("hidden");
+      return;
+    }
+    if (els.trendsView) els.trendsView.classList.add("hidden");
+    if (state.detail) {
+      els.emptyState.classList.add("hidden");
+      els.traceView.classList.remove("hidden");
+    } else {
+      els.emptyState.classList.remove("hidden");
+      els.traceView.classList.add("hidden");
+    }
+  }
+
   function renderDetail() {
     const d = state.detail;
     updateBaselineUI();
     updatePinTraceUI();
+    syncMainViewVisibility();
     if (!d) {
-      els.emptyState.classList.remove("hidden");
-      els.traceView.classList.add("hidden");
       return;
     }
-    els.emptyState.classList.add("hidden");
-    els.traceView.classList.remove("hidden");
 
     const s = d.summary;
     const a = d.analysis;
@@ -1849,7 +1935,10 @@
         ? `<span class="kpi-badges">${healthBadges.join(" ")}</span>`
         : '<span class="badge badge-ok">clean</span>';
 
-    const base = state.baseline && state.baseline.id !== s.id ? state.baseline : null;
+    const base =
+      state.baseline && state.baseline.summary_loaded !== false && state.baseline.id !== s.id
+        ? state.baseline
+        : null;
     const durDelta = base
       ? formatDeltaHtml(s.duration_ns - base.duration_ns, (v) => `${fmtMs(v)} ms`, base.duration_ns)
       : "";
@@ -4621,19 +4710,26 @@
       state.compareLoading = false;
       state.compareData = data;
       if (state.baseline && state.baseline.id === baseId && data.meta) {
+        const prevSummaryLoaded = state.baseline.summary_loaded !== false;
+        const prevUri = state.baseline.uri;
+        const prevDur = state.baseline.duration_ns;
         const prevTot = state.baseline.total_net_memory_bytes;
         const prevHas = state.baseline.has_total_net_memory;
-        state.baseline.has_memory = Boolean(data.meta.base_has_memory);
-        state.baseline.has_total_net_memory = Boolean(data.meta.base_has_total_net_memory);
-        state.baseline.total_net_memory_bytes = data.meta.base_has_total_net_memory
-          ? data.meta.base_net_memory_bytes
-          : null;
         const prevErrCap = state.baseline.has_error_capture;
         const prevErrTrunc = state.baseline.errors_truncated;
         const prevErrLoaded = state.baseline.err_loaded;
         const prevRedisCap = state.baseline.has_redis_capture;
         const prevRedisTrunc = state.baseline.redis_truncated;
         const prevRedisLoaded = state.baseline.redis_loaded;
+        if (data.base) {
+          state.baseline = makeBaselineFromSummary(data.base);
+        }
+        state.baseline.summary_loaded = true;
+        state.baseline.has_memory = Boolean(data.meta.base_has_memory);
+        state.baseline.has_total_net_memory = Boolean(data.meta.base_has_total_net_memory);
+        state.baseline.total_net_memory_bytes = data.meta.base_has_total_net_memory
+          ? data.meta.base_net_memory_bytes
+          : null;
         state.baseline.has_error_capture = data.meta.base_has_error_capture !== false;
         state.baseline.errors_truncated = Boolean(data.meta.base_errors_truncated);
         state.baseline.err_loaded = true;
@@ -4643,6 +4739,9 @@
         state.baseline.mem_loaded = true;
         cancelBaselineHydration();
         if (
+          !prevSummaryLoaded ||
+          prevUri !== state.baseline.uri ||
+          prevDur !== state.baseline.duration_ns ||
           prevHas !== state.baseline.has_total_net_memory ||
           prevTot !== state.baseline.total_net_memory_bytes ||
           prevErrCap !== state.baseline.has_error_capture ||
@@ -4652,6 +4751,7 @@
           prevRedisTrunc !== state.baseline.redis_truncated ||
           prevRedisLoaded !== state.baseline.redis_loaded
         ) {
+          renderTraceList();
           renderDetail();
         }
       }
@@ -5433,6 +5533,703 @@
       </div>`;
   }
 
+  // ---- Performance Trends Dashboard (CK22, GET /api/trends) ----
+
+  function fmtTrendPctHtml(hasTrend, pct, titleExtra = "") {
+    if (!hasTrend || pct === null || pct === undefined || !Number.isFinite(pct)) {
+      return '<span class="trend-pill flat" title="Requires at least 4 requests to compare first half vs second half">N/A</span>';
+    }
+    const sign = pct > 0 ? "+" : "";
+    const rounded = `${sign}${pct.toFixed(1)}%`;
+    const cls = Math.abs(pct) < 3.0 ? "flat" : pct < 0 ? "faster" : "slower";
+    const tip = titleExtra || "p50 change from first half to second half of window (negative = faster)";
+    return `<span class="trend-pill ${cls}" title="${esc(tip)}">${rounded}</span>`;
+  }
+
+  function fmtBucketTime(epochSec, spanSec, bucketStepSec = 60) {
+    if (!epochSec) return "";
+    const d = new Date(epochSec * 1000);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    if (spanSec >= 86400 * 2) {
+      const mo = String(d.getMonth() + 1).padStart(2, "0");
+      const da = String(d.getDate()).padStart(2, "0");
+      return `${mo}/${da} ${hh}:${mm}`;
+    }
+    if (bucketStepSec < 60) {
+      return `${hh}:${mm}:${ss}`;
+    }
+    return `${hh}:${mm}`;
+  }
+
+  function currentTrendsFilterKey() {
+    return `${state.trendsWindow}|${state.trendsEndpoint}`;
+  }
+
+  function currentTrendsScopeKey() {
+    return `${state.trendsWindow}|${state.trendsEndpoint}|${state.trendsSort}`;
+  }
+
+  function openTrends() {
+    state.trendsOpen = true;
+    syncMainViewVisibility();
+    loadTrends(false);
+  }
+
+  function closeTrends(reRenderTrace = true) {
+    if (!state.trendsOpen) return;
+    state.trendsOpen = false;
+    state.trendsRefreshPending = false;
+    if (state.trendsFetchTimer) {
+      clearTimeout(state.trendsFetchTimer);
+      state.trendsFetchTimer = null;
+    }
+    if (els.trendsChartTooltip) els.trendsChartTooltip.classList.add("hidden");
+    syncMainViewVisibility();
+    if (reRenderTrace && state.detail) {
+      state.minimapCacheKey = "";
+      state.dirtyTabs.flame = true;
+      state.dirtyTabs.tree = true;
+      renderActiveTab();
+    }
+  }
+
+  function toggleTrends() {
+    if (state.trendsOpen) {
+      closeTrends(true);
+    } else {
+      openTrends();
+    }
+  }
+
+  function scheduleTrendsFetch() {
+    if (!state.trendsOpen || state.livePaused) return;
+    const reqScope = currentTrendsScopeKey();
+    if (state.trendsInFlight && state.trendsInFlightScope === reqScope) {
+      // Do not abort an in-flight fetch for the same scope; coalesce into one follow-up fetch.
+      state.trendsRefreshPending = true;
+      return;
+    }
+    if (state.trendsFetchTimer) return;
+    state.trendsFetchTimer = setTimeout(() => {
+      state.trendsFetchTimer = null;
+      if (!state.trendsOpen || state.livePaused) return;
+      if (state.trendsInFlight && state.trendsInFlightScope === currentTrendsScopeKey()) {
+        state.trendsRefreshPending = true;
+        return;
+      }
+      loadTrends(true);
+    }, 800);
+  }
+
+  async function loadTrends(silent = false) {
+    if (silent && state.livePaused) return;
+    const reqScope = currentTrendsScopeKey();
+    const reqFilterKey = currentTrendsFilterKey();
+
+    if (silent && state.trendsInFlight && state.trendsInFlightScope === reqScope) {
+      state.trendsRefreshPending = true;
+      return;
+    }
+
+    if (state.trendsFetchTimer) {
+      clearTimeout(state.trendsFetchTimer);
+      state.trendsFetchTimer = null;
+    }
+    state.trendsRefreshPending = false;
+
+    if (state.trendsAbort) {
+      state.trendsAbort.abort();
+      state.trendsAbort = null;
+    }
+    const controller = new AbortController();
+    state.trendsAbort = controller;
+    const seq = ++state.trendsSeq;
+    state.trendsInFlight = true;
+    state.trendsInFlightSilent = Boolean(silent);
+    state.trendsInFlightScope = reqScope;
+
+    // Never show metrics/actions from a different window or endpoint while loading or on error.
+    if (!state.trendsDataScope || state.trendsDataScope.filterKey !== reqFilterKey) {
+      state.trendsData = null;
+      state.trendsDataScope = null;
+      state.trendsHoverBucket = -1;
+      if (els.trendsChartTooltip) els.trendsChartTooltip.classList.add("hidden");
+    }
+
+    if (!silent) {
+      state.trendsLoading = true;
+      state.trendsError = "";
+      renderTrends();
+    }
+
+    const qs = new URLSearchParams({
+      window: state.trendsWindow,
+      sort: state.trendsSort,
+      limit: "50",
+      buckets: "30",
+    });
+    if (state.trendsEndpoint) {
+      qs.set("endpoint", state.trendsEndpoint);
+    }
+
+    try {
+      const resp = await fetch(`/api/trends?${qs.toString()}`, { signal: controller.signal });
+      if (seq !== state.trendsSeq) return;
+      if (silent && state.livePaused) return;
+      if (!resp.ok) {
+        state.trendsLoading = false;
+        state.trendsError = `Failed to load performance trends (HTTP ${resp.status}).`;
+        renderTrends();
+        return;
+      }
+      const data = await resp.json();
+      if (seq !== state.trendsSeq) return;
+      if (silent && state.livePaused) return;
+      state.trendsLoading = false;
+      state.trendsError = "";
+      state.trendsData = data;
+      state.trendsDataScope = { key: reqScope, filterKey: reqFilterKey };
+      state.trendsHoverBucket = -1;
+      renderTrends();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (seq === state.trendsSeq && !(silent && state.livePaused)) {
+        state.trendsLoading = false;
+        state.trendsError = "Failed to load performance trends (network error).";
+        renderTrends();
+      }
+    } finally {
+      if (state.trendsAbort === controller) {
+        state.trendsAbort = null;
+        state.trendsInFlight = false;
+        state.trendsInFlightSilent = false;
+        state.trendsInFlightScope = null;
+        if (state.trendsRefreshPending && state.trendsOpen && !state.livePaused && seq === state.trendsSeq) {
+          state.trendsRefreshPending = false;
+          loadTrends(true);
+        }
+      }
+    }
+  }
+
+  function renderTrendsChart() {
+    const canvas = els.trendsChart;
+    const wrap = els.trendsChartWrap;
+    if (!canvas || !wrap || !state.trendsOpen) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.max(300, Math.floor(wrap.clientWidth || 640));
+    const height = Math.max(180, Math.floor(wrap.clientHeight || 220));
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    const data = state.trendsData;
+    const buckets = (data && data.buckets) || [];
+    const totalReqs = (data && data.overview && data.overview.total_requests) || 0;
+
+    if (!data || buckets.length === 0 || totalReqs === 0) {
+      state.trendsChartGeo = null;
+      ctx.fillStyle = "#8d96ad";
+      ctx.font = '13px "Nunito", system-ui, sans-serif';
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        state.trendsLoading ? "Loading trends..." : "No traces recorded in this time window.",
+        width / 2,
+        height / 2
+      );
+      return;
+    }
+
+    const padL = 62;
+    const padR = 16;
+    const padT = 14;
+    const padB = 28;
+    const plotW = Math.max(40, width - padL - padR);
+    const plotH = Math.max(40, height - padT - padB);
+
+    let maxLatNs = 1;
+    let maxCount = 1;
+    for (const b of buckets) {
+      if (b.p95_ns > maxLatNs) maxLatNs = b.p95_ns;
+      if (b.p50_ns > maxLatNs) maxLatNs = b.p50_ns;
+      if (b.count > maxCount) maxCount = b.count;
+    }
+    maxLatNs = Math.max(1000, Math.ceil(maxLatNs * 1.12));
+
+    const yForNs = (ns) => padT + plotH - clamp(ns / maxLatNs, 0, 1) * plotH;
+    const stepW = plotW / buckets.length;
+    const xCenter = (i) => padL + (i + 0.5) * stepW;
+
+    state.trendsChartGeo = { padL, padR, padT, padB, plotW, plotH, stepW, buckets };
+
+    // Gridlines + Y-axis labels
+    ctx.strokeStyle = "rgba(51, 65, 85, 0.55)";
+    ctx.lineWidth = 1;
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = "#8d96ad";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    const yTicks = [0, 0.25, 0.5, 0.75, 1];
+    for (const f of yTicks) {
+      const y = Math.round(padT + plotH * (1 - f)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + plotW, y);
+      ctx.stroke();
+      ctx.fillText(fmtDur(maxLatNs * f), padL - 8, y);
+    }
+
+    // Hover bucket highlight column
+    if (state.trendsHoverBucket >= 0 && state.trendsHoverBucket < buckets.length) {
+      const hx = padL + state.trendsHoverBucket * stepW;
+      ctx.fillStyle = "rgba(148, 163, 184, 0.09)";
+      ctx.fillRect(hx, padT, stepW, plotH);
+    }
+
+    // Volume bars (bottom 36% of chart) + error overlay bars
+    const volMaxH = plotH * 0.36;
+    const barGap = stepW > 8 ? 2 : 0.5;
+    const barW = Math.max(2, stepW - barGap * 2);
+    for (let i = 0; i < buckets.length; i++) {
+      const b = buckets[i];
+      if (!b.count) continue;
+      const bx = padL + i * stepW + barGap;
+      const bh = Math.max(2, (b.count / maxCount) * volMaxH);
+      ctx.fillStyle = "rgba(59, 130, 246, 0.26)";
+      ctx.fillRect(bx, padT + plotH - bh, barW, bh);
+
+      if (b.error_count > 0) {
+        const eh = Math.max(3, (b.error_count / maxCount) * volMaxH);
+        ctx.fillStyle = "rgba(239, 68, 68, 0.78)";
+        ctx.fillRect(bx, padT + plotH - eh, barW, eh);
+      }
+    }
+
+    // Draw latency polylines (connect non-empty buckets)
+    const drawSeries = (getter, color, lineW) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineW;
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < buckets.length; i++) {
+        if (!buckets[i].count) continue;
+        const x = xCenter(i);
+        const y = yForNs(getter(buckets[i]));
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+
+      ctx.fillStyle = color;
+      for (let i = 0; i < buckets.length; i++) {
+        if (!buckets[i].count) continue;
+        const x = xCenter(i);
+        const y = yForNs(getter(buckets[i]));
+        const r = i === state.trendsHoverBucket ? 4.2 : 2.4;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    };
+
+    drawSeries((b) => b.p95_ns, "#f59e0b", 1.8);
+    drawSeries((b) => b.p50_ns, "#38bdf8", 2.1);
+
+    // X-axis labels
+    const spanSec = Math.max(
+      1,
+      (buckets[buckets.length - 1].bucket_end || 0) - (buckets[0].bucket_start || 0)
+    );
+    const stepSec = Math.max(1, (buckets[0].bucket_end || 0) - (buckets[0].bucket_start || 0));
+    ctx.fillStyle = "#8d96ad";
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    const labelSlots = Math.min(6, buckets.length);
+    for (let s = 0; s < labelSlots; s++) {
+      const idx =
+        labelSlots === 1
+          ? 0
+          : Math.round((s * (buckets.length - 1)) / (labelSlots - 1));
+      const b = buckets[idx];
+      ctx.fillText(fmtBucketTime(b.bucket_start, spanSec, stepSec), xCenter(idx), padT + plotH + 8);
+    }
+  }
+
+  function renderTrends() {
+    if (!els.trendsView) return;
+
+    // Update window pills
+    if (els.trendsWindowGroup) {
+      els.trendsWindowGroup.querySelectorAll("[data-trends-window]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.trendsWindow === state.trendsWindow);
+      });
+    }
+    if (els.trendsScopeBadge) {
+      els.trendsScopeBadge.textContent = state.trendsWindow === "all" ? "All time" : state.trendsWindow;
+    }
+
+    // Update active endpoint filter pill
+    if (els.trendsEpPill && els.trendsEpPillText) {
+      if (state.trendsEndpoint) {
+        els.trendsEpPillText.textContent = state.trendsEndpoint;
+        els.trendsEpPill.classList.remove("hidden");
+      } else {
+        els.trendsEpPill.classList.add("hidden");
+      }
+    }
+
+    // Update endpoint sort headers
+    els.trendsView.querySelectorAll("th[data-trends-sort]").forEach((th) => {
+      th.classList.toggle("sorted", th.dataset.trendsSort === state.trendsSort);
+    });
+
+    // Update offender sub-tabs
+    if (els.trendsOffenderTabs) {
+      els.trendsOffenderTabs.querySelectorAll("[data-offender-tab]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.offenderTab === state.trendsOffenderTab);
+      });
+    }
+    if (els.trendsOffenderSql) {
+      els.trendsOffenderSql.classList.toggle("hidden", state.trendsOffenderTab !== "sql");
+      els.trendsOffenderHttp.classList.toggle("hidden", state.trendsOffenderTab !== "http");
+      els.trendsOffenderRedis.classList.toggle("hidden", state.trendsOffenderTab !== "redis");
+    }
+
+    // Update trace mode toggle
+    if (els.trendsTraceMode) {
+      els.trendsTraceMode.querySelectorAll("[data-trends-traces]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.trendsTraces === state.trendsTraceMode);
+      });
+    }
+
+    const scopeMatches =
+      state.trendsData &&
+      state.trendsDataScope &&
+      state.trendsDataScope.filterKey === currentTrendsFilterKey();
+    const data = scopeMatches ? state.trendsData : null;
+
+    if (state.trendsError) {
+      els.trendsNotice.textContent =
+        data ? `${state.trendsError} Showing previous snapshot.` : state.trendsError;
+      els.trendsNotice.classList.remove("hidden");
+    } else if (data && data.truncated) {
+      els.trendsNotice.textContent = `Showing latest ${(data.scan_limit || 50000).toLocaleString()} traces in this window (scan cap reached).`;
+      els.trendsNotice.classList.remove("hidden");
+    } else {
+      els.trendsNotice.classList.add("hidden");
+    }
+
+    if (!data) {
+      if (els.trendsChartTooltip) els.trendsChartTooltip.classList.add("hidden");
+      els.trendsSubtitle.textContent = state.trendsError
+        ? state.trendsEndpoint
+          ? `Unable to load trends for ${state.trendsEndpoint}.`
+          : "Unable to load trends for the selected window."
+        : state.trendsEndpoint
+          ? `Loading trends for ${state.trendsEndpoint}...`
+          : "Loading performance trends...";
+      els.trendsEpCount.textContent = "0";
+      els.trendsSqlBadge.textContent = "0";
+      els.trendsHttpBadge.textContent = "0";
+      els.trendsRedisBadge.textContent = "0";
+      els.trendsKpiStrip.innerHTML =
+        `<div class="kpi"><div class="kpi-label">Status</div><div class="kpi-value muted">${state.trendsLoading ? "Loading..." : state.trendsError ? "Unavailable" : "No data"}</div></div>`;
+      els.trendsEndpointsBody.innerHTML =
+        `<tr><td colspan="12" class="muted">${state.trendsLoading ? "Loading trends..." : state.trendsError ? "Failed to load trend data." : "No trend data available."}</td></tr>`;
+      els.trendsSqlBody.innerHTML = '<tr><td colspan="11" class="muted">—</td></tr>';
+      els.trendsHttpBody.innerHTML = '<tr><td colspan="11" class="muted">—</td></tr>';
+      els.trendsRedisBody.innerHTML = '<tr><td colspan="12" class="muted">—</td></tr>';
+      els.trendsTracesBody.innerHTML = '<tr><td colspan="10" class="muted">—</td></tr>';
+      renderTrendsChart();
+      return;
+    }
+
+    const ov = data.overview || {};
+    const trendTip = ov.has_trend
+      ? `First half p50: ${fmtDur(ov.prev_p50_ns)} -> Second half p50: ${fmtDur(ov.curr_p50_ns)}`
+      : "Requires at least 4 requests in the window to compute p50 trend";
+    els.trendsSubtitle.textContent = state.trendsEndpoint
+      ? `Filtered to endpoint ${state.trendsEndpoint} · ${(ov.total_requests || 0).toLocaleString()} requests in window`
+      : `${(ov.total_requests || 0).toLocaleString()} requests across ${(ov.unique_endpoints || 0).toLocaleString()} normalized endpoints`;
+
+    const errPctStr = `${(ov.error_rate_pct || 0).toFixed(1)}%`;
+    const errCls = (ov.error_requests || 0) > 0 ? "badge-err" : "badge-ok";
+    const n1Cls = (ov.n_plus_one_requests || 0) > 0 ? "badge-err" : "badge-ok";
+    els.trendsKpiStrip.innerHTML = [
+      `<div class="kpi"><div class="kpi-label">Requests</div><div class="kpi-value">${(ov.total_requests || 0).toLocaleString()}</div><div class="kpi-delta neutral">${(ov.unique_endpoints || 0)} endpoints</div></div>`,
+      `<div class="kpi"><div class="kpi-label">p50 / p95 / p99</div><div class="kpi-value">${ov.total_requests ? `${fmtDur(ov.p50_ns)} / ${fmtDur(ov.p95_ns)} / ${fmtDur(ov.p99_ns)}` : "—"}</div><div class="kpi-delta neutral">avg ${ov.total_requests ? fmtDur(ov.avg_ns) : "—"} · max ${ov.total_requests ? fmtDur(ov.max_ns) : "—"}</div></div>`,
+      `<div class="kpi"><div class="kpi-label">p50 Trend</div><div class="kpi-value">${fmtTrendPctHtml(ov.has_trend, ov.trend_p50_pct, trendTip)}</div><div class="kpi-delta neutral">${ov.has_trend ? `${fmtDur(ov.prev_p50_ns)} &rarr; ${fmtDur(ov.curr_p50_ns)}` : "need 4+ reqs"}</div></div>`,
+      `<div class="kpi"><div class="kpi-label">Error Rate</div><div class="kpi-value"><span class="badge ${errCls}">${errPctStr}</span></div><div class="kpi-delta neutral">${(ov.error_requests || 0)} errored reqs</div></div>`,
+      `<div class="kpi"><div class="kpi-label">N+1 Requests</div><div class="kpi-value"><span class="badge ${n1Cls}">${ov.n_plus_one_requests || 0}</span></div><div class="kpi-delta neutral">${(ov.total_queries || 0).toLocaleString()} SQL · ${(ov.total_http || 0).toLocaleString()} HTTP · ${(ov.total_redis || 0).toLocaleString()} Redis</div></div>`,
+      `<div class="kpi"><div class="kpi-label">Avg Peak Mem</div><div class="kpi-value">${ov.total_requests ? fmtMem(ov.avg_memory_bytes) : "—"}</div><div class="kpi-delta neutral">max ${ov.total_requests ? fmtMem(ov.max_memory_bytes) : "—"}</div></div>`,
+    ].join("");
+
+    // Endpoints table
+    const eps = data.endpoints || [];
+    els.trendsEpCount.textContent = String(eps.length);
+    if (eps.length === 0) {
+      els.trendsEndpointsBody.innerHTML =
+        '<tr><td colspan="12" class="muted">No requests found in this window.</td></tr>';
+    } else {
+      els.trendsEndpointsBody.innerHTML = eps
+        .map((e) => {
+          const isActive = state.trendsEndpoint && state.trendsEndpoint === e.endpoint;
+          const errBadge =
+            e.error_requests > 0
+              ? `<span class="badge badge-err">${e.error_rate_pct.toFixed(1)}%</span>`
+              : '<span class="muted">0%</span>';
+          const n1Badge =
+            e.n_plus_one_requests > 0
+              ? `<span class="badge badge-err">${e.n_plus_one_requests}</span>`
+              : '<span class="muted">0</span>';
+          const canCmp = e.slowest_trace_id > 0 && e.last_trace_id > 0 && e.slowest_trace_id !== e.last_trace_id;
+          return `
+            <tr class="clickable-row${isActive ? " trends-row-active" : ""}" data-trends-ep="${esc(e.endpoint)}" title="Click to filter Trends to ${esc(e.endpoint)}">
+              <td class="trends-ep-cell" title="${esc(e.endpoint)}">${esc(e.endpoint)}</td>
+              <td class="num"><strong>${e.request_count}</strong></td>
+              <td class="num">${fmtDur(e.p50_ns)}</td>
+              <td class="num"><strong>${fmtDur(e.p95_ns)}</strong></td>
+              <td class="num">${fmtDur(e.p99_ns)}</td>
+              <td class="num">${fmtDur(e.avg_ns)}</td>
+              <td class="num">${fmtDur(e.total_ns)}</td>
+              <td class="num">${fmtTrendPctHtml(e.has_trend, e.trend_p50_pct)}</td>
+              <td class="num">${errBadge}</td>
+              <td class="num">${n1Badge}</td>
+              <td class="num">${fmtMem(e.avg_memory_bytes)}</td>
+              <td>
+                <div class="trends-actions">
+                  <button class="btn btn-xs" data-trends-inspect="${e.slowest_trace_id}" title="Inspect slowest trace #${e.slowest_trace_id}">Slowest</button>
+                  <button class="btn btn-xs" data-trends-inspect="${e.last_trace_id}" title="Inspect latest trace #${e.last_trace_id}">Latest</button>
+                  ${canCmp ? `<button class="btn btn-xs" data-trends-cmp-base="${e.last_trace_id}" data-trends-cmp-target="${e.slowest_trace_id}" title="Compare latest #${e.last_trace_id} vs slowest #${e.slowest_trace_id}">Diff</button>` : ""}
+                </div>
+              </td>
+            </tr>`;
+        })
+        .join("");
+    }
+
+    // Top SQL table
+    const topSql = data.top_sql || [];
+    els.trendsSqlBadge.textContent = String(topSql.length);
+    if (topSql.length === 0) {
+      els.trendsSqlBody.innerHTML =
+        '<tr><td colspan="11" class="muted">No SQL query stats recorded in this window.</td></tr>';
+    } else {
+      els.trendsSqlBody.innerHTML = topSql
+        .map((q) => {
+          const origin = q.origin_file ? `${q.origin_file}:${q.origin_line}` : "-";
+          const n1Html =
+            q.n_plus_one_requests > 0
+              ? `<span class="badge badge-err">${q.n_plus_one_requests}</span>`
+              : '<span class="muted">0</span>';
+          const errHtml =
+            q.error_count > 0
+              ? `<span class="badge badge-err">${q.error_count}</span>`
+              : '<span class="muted">0</span>';
+          return `
+            <tr>
+              <td>${renderSqlDriverBadge(q.driver)}</td>
+              <td class="num"><strong>${q.total_executions}</strong></td>
+              <td class="num">${q.request_count}</td>
+              <td class="num">${n1Html}</td>
+              <td class="num">${errHtml}</td>
+              <td class="num"><strong>${fmtDur(q.total_ns)}</strong></td>
+              <td class="num">${fmtDur(q.avg_ns)}</td>
+              <td class="num">${fmtDur(q.max_ns)}</td>
+              <td title="${esc(q.origin_func || "")}">${esc(origin)}</td>
+              <td class="sql-cell" title="${esc(q.fingerprint)}">${esc(q.fingerprint)}</td>
+              <td><button class="btn btn-xs" data-trends-inspect="${q.sample_trace_id}" data-trends-tab="database">Inspect</button></td>
+            </tr>`;
+        })
+        .join("");
+    }
+
+    // Top HTTP table
+    const topHttp = data.top_http || [];
+    els.trendsHttpBadge.textContent = String(topHttp.length);
+    if (topHttp.length === 0) {
+      els.trendsHttpBody.innerHTML =
+        '<tr><td colspan="11" class="muted">No outbound HTTP stats recorded in this window.</td></tr>';
+    } else {
+      els.trendsHttpBody.innerHTML = topHttp
+        .map((h) => {
+          const errHtml =
+            h.error_count > 0
+              ? `<span class="badge badge-err">${h.error_count} (${h.error_rate_pct.toFixed(0)}%)</span>`
+              : '<span class="muted">0</span>';
+          const repHtml =
+            h.repeated_requests > 0
+              ? `<span class="badge badge-warn">${h.repeated_requests}</span>`
+              : '<span class="muted">0</span>';
+          return `
+            <tr>
+              <td><span class="method-tag">${esc(h.method)}</span></td>
+              <td>${esc(h.host)}</td>
+              <td class="net-target-cell" title="${esc(h.endpoint)}">${esc(h.endpoint)}</td>
+              <td class="num"><strong>${h.total_calls}</strong></td>
+              <td class="num">${h.request_count}</td>
+              <td class="num">${errHtml}</td>
+              <td class="num">${repHtml}</td>
+              <td class="num"><strong>${fmtDur(h.total_ns)}</strong></td>
+              <td class="num">${fmtDur(h.avg_ns)}</td>
+              <td class="num">${fmtDur(h.max_ns)}</td>
+              <td><button class="btn btn-xs" data-trends-inspect="${h.sample_trace_id}" data-trends-tab="network">Inspect</button></td>
+            </tr>`;
+        })
+        .join("");
+    }
+
+    // Top Redis table
+    const topRedis = data.top_redis || [];
+    els.trendsRedisBadge.textContent = String(topRedis.length);
+    if (topRedis.length === 0) {
+      els.trendsRedisBody.innerHTML =
+        '<tr><td colspan="12" class="muted">No Redis stats recorded in this window.</td></tr>';
+    } else {
+      els.trendsRedisBody.innerHTML = topRedis
+        .map((r) => {
+          const hrHtml =
+            r.hit_rate_pct !== null && r.hit_rate_pct !== undefined
+              ? `<span class="badge ${r.hit_rate_pct >= 80 ? "badge-ok" : r.hit_rate_pct >= 50 ? "badge-warn" : "badge-err"}">${r.hit_rate_pct.toFixed(1)}%</span>`
+              : '<span class="muted">N/A</span>';
+          const errHtml =
+            r.error_count > 0
+              ? `<span class="badge badge-err">${r.error_count}</span>`
+              : '<span class="muted">0</span>';
+          const repHtml =
+            r.repeated_requests > 0
+              ? `<span class="badge badge-warn">${r.repeated_requests}</span>`
+              : '<span class="muted">0</span>';
+          return `
+            <tr>
+              <td><span class="badge badge-redis">${esc(r.client || "redis")}</span></td>
+              <td class="mono"><strong>${esc(r.command)}</strong></td>
+              <td class="net-target-cell mono" title="${esc(r.key_pattern)}">${esc(r.key_pattern || "(none)")}</td>
+              <td class="num"><strong>${r.total_calls}</strong></td>
+              <td class="num">${r.request_count}</td>
+              <td class="num" title="Hits: ${r.hit_count} / Misses: ${r.miss_count}">${hrHtml}</td>
+              <td class="num">${errHtml}</td>
+              <td class="num">${repHtml}</td>
+              <td class="num"><strong>${fmtDur(r.total_ns)}</strong></td>
+              <td class="num">${fmtDur(r.avg_ns)}</td>
+              <td class="num">${fmtDur(r.max_ns)}</td>
+              <td><button class="btn btn-xs" data-trends-inspect="${r.sample_trace_id}" data-trends-tab="redis">Inspect</button></td>
+            </tr>`;
+        })
+        .join("");
+    }
+
+    // Slowest / Recent traces table
+    const traceRows =
+      state.trendsTraceMode === "recent" ? data.recent_traces || [] : data.slowest_traces || [];
+    if (traceRows.length === 0) {
+      els.trendsTracesBody.innerHTML =
+        '<tr><td colspan="10" class="muted">No sample traces in this window.</td></tr>';
+    } else {
+      els.trendsTracesBody.innerHTML = traceRows
+        .map((t) => {
+          const badges = [];
+          if ((t.uncaught_count || 0) > 0) badges.push('<span class="badge badge-err">UNCAUGHT</span>');
+          else if ((t.error_count || 0) > 0) badges.push(`<span class="badge badge-warn">${t.error_count} err</span>`);
+          if ((t.n_plus_one_count || 0) > 0) badges.push('<span class="badge badge-err">N+1</span>');
+          if ((t.query_errors || 0) > 0) badges.push(`<span class="badge badge-err">${t.query_errors} SQL err</span>`);
+          if ((t.http_errors || 0) > 0) badges.push(`<span class="badge badge-err">${t.http_errors} HTTP err</span>`);
+          if ((t.redis_errors || 0) > 0) badges.push(`<span class="badge badge-err">${t.redis_errors} Redis err</span>`);
+          if (t.incomplete) badges.push('<span class="badge badge-warn">incomplete</span>');
+          if (badges.length === 0) badges.push('<span class="badge badge-ok">ok</span>');
+          return `
+            <tr class="clickable-row" data-trends-inspect="${t.id}">
+              <td class="num mono">#${t.id}</td>
+              <td><span class="method-tag">${esc(t.method)}</span></td>
+              <td class="trends-ep-cell" title="${esc(t.uri)}">${esc(t.uri)}</td>
+              <td class="num"><strong>${fmtDur(t.duration_ns)}</strong></td>
+              <td class="num">${fmtMem(t.peak_memory_bytes)}</td>
+              <td class="num">${t.query_count || 0}</td>
+              <td class="num">${t.http_count || 0}</td>
+              <td class="num">${t.redis_count || 0}</td>
+              <td>${badges.join(" ")}</td>
+              <td><button class="btn btn-xs" data-trends-inspect="${t.id}">Inspect</button></td>
+            </tr>`;
+        })
+        .join("");
+    }
+
+    renderTrendsChart();
+  }
+
+  function inspectTraceFromTrends(traceId, targetTab = null) {
+    if (!traceId) return;
+    if (targetTab) {
+      activateTab(targetTab);
+    }
+    closeTrends(false);
+    selectTrace(traceId);
+  }
+
+  async function comparePairFromTrends(baseId, targetId) {
+    if (!baseId || !targetId || baseId === targetId) return;
+    cancelBaselineHydration();
+    const cached = state.traces.find((t) => t.id === baseId);
+    if (cached) {
+      state.baseline = makeBaselineFromSummary(cached);
+    } else {
+      state.baseline = {
+        id: baseId,
+        summary_loaded: false,
+        method: "",
+        uri: `#${baseId}`,
+        duration_ns: 0,
+        peak_memory_bytes: 0,
+        has_memory: false,
+        has_total_net_memory: false,
+        total_net_memory_bytes: null,
+        mem_loaded: false,
+        total_calls: 0,
+        total_queries: 0,
+        total_query_ns: 0,
+        n_plus_one_groups: 0,
+        query_errors: 0,
+        total_http_requests: 0,
+        total_http_ns: 0,
+        http_errors: 0,
+        repeated_http_groups: 0,
+        total_errors: 0,
+        uncaught_count: 0,
+        has_error_capture: false,
+        errors_truncated: false,
+        err_loaded: false,
+        total_redis: 0,
+        total_redis_ns: 0,
+        redis_errors: 0,
+        has_redis_capture: false,
+        redis_truncated: false,
+        redis_loaded: false,
+      };
+    }
+    state.compareData = null;
+    state.dirtyTabs.compare = true;
+    activateTab("compare");
+    closeTrends(false);
+    selectTrace(targetId);
+    if (!state.baseline.mem_loaded || !state.baseline.err_loaded || !state.baseline.redis_loaded) {
+      hydrateBaselineMemory(baseId);
+    }
+  }
+
   // ---- SSE Live Stream ----
 
   function connectSse() {
@@ -5455,6 +6252,7 @@
         }
         // Storage describes the whole database, independent of sidebar filters.
         scheduleStorageFetch();
+        scheduleTrendsFetch();
         const filter = els.filterUri.value.trim().toLowerCase();
         if (filter && !t.uri.toLowerCase().includes(filter)) {
           return;
@@ -5502,6 +6300,7 @@
         } else {
           // Clear also publishes a storage snapshot with just_deleted=0.
           fetchTraces(false, true);
+          scheduleTrendsFetch();
         }
       } catch (_) {
         // Ignore malformed event payloads.
@@ -6203,6 +7002,137 @@
 
   els.btnToggleSidebar.addEventListener("click", toggleSidebar);
   els.btnPauseLive.addEventListener("click", toggleLivePause);
+  if (els.btnToggleTrends) {
+    els.btnToggleTrends.addEventListener("click", toggleTrends);
+  }
+  if (els.btnTrendsBack) {
+    els.btnTrendsBack.addEventListener("click", () => closeTrends(true));
+  }
+  if (els.btnTrendsRefresh) {
+    els.btnTrendsRefresh.addEventListener("click", () => {
+      loadTrends();
+      showToast("Refreshed trends");
+    });
+  }
+  if (els.btnClearTrendsEp) {
+    els.btnClearTrendsEp.addEventListener("click", () => {
+      state.trendsEndpoint = "";
+      loadTrends();
+    });
+  }
+  if (els.trendsWindowGroup) {
+    els.trendsWindowGroup.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-trends-window]");
+      if (!btn) return;
+      const win = btn.dataset.trendsWindow;
+      if (!win || win === state.trendsWindow) return;
+      state.trendsWindow = win;
+      savePrefs({ trendsWindow: win });
+      loadTrends();
+    });
+  }
+  if (els.trendsOffenderTabs) {
+    els.trendsOffenderTabs.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-offender-tab]");
+      if (!btn) return;
+      state.trendsOffenderTab = btn.dataset.offenderTab || "sql";
+      renderTrends();
+    });
+  }
+  if (els.trendsTraceMode) {
+    els.trendsTraceMode.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-trends-traces]");
+      if (!btn) return;
+      state.trendsTraceMode = btn.dataset.trendsTraces || "slowest";
+      renderTrends();
+    });
+  }
+  if (els.trendsView) {
+    els.trendsView.addEventListener("click", (e) => {
+      const sortTh = e.target.closest("th[data-trends-sort]");
+      if (sortTh) {
+        const nextSort = sortTh.dataset.trendsSort;
+        if (nextSort && nextSort !== state.trendsSort) {
+          state.trendsSort = nextSort;
+          loadTrends();
+        }
+        return;
+      }
+      const cmpBtn = e.target.closest("[data-trends-cmp-base]");
+      if (cmpBtn) {
+        e.stopPropagation();
+        comparePairFromTrends(
+          Number(cmpBtn.dataset.trendsCmpBase),
+          Number(cmpBtn.dataset.trendsCmpTarget)
+        );
+        return;
+      }
+      const inspectEl = e.target.closest("[data-trends-inspect]");
+      if (inspectEl) {
+        e.stopPropagation();
+        inspectTraceFromTrends(
+          Number(inspectEl.dataset.trendsInspect),
+          inspectEl.dataset.trendsTab || null
+        );
+        return;
+      }
+      const epRow = e.target.closest("tr[data-trends-ep]");
+      if (epRow) {
+        const ep = epRow.dataset.trendsEp || "";
+        state.trendsEndpoint = state.trendsEndpoint === ep ? "" : ep;
+        loadTrends();
+      }
+    });
+  }
+  if (els.trendsChart) {
+    els.trendsChart.addEventListener("mousemove", (e) => {
+      const geo = state.trendsChartGeo;
+      if (!geo || !geo.buckets || geo.buckets.length === 0) return;
+      const rect = els.trendsChart.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const idx = Math.floor((mx - geo.padL) / geo.stepW);
+      if (idx < 0 || idx >= geo.buckets.length) {
+        if (state.trendsHoverBucket !== -1) {
+          state.trendsHoverBucket = -1;
+          renderTrendsChart();
+        }
+        els.trendsChartTooltip.classList.add("hidden");
+        return;
+      }
+      if (state.trendsHoverBucket !== idx) {
+        state.trendsHoverBucket = idx;
+        renderTrendsChart();
+      }
+      const b = geo.buckets[idx];
+      const spanSec = Math.max(
+        1,
+        (geo.buckets[geo.buckets.length - 1].bucket_end || 0) - (geo.buckets[0].bucket_start || 0)
+      );
+      const stepSec = Math.max(1, (b.bucket_end || 0) - (b.bucket_start || 0));
+      const timeRange = `${fmtBucketTime(b.bucket_start, spanSec, stepSec)} – ${fmtBucketTime(b.bucket_end, spanSec, stepSec)}`;
+      const lines = [
+        `<strong>${esc(timeRange)}</strong>`,
+        `Requests: <strong>${b.count}</strong>${b.error_count ? ` · <span class="delta-worse">${b.error_count} err</span>` : ""}${b.n_plus_one_count ? ` · <span class="delta-worse">${b.n_plus_one_count} N+1</span>` : ""}`,
+      ];
+      if (b.count > 0) {
+        lines.push(`p50: <strong>${fmtDur(b.p50_ns)}</strong> · p95: <strong>${fmtDur(b.p95_ns)}</strong> · avg: ${fmtDur(b.avg_ns)}`);
+        const parts = [];
+        if (b.avg_query_ns > 0) parts.push(`SQL ${fmtDur(b.avg_query_ns)}`);
+        if (b.avg_http_ns > 0) parts.push(`HTTP ${fmtDur(b.avg_http_ns)}`);
+        if (b.avg_redis_ns > 0) parts.push(`Redis ${fmtDur(b.avg_redis_ns)}`);
+        if (parts.length > 0) lines.push(`<span class="muted">Avg I/O: ${parts.join(" · ")}</span>`);
+      }
+      els.trendsChartTooltip.innerHTML = lines.join("<br>");
+      els.trendsChartTooltip.style.left = `${Math.min(window.innerWidth - 320, e.clientX + 14)}px`;
+      els.trendsChartTooltip.style.top = `${Math.min(window.innerHeight - 130, e.clientY + 14)}px`;
+      els.trendsChartTooltip.classList.remove("hidden");
+    });
+    els.trendsChart.addEventListener("mouseleave", () => {
+      state.trendsHoverBucket = -1;
+      els.trendsChartTooltip.classList.add("hidden");
+      renderTrendsChart();
+    });
+  }
 
   // Sidebar drag resize
   els.sidebarResizer.addEventListener("mousedown", (e) => {
@@ -6459,6 +7389,7 @@
     }
     const item = e.target.closest(".trace-item");
     if (!item) return;
+    if (state.trendsOpen) closeTrends(false);
     selectTrace(Number(item.dataset.id));
   });
 
@@ -6489,6 +7420,9 @@
   els.btnRefresh.addEventListener("click", () => {
     fetchTraces(true);
     fetchStorage();
+    if (state.trendsOpen) {
+      loadTrends();
+    }
     if (state.activeTab === "compare" && state.compareError) {
       loadAndRenderCompare();
     }
@@ -6553,6 +7487,7 @@
       // A filter or LIMIT can hide a pinned baseline. Verify by ID on refresh.
       await fetchTraces(true, true);
       await fetchStorage();
+      if (state.trendsOpen) loadTrends();
       showToast(
         `Cleared unpinned traces (kept ${remaining} pinned) — Shift+Click Clear to delete all`
       );
@@ -6616,6 +7551,10 @@
     renderTraceList();
     renderDetail();
     fetchStorage();
+    if (state.trendsOpen) {
+      state.trendsEndpoint = "";
+      loadTrends();
+    }
     showToast("Cleared all traces");
   });
 
@@ -7479,6 +8418,15 @@
         document.activeElement.blur();
         return;
       }
+      if (state.trendsOpen) {
+        if (state.trendsEndpoint) {
+          state.trendsEndpoint = "";
+          loadTrends();
+        } else {
+          closeTrends(true);
+        }
+        return;
+      }
       if (state.rangeSelect) {
         state.rangeSelect = null;
         renderFlameOverlay();
@@ -7538,6 +8486,12 @@
       return;
     }
 
+    if (key === "t" || key === "T") {
+      e.preventDefault();
+      toggleTrends();
+      return;
+    }
+
     if (key === "1") {
       activateTab("flame");
       return;
@@ -7593,6 +8547,9 @@
     if (key === "r" || key === "R") {
       fetchTraces(true);
       fetchStorage();
+      if (state.trendsOpen) {
+        loadTrends();
+      }
       if (state.activeTab === "compare" && state.compareError) {
         loadAndRenderCompare();
       }
@@ -7638,6 +8595,9 @@
   });
 
   window.addEventListener("resize", () => {
+    if (state.trendsOpen) {
+      renderTrendsChart();
+    }
     if (!state.detail) return;
     state.minimapCacheKey = "";
     state.dirtyTabs.flame = true;
