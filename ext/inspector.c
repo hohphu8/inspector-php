@@ -47,6 +47,45 @@ static bool g_mysqli_stmts_init = false;
 static HashTable g_mysqli_multi_batches;
 static bool g_mysqli_multi_batches_init = false;
 static uint32_t g_next_mysqli_batch_id = 1;
+static HashTable g_redis_conns;
+static bool g_redis_conns_init = false;
+typedef struct inspector_redis_queued_select_t {
+    uint32_t cmd_pos;
+    uint16_t db_index;
+} inspector_redis_queued_select_t;
+typedef struct inspector_redis_selects_t {
+    inspector_redis_queued_select_t *items;
+    size_t count;
+    size_t capacity;
+} inspector_redis_selects_t;
+typedef struct inspector_redis_conn_t {
+    char host[128];
+    size_t host_len;
+    uint16_t db_index;
+    bool has_db_override;
+    bool in_pipeline;
+    bool is_multi;
+    uint32_t pipeline_cmd_count;
+    uint16_t pipeline_key_count;
+    inspector_redis_selects_t selects;
+    zend_string *shadow_last_err;
+} inspector_redis_conn_t;
+typedef struct inspector_redis_frame_t {
+    const zend_execute_data *ex;
+    zend_fiber *fiber;
+    uint8_t client;
+    uint8_t lookup_mode; /* 0=none, 1=value (GET/HGET), 2=exists (EXISTS/SISMEMBER), 3=multi (MGET/HMGET) */
+    bool is_exec;
+    bool is_predis_batch;
+    bool is_predis_raw;
+    bool is_select;
+    uint16_t select_db;
+    inspector_redis_selects_t selects;
+    zend_object *conn_obj;
+} inspector_redis_frame_t;
+static inspector_redis_frame_t *g_redis_frames = NULL;
+static size_t g_redis_frame_depth = 0;
+static size_t g_redis_frame_cap = 0;
 static HashTable g_seen_exceptions;
 static bool g_seen_exceptions_init = false;
 static void (*g_orig_throw_exception_hook)(zend_object *ex) = NULL;
@@ -264,6 +303,144 @@ static void inspector_clear_seen_exceptions(void)
     } ZEND_HASH_FOREACH_END();
     zend_hash_destroy(&g_seen_exceptions);
     g_seen_exceptions_init = false;
+}
+
+static void inspector_redis_conn_clear_shadow_err(inspector_redis_conn_t *conn)
+{
+    if (conn == NULL) {
+        return;
+    }
+    if (conn->shadow_last_err != NULL) {
+        zend_string_release(conn->shadow_last_err);
+        conn->shadow_last_err = NULL;
+    }
+}
+
+static void inspector_redis_queue_select(
+    inspector_redis_selects_t *list, uint32_t pos, uint16_t db)
+{
+    if (list->count == list->capacity) {
+        size_t n = list->capacity ? list->capacity * 2 : 4;
+        if (n <= list->capacity || n > SIZE_MAX / sizeof(*list->items)) {
+            inspector_bridge_record_dropped_redis();
+            return;
+        }
+        inspector_redis_queued_select_t *items = realloc(list->items, n * sizeof(*items));
+        if (items == NULL) {
+            inspector_bridge_record_dropped_redis();
+            return;
+        }
+        list->items = items;
+        list->capacity = n;
+    }
+    list->items[list->count++] = (inspector_redis_queued_select_t){pos, db};
+}
+
+static void inspector_redis_conn_dtor(zval *zv)
+{
+    if (Z_TYPE_P(zv) == IS_PTR && Z_PTR_P(zv) != NULL) {
+        inspector_redis_conn_t *conn = (inspector_redis_conn_t *)Z_PTR_P(zv);
+        inspector_redis_conn_clear_shadow_err(conn);
+        free(conn->selects.items);
+        efree(conn);
+        Z_PTR_P(zv) = NULL;
+    }
+}
+
+static void inspector_clear_redis_conns(void)
+{
+    if (!g_redis_conns_init) {
+        return;
+    }
+    zend_ulong obj_key;
+    ZEND_HASH_FOREACH_NUM_KEY(&g_redis_conns, obj_key) {
+        zend_weakrefs_hash_del(&g_redis_conns, zend_weakref_key_to_object(obj_key));
+    } ZEND_HASH_FOREACH_END();
+    zend_hash_destroy(&g_redis_conns);
+    g_redis_conns_init = false;
+}
+
+static void inspector_clear_redis_frames(void)
+{
+    for (size_t i = 0; i < g_redis_frame_depth; ++i) {
+        free(g_redis_frames[i].selects.items);
+    }
+    g_redis_frame_depth = 0;
+}
+
+static void inspector_free_redis_frame_buffer(void)
+{
+    inspector_clear_redis_frames();
+    free(g_redis_frames);
+    g_redis_frames = NULL;
+    g_redis_frame_depth = 0;
+    g_redis_frame_cap = 0;
+}
+
+static bool inspector_has_active_predis_batch_on_fiber(void)
+{
+    zend_fiber *cur = EG(active_fiber);
+    for (size_t i = g_redis_frame_depth; i > 0; --i) {
+        if (g_redis_frames[i - 1].is_predis_batch && g_redis_frames[i - 1].fiber == cur) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool inspector_redis_frame_push(const inspector_redis_frame_t *frame)
+{
+    if (g_redis_frame_depth >= g_redis_frame_cap) {
+        const size_t new_cap = g_redis_frame_cap > 0 ? g_redis_frame_cap * 2 : 32;
+        inspector_redis_frame_t *grown = (inspector_redis_frame_t *)realloc(
+            g_redis_frames, new_cap * sizeof(inspector_redis_frame_t));
+        if (grown == NULL) {
+            return false;
+        }
+        g_redis_frames = grown;
+        g_redis_frame_cap = new_cap;
+    }
+    g_redis_frames[g_redis_frame_depth] = *frame;
+    ++g_redis_frame_depth;
+    return true;
+}
+
+static bool inspector_redis_frame_pop(const zend_execute_data *ex,
+                                      inspector_redis_frame_t *out)
+{
+    for (size_t i = g_redis_frame_depth; i > 0; --i) {
+        if (g_redis_frames[i - 1].ex == ex) {
+            *out = g_redis_frames[i - 1];
+            if (i < g_redis_frame_depth) {
+                memmove(&g_redis_frames[i - 1],
+                        &g_redis_frames[i],
+                        (g_redis_frame_depth - i) * sizeof(inspector_redis_frame_t));
+            }
+            --g_redis_frame_depth;
+            return true;
+        }
+    }
+    return false;
+}
+
+static inspector_redis_conn_t *inspector_redis_get_conn(zend_object *obj, bool create)
+{
+    if (obj == NULL || !g_redis_conns_init) {
+        return NULL;
+    }
+    const zend_ulong wkey = zend_object_to_weakref_key(obj);
+    zval *existing = zend_hash_index_find(&g_redis_conns, wkey);
+    if (existing != NULL && Z_TYPE_P(existing) == IS_PTR) {
+        return (inspector_redis_conn_t *)Z_PTR_P(existing);
+    }
+    if (!create) {
+        return NULL;
+    }
+    inspector_redis_conn_t *conn = (inspector_redis_conn_t *)ecalloc(1, sizeof(inspector_redis_conn_t));
+    zval ptr_zv;
+    ZVAL_PTR(&ptr_zv, conn);
+    zend_weakrefs_hash_add(&g_redis_conns, obj, &ptr_zv);
+    return conn;
 }
 
 static zend_long inspector_pack_mysqli_batch(uint32_t batch_id, uint32_t query_idx)
@@ -3311,6 +3488,1746 @@ static void inspector_on_curl_multi_close_end(zend_execute_data *ex, zval *retva
     }
 }
 
+/* ---- Redis Instrumentation (CK21: phpredis + Predis) ---- */
+
+static const char *inspector_redis_client_to_str(uint8_t client)
+{
+    switch (client) {
+        case INSPECTOR_REDIS_CLIENT_PHPREDIS:
+            return "phpredis";
+        case INSPECTOR_REDIS_CLIENT_PREDIS:
+            return "predis";
+        default:
+            return "unknown";
+    }
+}
+
+static bool inspector_redis_is_ignored_phpredis_method(const zend_string *name)
+{
+    return zend_string_equals_literal_ci(name, "__construct") ||
+           zend_string_equals_literal_ci(name, "__destruct") ||
+           zend_string_equals_literal_ci(name, "setOption") ||
+           zend_string_equals_literal_ci(name, "getOption") ||
+           zend_string_equals_literal_ci(name, "getMode") ||
+           zend_string_equals_literal_ci(name, "isConnected") ||
+           zend_string_equals_literal_ci(name, "getHost") ||
+           zend_string_equals_literal_ci(name, "getPort") ||
+           zend_string_equals_literal_ci(name, "getDbNum") ||
+           zend_string_equals_literal_ci(name, "getTimeout") ||
+           zend_string_equals_literal_ci(name, "getReadTimeout") ||
+           zend_string_equals_literal_ci(name, "getPersistentID") ||
+           zend_string_equals_literal_ci(name, "getAuth") ||
+           zend_string_equals_literal_ci(name, "_prefix") ||
+           zend_string_equals_literal_ci(name, "_serialize") ||
+           zend_string_equals_literal_ci(name, "_unserialize") ||
+           zend_string_equals_literal_ci(name, "_pack") ||
+           zend_string_equals_literal_ci(name, "_unpack");
+}
+
+static bool inspector_redis_upper_cmd(const char *cmd, size_t len, char out[24])
+{
+    if (len == 0 || len >= 24) {
+        out[0] = '\0';
+        return false;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)cmd[i];
+        out[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : (char)c;
+    }
+    out[len] = '\0';
+    return true;
+}
+
+static uint8_t inspector_redis_lookup_mode_for_cmd(const char *cmd, size_t len)
+{
+    char upper[24];
+    if (!inspector_redis_upper_cmd(cmd, len, upper)) {
+        return 0;
+    }
+    if (strcmp(upper, "GET") == 0 || strcmp(upper, "HGET") == 0 ||
+        strcmp(upper, "GETDEL") == 0 || strcmp(upper, "GETEX") == 0 ||
+        strcmp(upper, "GETSET") == 0 || strcmp(upper, "LINDEX") == 0 ||
+        strcmp(upper, "ZSCORE") == 0 || strcmp(upper, "ZRANK") == 0 ||
+        strcmp(upper, "ZREVRANK") == 0) {
+        return 1;
+    }
+    if (strcmp(upper, "EXISTS") == 0 || strcmp(upper, "HEXISTS") == 0 ||
+        strcmp(upper, "SISMEMBER") == 0) {
+        return 2;
+    }
+    if (strcmp(upper, "MGET") == 0 || strcmp(upper, "GETMULTIPLE") == 0 ||
+        strcmp(upper, "HMGET") == 0) {
+        return 3;
+    }
+    return 0;
+}
+
+/* Command-aware key position policy (strict allowlist so payloads, messages, and
+ * Lua scripts are NEVER mistaken for keys):
+ *   0 = no key (ECHO, PING, AUTH, SELECT, INFO, unknown commands, ...)
+ *   1 = single key at first argument (GET, SET, HGET, INCR, EXPIRE, KEYS, ...)
+ *   2 = EVAL family (EVAL, EVAL_RO, EVALSHA, EVALSHA_RO) -> only extract if numkeys > 0
+ *   3 = MSET family (MSET, MSETNX) -> map keys ONLY (never values), or key/value pairs
+ *   4 = multi-key variadic (MGET, GETMULTIPLE, DEL, DELETE, UNLINK, EXISTS, TOUCH, WATCH)
+ */
+static uint8_t inspector_redis_cmd_key_policy(const char *cmd, size_t len)
+{
+    char upper[24];
+    if (!inspector_redis_upper_cmd(cmd, len, upper)) {
+        return 0;
+    }
+    if (strcmp(upper, "EVAL") == 0 || strcmp(upper, "EVAL_RO") == 0 ||
+        strcmp(upper, "EVALSHA") == 0 || strcmp(upper, "EVALSHA_RO") == 0) {
+        return 2;
+    }
+    if (strcmp(upper, "MSET") == 0 || strcmp(upper, "MSETNX") == 0) {
+        return 3;
+    }
+    if (strcmp(upper, "MGET") == 0 || strcmp(upper, "GETMULTIPLE") == 0 ||
+        strcmp(upper, "DEL") == 0 || strcmp(upper, "DELETE") == 0 ||
+        strcmp(upper, "UNLINK") == 0 || strcmp(upper, "EXISTS") == 0 ||
+        strcmp(upper, "TOUCH") == 0 || strcmp(upper, "WATCH") == 0) {
+        return 4;
+    }
+    /* Allowlisted first-argument key commands */
+    static const char *const kKeyFirstCmds[] = {
+        "GET", "SET", "SETEX", "PSETEX", "SETNX", "GETSET", "GETDEL", "GETEX",
+        "GETRANGE", "SETRANGE", "STRLEN", "APPEND", "INCR", "INCRBY", "INCRBYFLOAT",
+        "DECR", "DECRBY", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "EXPIRETIME",
+        "PEXPIRETIME", "PERSIST", "TTL", "PTTL", "TYPE", "DUMP", "RESTORE",
+        "RENAME", "RENAMENX", "COPY", "MOVE", "KEYS", "SORT",
+        "HGET", "HSET", "HSETNX", "HMGET", "HMSET", "HGETALL", "HDEL", "HEXISTS",
+        "HLEN", "HKEYS", "HVALS", "HINCRBY", "HINCRBYFLOAT", "HSCAN", "HRANDFIELD",
+        "HGETDEL", "HGETEX", "HSTRLEN",
+        "LPUSH", "RPUSH", "LPUSHX", "RPUSHX", "LPOP", "RPOP", "LLEN", "LRANGE",
+        "LINDEX", "LSET", "LREM", "LTRIM", "LINSERT", "LPOS", "BLPOP", "BRPOP",
+        "LMOVE", "RPOPLPUSH",
+        "SADD", "SREM", "SMEMBERS", "SISMEMBER", "SMISMEMBER", "SCARD", "SPOP",
+        "SRANDMEMBER", "SMOVE", "SINTER", "SUNION", "SDIFF", "SSCAN",
+        "ZADD", "ZREM", "ZSCORE", "ZRANK", "ZREVRANK", "ZRANGE", "ZREVRANGE",
+        "ZRANGEBYSCORE", "ZREVRANGEBYSCORE", "ZCARD", "ZCOUNT", "ZINCRBY",
+        "ZPOPMIN", "ZPOPMAX", "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZSCAN",
+        "PFADD", "PFCOUNT", "PFMERGE",
+        "GEOADD", "GEOPOS", "GEODIST", "GEORADIUS", "GEOSEARCH",
+        "XADD", "XLEN", "XRANGE", "XREVRANGE", "XDEL", "XTRIM", "XGROUP", "XACK",
+        "BITCOUNT", "BITPOS", "GETBIT", "SETBIT", "BITFIELD",
+    };
+    for (size_t i = 0; i < sizeof(kKeyFirstCmds) / sizeof(kKeyFirstCmds[0]); ++i) {
+        if (strcmp(upper, kKeyFirstCmds[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static bool inspector_zval_to_long_strict(zval *zv, zend_long *out)
+{
+    if (zv == NULL) {
+        return false;
+    }
+    ZVAL_DEREF(zv);
+    if (Z_TYPE_P(zv) == IS_LONG) {
+        *out = Z_LVAL_P(zv);
+        return true;
+    }
+    if (Z_TYPE_P(zv) == IS_STRING && Z_STRLEN_P(zv) > 0) {
+        char *end = NULL;
+        long v = strtol(Z_STRVAL_P(zv), &end, 10);
+        if (end != NULL && *end == '\0') {
+            *out = (zend_long)v;
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint8_t inspector_redis_eval_hit_miss(uint8_t lookup_mode, zval *retval)
+{
+    if (lookup_mode == 0 || retval == NULL) {
+        return INSPECTOR_REDIS_FLAG_NONE;
+    }
+    zval *rv = retval;
+    ZVAL_DEREF(rv);
+    if (lookup_mode == 1) {
+        if (Z_TYPE_P(rv) == IS_FALSE || Z_TYPE_P(rv) == IS_NULL) {
+            return INSPECTOR_REDIS_FLAG_MISS;
+        }
+        return INSPECTOR_REDIS_FLAG_HIT;
+    }
+    if (lookup_mode == 2) {
+        if (Z_TYPE_P(rv) == IS_FALSE || Z_TYPE_P(rv) == IS_NULL ||
+            (Z_TYPE_P(rv) == IS_LONG && Z_LVAL_P(rv) == 0)) {
+            return INSPECTOR_REDIS_FLAG_MISS;
+        }
+        return INSPECTOR_REDIS_FLAG_HIT;
+    }
+    if (lookup_mode == 3) {
+        if (Z_TYPE_P(rv) == IS_ARRAY) {
+            const uint32_t n = zend_hash_num_elements(Z_ARRVAL_P(rv));
+            if (n == 0) {
+                return INSPECTOR_REDIS_FLAG_NONE;
+            }
+            zval *elem;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(rv), elem) {
+                ZVAL_DEREF(elem);
+                if (Z_TYPE_P(elem) != IS_FALSE && Z_TYPE_P(elem) != IS_NULL) {
+                    return INSPECTOR_REDIS_FLAG_HIT;
+                }
+            } ZEND_HASH_FOREACH_END();
+            return INSPECTOR_REDIS_FLAG_MISS;
+        }
+        if (Z_TYPE_P(rv) == IS_FALSE || Z_TYPE_P(rv) == IS_NULL) {
+            return INSPECTOR_REDIS_FLAG_MISS;
+        }
+    }
+    return INSPECTOR_REDIS_FLAG_NONE;
+}
+
+static void inspector_redis_extract_key_from_zval(zval *zv,
+                                                  bool is_assoc_map,
+                                                  char num_buf[32],
+                                                  const char **out_key,
+                                                  size_t *out_key_len,
+                                                  uint16_t *out_key_count)
+{
+    *out_key = "";
+    *out_key_len = 0;
+    *out_key_count = 0;
+    if (zv == NULL) {
+        return;
+    }
+    ZVAL_DEREF(zv);
+    if (Z_TYPE_P(zv) == IS_STRING) {
+        *out_key = Z_STRVAL_P(zv);
+        *out_key_len = Z_STRLEN_P(zv);
+        *out_key_count = 1;
+        return;
+    }
+    if (Z_TYPE_P(zv) == IS_LONG) {
+        int n = snprintf(num_buf, 32, ZEND_LONG_FMT, Z_LVAL_P(zv));
+        if (n > 0) {
+            *out_key = num_buf;
+            *out_key_len = (size_t)n < 32 ? (size_t)n : 31;
+            *out_key_count = 1;
+        }
+        return;
+    }
+    if (Z_TYPE_P(zv) == IS_ARRAY) {
+        const uint32_t n = zend_hash_num_elements(Z_ARRVAL_P(zv));
+        *out_key_count = (n > UINT16_MAX) ? UINT16_MAX : (uint16_t)n;
+        zend_ulong num_key;
+        zend_string *str_key;
+        zval *val;
+        ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(zv), num_key, str_key, val) {
+            if (is_assoc_map) {
+                /* For MSET/MSETNX maps, ONLY inspect array keys (never values!). */
+                if (str_key != NULL) {
+                    *out_key = ZSTR_VAL(str_key);
+                    *out_key_len = ZSTR_LEN(str_key);
+                } else {
+                    int kn = snprintf(num_buf, 32, ZEND_ULONG_FMT, num_key);
+                    if (kn > 0) {
+                        *out_key = num_buf;
+                        *out_key_len = (size_t)kn < 32 ? (size_t)kn : 31;
+                    }
+                }
+                return;
+            }
+            if (val != NULL) {
+                ZVAL_DEREF(val);
+                if (Z_TYPE_P(val) == IS_STRING) {
+                    *out_key = Z_STRVAL_P(val);
+                    *out_key_len = Z_STRLEN_P(val);
+                    return;
+                }
+                if (Z_TYPE_P(val) == IS_LONG) {
+                    int kn = snprintf(num_buf, 32, ZEND_LONG_FMT, Z_LVAL_P(val));
+                    if (kn > 0) {
+                        *out_key = num_buf;
+                        *out_key_len = (size_t)kn < 32 ? (size_t)kn : 31;
+                    }
+                    return;
+                }
+            }
+            break;
+        } ZEND_HASH_FOREACH_END();
+    }
+}
+
+/* Read a declared non-static, non-virtual property directly from the object's
+ * property table by walking the class hierarchy. Never invokes __get / __isset. */
+static zval *inspector_read_declared_prop(zend_object *obj, const char *name, size_t len)
+{
+    if (obj == NULL || obj->ce == NULL) {
+        return NULL;
+    }
+    for (zend_class_entry *ce = obj->ce; ce != NULL; ce = ce->parent) {
+        zend_property_info *pi = zend_hash_str_find_ptr(&ce->properties_info, name, len);
+        if (pi != NULL && !(pi->flags & ZEND_ACC_STATIC)
+#ifdef ZEND_ACC_VIRTUAL
+            && !(pi->flags & ZEND_ACC_VIRTUAL)
+#endif
+        ) {
+            zval *zv = OBJ_PROP(obj, pi->offset);
+            if (zv != NULL && Z_TYPE_P(zv) != IS_UNDEF) {
+                ZVAL_DEREF(zv);
+                return zv;
+            }
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static bool inspector_ce_matches_or_implements(const zend_class_entry *ce,
+                                               const char *target,
+                                               size_t target_len)
+{
+    for (const zend_class_entry *cur = ce; cur != NULL; cur = cur->parent) {
+        if (cur->name != NULL && ZSTR_LEN(cur->name) == target_len &&
+            strncasecmp(ZSTR_VAL(cur->name), target, target_len) == 0) {
+            return true;
+        }
+        for (uint32_t i = 0; i < cur->num_interfaces; ++i) {
+            const zend_class_entry *iface = cur->interfaces[i];
+            if (iface != NULL && iface->name != NULL && ZSTR_LEN(iface->name) == target_len &&
+                strncasecmp(ZSTR_VAL(iface->name), target, target_len) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool inspector_is_predis_error_response(zval *zv)
+{
+    if (zv == NULL) {
+        return false;
+    }
+    ZVAL_DEREF(zv);
+    if (Z_TYPE_P(zv) != IS_OBJECT) {
+        return false;
+    }
+    const zend_class_entry *ce = Z_OBJCE_P(zv);
+    return inspector_ce_matches_or_implements(
+               ce, "Predis\\Response\\ErrorInterface", sizeof("Predis\\Response\\ErrorInterface") - 1) ||
+           inspector_ce_matches_or_implements(
+               ce, "Predis\\Response\\Error", sizeof("Predis\\Response\\Error") - 1);
+}
+
+static bool inspector_predis_array_has_error_response(zval *zv)
+{
+    if (zv == NULL) {
+        return false;
+    }
+    ZVAL_DEREF(zv);
+    if (Z_TYPE_P(zv) != IS_ARRAY) {
+        return false;
+    }
+    zval *elem;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(zv), elem) {
+        if (inspector_is_predis_error_response(elem)) {
+            return true;
+        }
+    } ZEND_HASH_FOREACH_END();
+    return false;
+}
+
+/* Read-only internal probe for phpredis Redis::getLastError() / RedisCluster::getLastError().
+ * Only calls the internal C method (never userland overrides). */
+static zend_function *inspector_phpredis_internal_method(
+    zend_object *obj, const char *name, size_t len)
+{
+    /* Look through userland overrides without ever calling them. */
+    for (zend_class_entry *ce = obj->ce; ce; ce = ce->parent) {
+        if (ce->type != ZEND_INTERNAL_CLASS) continue;
+        if (!zend_string_equals_literal_ci(ce->name, "Redis") &&
+            !zend_string_equals_literal_ci(ce->name, "RedisCluster")) continue;
+        zend_function *fn = zend_hash_str_find_ptr(&ce->function_table, name, len);
+        if (fn && fn->type == ZEND_INTERNAL_FUNCTION) return fn;
+    }
+    return NULL;
+}
+
+static zend_string *inspector_phpredis_read_last_error(zend_object *obj)
+{
+    if (obj == NULL || obj->ce == NULL) {
+        return NULL;
+    }
+    zend_function *fn = inspector_phpredis_internal_method(obj, ZEND_STRL("getlasterror"));
+    if (fn == NULL) return NULL;
+    zval rv;
+    ZVAL_UNDEF(&rv);
+    zend_object *saved_ex = EG(exception);
+    EG(exception) = NULL;
+    g_in_internal_probe = true;
+    zend_call_known_function(fn, obj, obj->ce, &rv, 0, NULL, NULL);
+    g_in_internal_probe = false;
+    if (EG(exception) != NULL) {
+        zend_clear_exception();
+        if (Z_TYPE(rv) != IS_UNDEF) {
+            zval_ptr_dtor(&rv);
+            ZVAL_UNDEF(&rv);
+        }
+    }
+    EG(exception) = saved_ex;
+    if (Z_TYPE(rv) == IS_STRING && Z_STRLEN(rv) > 0) {
+        return Z_STR(rv);
+    }
+    if (Z_TYPE(rv) != IS_UNDEF) {
+        zval_ptr_dtor(&rv);
+    }
+    return NULL;
+}
+
+static void inspector_phpredis_clear_last_error_internal(zend_object *obj)
+{
+    if (obj == NULL || obj->ce == NULL) {
+        return;
+    }
+    zend_function *fn = inspector_phpredis_internal_method(obj, ZEND_STRL("clearlasterror"));
+    if (fn == NULL) return;
+    zval rv;
+    ZVAL_UNDEF(&rv);
+    zend_object *saved_ex = EG(exception);
+    EG(exception) = NULL;
+    g_in_internal_probe = true;
+    zend_call_known_function(fn, obj, obj->ce, &rv, 0, NULL, NULL);
+    g_in_internal_probe = false;
+    if (EG(exception) != NULL) {
+        zend_clear_exception();
+    }
+    if (Z_TYPE(rv) != IS_UNDEF) {
+        zval_ptr_dtor(&rv);
+    }
+    EG(exception) = saved_ex;
+}
+
+/* Snapshot any existing phpredis last error into conn->shadow_last_err and clear
+ * phpredis's internal slot so any post-command error is guaranteed to belong to
+ * THIS exact command. Userland getLastError() seamlessly sees shadow_last_err. */
+static void inspector_phpredis_prepare_error_probe(zend_object *obj)
+{
+    if (obj == NULL) {
+        return;
+    }
+    inspector_redis_conn_t *conn = inspector_redis_get_conn(obj, true);
+    if (conn == NULL) {
+        return;
+    }
+    zend_string *pre = inspector_phpredis_read_last_error(obj);
+    if (pre != NULL) {
+        if (conn->shadow_last_err != NULL) {
+            zend_string_release(conn->shadow_last_err);
+        }
+        conn->shadow_last_err = pre;
+        inspector_phpredis_clear_last_error_internal(obj);
+    }
+}
+
+static void inspector_on_phpredis_get_last_error_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (retval != NULL && Z_TYPE(ex->This) == IS_OBJECT) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_NULL) {
+            inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
+            if (conn != NULL && conn->shadow_last_err != NULL) {
+                ZVAL_STR_COPY(rv, conn->shadow_last_err);
+            }
+        }
+    }
+}
+
+static void inspector_on_phpredis_clear_last_error_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe) || EG(exception) != NULL ||
+        (retval != NULL && Z_TYPE_P(retval) == IS_FALSE)) return;
+    if (Z_TYPE(ex->This) == IS_OBJECT) {
+        inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
+        inspector_redis_conn_clear_shadow_err(conn);
+    }
+}
+
+static void inspector_on_phpredis_connect_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_phpredis_connect_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (EG(exception) == NULL && Z_TYPE(ex->This) == IS_OBJECT && ZEND_CALL_NUM_ARGS(ex) >= 1) {
+        bool ok = true;
+        if (retval != NULL) {
+            zval *rv = retval;
+            ZVAL_DEREF(rv);
+            if (Z_TYPE_P(rv) == IS_FALSE) ok = false;
+        }
+        if (ok) {
+            zval *host_zv = ZEND_CALL_ARG(ex, 1);
+            ZVAL_DEREF(host_zv);
+            if (Z_TYPE_P(host_zv) == IS_STRING && Z_STRLEN_P(host_zv) > 0) {
+                inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), true);
+                if (conn != NULL) {
+                    zend_long port = 6379;
+                    if (ZEND_CALL_NUM_ARGS(ex) >= 2) {
+                        zval *port_zv = ZEND_CALL_ARG(ex, 2);
+                        ZVAL_DEREF(port_zv);
+                        if (Z_TYPE_P(port_zv) == IS_LONG) {
+                            port = Z_LVAL_P(port_zv);
+                        }
+                    }
+                    const char *h = Z_STRVAL_P(host_zv);
+                    const size_t hlen = Z_STRLEN_P(host_zv);
+                    int n = 0;
+                    if (h[0] == '/' || strchr(h, ':') != NULL || port <= 0) {
+                        n = snprintf(conn->host, sizeof(conn->host), "%.*s", (int)hlen, h);
+                    } else {
+                        n = snprintf(conn->host, sizeof(conn->host), "%.*s:%ld",
+                                     (int)hlen, h, (long)port);
+                    }
+                    conn->host_len = (n > 0) ? ((size_t)n < sizeof(conn->host) ? (size_t)n : sizeof(conn->host) - 1) : 0;
+                    conn->db_index = 0;
+                    conn->has_db_override = false;
+                    conn->in_pipeline = false;
+                    conn->is_multi = false;
+                    conn->pipeline_cmd_count = 0;
+                    conn->pipeline_key_count = 0;
+                    conn->selects.count = 0;
+                    inspector_redis_conn_clear_shadow_err(conn);
+                }
+            }
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_phpredis_close_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_phpredis_close_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (Z_TYPE(ex->This) == IS_OBJECT) {
+        inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
+        if (conn != NULL) {
+            conn->db_index = 0;
+            conn->has_db_override = false;
+            conn->in_pipeline = false;
+            conn->is_multi = false;
+            conn->pipeline_cmd_count = 0;
+            conn->pipeline_key_count = 0;
+            conn->selects.count = 0;
+            /* close() preserves the last error until a successful reconnect. */
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_phpredis_select_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_phpredis_select_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    bool ok = (EG(exception) == NULL);
+    if (ok && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_FALSE || Z_TYPE_P(rv) == IS_NULL) {
+            ok = false;
+        }
+    }
+    if (Z_TYPE(ex->This) == IS_OBJECT) {
+        inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), true);
+        if (conn != NULL && conn->in_pipeline) {
+            if (ok) {
+                zend_long db = 0;
+                if (ZEND_CALL_NUM_ARGS(ex) >= 1 &&
+                    inspector_zval_to_long_strict(ZEND_CALL_ARG(ex, 1), &db) &&
+                    db >= 0 && db <= UINT16_MAX) {
+                    inspector_redis_queue_select(&conn->selects, conn->pipeline_cmd_count, (uint16_t)db);
+                }
+                if (conn->pipeline_cmd_count < UINT32_MAX) {
+                    ++conn->pipeline_cmd_count;
+                }
+            }
+        } else if (ok && conn != NULL && ZEND_CALL_NUM_ARGS(ex) >= 1) {
+            zend_long db = 0;
+            if (inspector_zval_to_long_strict(ZEND_CALL_ARG(ex, 1), &db) &&
+                db >= 0 && db <= UINT16_MAX) {
+                conn->db_index = (uint16_t)db;
+            }
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_phpredis_multi_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_phpredis_multi_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    bool ok = (EG(exception) == NULL);
+    if (ok && retval != NULL) {
+        zval *rv = retval;
+        ZVAL_DEREF(rv);
+        if (Z_TYPE_P(rv) == IS_FALSE) {
+            ok = false;
+        }
+    }
+    if (ok && Z_TYPE(ex->This) == IS_OBJECT) {
+        inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), true);
+        if (conn != NULL) {
+            bool is_pipe = zend_string_equals_literal_ci(ex->func->common.function_name, "pipeline");
+            if (!is_pipe && ZEND_CALL_NUM_ARGS(ex) >= 1) {
+                zval *mode_zv = ZEND_CALL_ARG(ex, 1);
+                ZVAL_DEREF(mode_zv);
+                /* Redis::PIPELINE == 2 in phpredis */
+                if (Z_TYPE_P(mode_zv) == IS_LONG && Z_LVAL_P(mode_zv) == 2) {
+                    is_pipe = true;
+                }
+            }
+            conn->in_pipeline = true;
+            conn->is_multi = !is_pipe;
+            conn->pipeline_cmd_count = 0;
+            conn->pipeline_key_count = 0;
+            conn->selects.count = 0;
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_phpredis_discard_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_phpredis_discard_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (Z_TYPE(ex->This) == IS_OBJECT) {
+        inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
+        if (conn != NULL) {
+            conn->in_pipeline = false;
+            conn->is_multi = false;
+            conn->pipeline_cmd_count = 0;
+            conn->pipeline_key_count = 0;
+            conn->selects.count = 0;
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static void inspector_on_phpredis_cmd_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (!INSPECTOR_G(enabled) || !inspector_bridge_is_request_active() ||
+        Z_TYPE(ex->This) != IS_OBJECT) {
+        return;
+    }
+
+    zend_object *conn_obj = Z_OBJ(ex->This);
+    inspector_redis_conn_t *conn = inspector_redis_get_conn(conn_obj, false);
+    const zend_string *fname = ex->func->common.function_name;
+    const bool is_exec = zend_string_equals_literal_ci(fname, "exec");
+    const bool is_cluster = (ex->func->common.scope != NULL &&
+                             ex->func->common.scope->name != NULL &&
+                             zend_string_equals_literal_ci(ex->func->common.scope->name, "RedisCluster"));
+
+    const uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
+    if (conn != NULL && conn->in_pipeline && !is_exec) {
+        return;
+    }
+
+    const char *cmd_str = ZSTR_VAL(fname);
+    size_t cmd_len = ZSTR_LEN(fname);
+    char num_key_buf[32];
+    const char *key_str = "";
+    size_t key_len = 0;
+    uint16_t key_count = 0;
+    uint16_t batch_size = 0;
+    uint8_t extra_flags = INSPECTOR_REDIS_FLAG_NONE;
+    bool is_raw_select = false;
+    uint16_t raw_select_db = 0;
+
+    if (is_exec) {
+        if (conn != NULL && !conn->is_multi) {
+            cmd_str = "PIPELINE";
+            cmd_len = 8;
+        } else {
+            cmd_str = "EXEC";
+            cmd_len = 4;
+        }
+        if (conn != NULL) {
+            batch_size = conn->pipeline_cmd_count > UINT16_MAX
+                ? UINT16_MAX : (uint16_t)conn->pipeline_cmd_count;
+        }
+        key_count = (conn != NULL) ? conn->pipeline_key_count : 0;
+        extra_flags |= INSPECTOR_REDIS_FLAG_PIPELINE | INSPECTOR_REDIS_FLAG_BATCH;
+    } else if (zend_string_equals_literal_ci(fname, "rawCommand")) {
+        /* Redis::rawCommand($cmd, ...$args) vs RedisCluster::rawCommand($key_or_addr, $cmd, ...$args) */
+        const uint32_t cmd_arg = is_cluster ? 2 : 1;
+        const uint32_t first_arg = cmd_arg + 1;
+        if (nargs >= cmd_arg) {
+            zval *c_zv = ZEND_CALL_ARG(ex, cmd_arg);
+            ZVAL_DEREF(c_zv);
+            if (Z_TYPE_P(c_zv) == IS_STRING && Z_STRLEN_P(c_zv) > 0) {
+                cmd_str = Z_STRVAL_P(c_zv);
+                cmd_len = Z_STRLEN_P(c_zv);
+            }
+        }
+        if (cmd_len == 6 && strncasecmp(cmd_str, "SELECT", 6) == 0 && nargs >= first_arg) {
+            zend_long db = 0;
+            if (inspector_zval_to_long_strict(ZEND_CALL_ARG(ex, first_arg), &db) &&
+                db >= 0 && db <= UINT16_MAX) {
+                is_raw_select = true;
+                raw_select_db = (uint16_t)db;
+            }
+        }
+        const uint8_t policy = inspector_redis_cmd_key_policy(cmd_str, cmd_len);
+        if (policy == 2) {
+            /* rawCommand('EVAL', $script, $numkeys, $key1, ...) */
+            if (nargs >= first_arg + 1) {
+                zend_long numkeys = 0;
+                if (inspector_zval_to_long_strict(ZEND_CALL_ARG(ex, first_arg + 1), &numkeys) &&
+                    numkeys > 0 && nargs >= first_arg + 2) {
+                    inspector_redis_extract_key_from_zval(
+                        ZEND_CALL_ARG(ex, first_arg + 2), false, num_key_buf,
+                        &key_str, &key_len, &key_count);
+                    const uint32_t avail = nargs - (first_arg + 1);
+                    const zend_long eff = (numkeys < (zend_long)avail) ? numkeys : (zend_long)avail;
+                    key_count = (eff > UINT16_MAX) ? UINT16_MAX : (uint16_t)eff;
+                }
+            }
+        } else if (policy == 3 && nargs >= first_arg) {
+            /* rawCommand('MSET', k1, v1, k2, v2, ...) */
+            inspector_redis_extract_key_from_zval(
+                ZEND_CALL_ARG(ex, first_arg), false, num_key_buf,
+                &key_str, &key_len, &key_count);
+            const uint32_t rem = nargs - cmd_arg;
+            if (rem >= 2) {
+                key_count = ((rem / 2) > UINT16_MAX) ? UINT16_MAX : (uint16_t)(rem / 2);
+            }
+        } else if (policy == 4 && nargs >= first_arg) {
+            inspector_redis_extract_key_from_zval(
+                ZEND_CALL_ARG(ex, first_arg), false, num_key_buf,
+                &key_str, &key_len, &key_count);
+            const uint32_t rem = nargs - cmd_arg;
+            if (rem > 1 && key_count <= 1) {
+                key_count = (rem > UINT16_MAX) ? UINT16_MAX : (uint16_t)rem;
+            }
+        } else if (policy == 1 && nargs >= first_arg) {
+            inspector_redis_extract_key_from_zval(
+                ZEND_CALL_ARG(ex, first_arg), false, num_key_buf,
+                &key_str, &key_len, &key_count);
+        }
+    } else if (nargs >= 1) {
+        const uint8_t policy = inspector_redis_cmd_key_policy(cmd_str, cmd_len);
+        if (policy == 2) {
+            /* PhpRedis: eval($script, $args = [], $numKeys = 0) / evalSha($sha, $args = [], $numKeys = 0) */
+            if (nargs >= 3) {
+                zend_long numkeys = 0;
+                if (inspector_zval_to_long_strict(ZEND_CALL_ARG(ex, 3), &numkeys) && numkeys > 0) {
+                    zval *args_zv = ZEND_CALL_ARG(ex, 2);
+                    ZVAL_DEREF(args_zv);
+                    if (Z_TYPE_P(args_zv) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(args_zv)) > 0) {
+                        inspector_redis_extract_key_from_zval(
+                            args_zv, false, num_key_buf, &key_str, &key_len, &key_count);
+                        const uint32_t arr_n = zend_hash_num_elements(Z_ARRVAL_P(args_zv));
+                        const zend_long eff = (numkeys < (zend_long)arr_n) ? numkeys : (zend_long)arr_n;
+                        key_count = (eff > UINT16_MAX) ? UINT16_MAX : (uint16_t)eff;
+                    }
+                }
+            }
+        } else if (policy == 3) {
+            inspector_redis_extract_key_from_zval(
+                ZEND_CALL_ARG(ex, 1), true, num_key_buf, &key_str, &key_len, &key_count);
+        } else if (policy == 4) {
+            inspector_redis_extract_key_from_zval(
+                ZEND_CALL_ARG(ex, 1), false, num_key_buf, &key_str, &key_len, &key_count);
+            if (key_count == 1 && nargs > 1) {
+                key_count = (nargs > UINT16_MAX) ? UINT16_MAX : (uint16_t)nargs;
+            }
+        } else if (policy == 1) {
+            inspector_redis_extract_key_from_zval(
+                ZEND_CALL_ARG(ex, 1), false, num_key_buf, &key_str, &key_len, &key_count);
+        }
+    }
+
+    const uint8_t lookup_mode =
+        is_exec ? 0 : inspector_redis_lookup_mode_for_cmd(cmd_str, cmd_len);
+
+    const char *origin_file = "";
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    inspector_phpredis_prepare_error_probe(conn_obj);
+
+    inspector_redis_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ex = ex;
+    frame.fiber = EG(active_fiber);
+    frame.client = INSPECTOR_REDIS_CLIENT_PHPREDIS;
+    frame.lookup_mode = lookup_mode;
+    frame.is_exec = is_exec;
+    frame.is_select = is_raw_select;
+    frame.select_db = raw_select_db;
+    frame.conn_obj = conn_obj;
+
+    if (!inspector_redis_frame_push(&frame)) {
+        inspector_bridge_record_dropped_redis();
+        return;
+    }
+
+    inspector_bridge_redis_begin((uintptr_t)ex,
+                                 INSPECTOR_REDIS_CLIENT_PHPREDIS,
+                                 cmd_str,
+                                 cmd_len,
+                                 key_str,
+                                 key_len,
+                                 key_count,
+                                 batch_size,
+                                 conn != NULL ? conn->db_index : 0,
+                                 conn != NULL ? conn->host : "",
+                                 conn != NULL ? conn->host_len : 0,
+                                 origin_file,
+                                 origin_file_len,
+                                 origin_line,
+                                 func_buf,
+                                 func_len,
+                                 extra_flags);
+}
+
+static void inspector_phpredis_queued_end(zend_execute_data *ex, zval *retval)
+{
+    /* Failed parameter validation does not append a command to the pipeline. */
+    if (EG(exception) != NULL || !retval || Z_TYPE_P(retval) != IS_OBJECT ||
+        Z_TYPE(ex->This) != IS_OBJECT || Z_OBJ_P(retval) != Z_OBJ(ex->This)) return;
+    inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
+    if (conn == NULL || !conn->in_pipeline) return;
+    const zend_string *fname = ex->func->common.function_name;
+    const uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
+    const bool is_cluster = zend_string_equals_literal_ci(ex->func->common.scope->name, "RedisCluster");
+    if (zend_string_equals_literal_ci(fname, "rawCommand")) {
+        const uint32_t cmd_arg = is_cluster ? 2 : 1;
+        const uint32_t first_arg = cmd_arg + 1;
+        if (nargs >= first_arg) {
+            zval *c_zv = ZEND_CALL_ARG(ex, cmd_arg);
+            ZVAL_DEREF(c_zv);
+            if (Z_TYPE_P(c_zv) == IS_STRING && Z_STRLEN_P(c_zv) == 6 &&
+                strncasecmp(Z_STRVAL_P(c_zv), "SELECT", 6) == 0) {
+                zend_long db = 0;
+                if (inspector_zval_to_long_strict(ZEND_CALL_ARG(ex, first_arg), &db) &&
+                    db >= 0 && db <= UINT16_MAX) {
+                    inspector_redis_queue_select(&conn->selects, conn->pipeline_cmd_count, (uint16_t)db);
+                }
+            }
+        }
+    }
+    if (conn->pipeline_cmd_count < UINT32_MAX) {
+        ++conn->pipeline_cmd_count;
+    }
+    if (nargs >= 1 && conn->pipeline_key_count < UINT16_MAX) {
+        ++conn->pipeline_key_count;
+    }
+}
+
+static void inspector_on_phpredis_cmd_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    inspector_redis_frame_t frame;
+    if (inspector_redis_frame_pop(ex, &frame)) {
+        uint8_t result_flags = INSPECTOR_REDIS_FLAG_NONE;
+        inspector_redis_conn_t *conn =
+            frame.conn_obj != NULL ? inspector_redis_get_conn(frame.conn_obj, false) : NULL;
+        bool is_err = (EG(exception) != NULL);
+        if (!is_err) {
+            zend_string *post_err = inspector_phpredis_read_last_error(frame.conn_obj);
+            if (post_err != NULL) {
+                is_err = true;
+                if (conn == NULL && frame.conn_obj != NULL) {
+                    conn = inspector_redis_get_conn(frame.conn_obj, true);
+                }
+                if (conn != NULL) {
+                    if (conn->shadow_last_err != NULL) {
+                        zend_string_release(conn->shadow_last_err);
+                    }
+                    conn->shadow_last_err = post_err;
+                } else {
+                    zend_string_release(post_err);
+                }
+            }
+        }
+        if (is_err) {
+            result_flags |= INSPECTOR_REDIS_FLAG_ERROR;
+        } else {
+            result_flags |= inspector_redis_eval_hit_miss(frame.lookup_mode, retval);
+            if (frame.is_select && frame.conn_obj != NULL) {
+                bool sel_ok = true;
+                if (retval != NULL) {
+                    zval *rv = retval;
+                    ZVAL_DEREF(rv);
+                    if (Z_TYPE_P(rv) == IS_FALSE || Z_TYPE_P(rv) == IS_NULL) {
+                        sel_ok = false;
+                    }
+                }
+                if (sel_ok) {
+                    if (conn == NULL) {
+                        conn = inspector_redis_get_conn(frame.conn_obj, true);
+                    }
+                    if (conn != NULL) {
+                        conn->db_index = frame.select_db;
+                    }
+                }
+            }
+        }
+        if (frame.is_exec && conn != NULL) {
+            if (EG(exception) == NULL && retval != NULL && conn->selects.count > 0) {
+                zval *rv = retval;
+                ZVAL_DEREF(rv);
+                if (Z_TYPE_P(rv) == IS_ARRAY) {
+                    for (size_t i = 0; i < conn->selects.count; ++i) {
+                        zval *res = zend_hash_index_find(Z_ARRVAL_P(rv), conn->selects.items[i].cmd_pos);
+                        if (res != NULL) {
+                            ZVAL_DEREF(res);
+                            if (Z_TYPE_P(res) != IS_FALSE && Z_TYPE_P(res) != IS_NULL) {
+                                conn->db_index = conn->selects.items[i].db_index;
+                            }
+                        }
+                    }
+                }
+            }
+            conn->in_pipeline = false;
+            conn->is_multi = false;
+            conn->pipeline_cmd_count = 0;
+            conn->pipeline_key_count = 0;
+            conn->selects.count = 0;
+        }
+        (void)inspector_bridge_redis_end((uintptr_t)ex, result_flags, false, 0);
+    } else {
+        inspector_phpredis_queued_end(ex, retval);
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+/* Extract Predis host & db_index using ONLY declared property slots (zero magic methods!).
+ * Also returns the underlying Predis connection object so SELECT overrides can be tracked. */
+static zend_object *inspector_predis_extract_host(zend_object *client_or_conn_obj,
+                                                  char *host_buf,
+                                                  size_t host_buf_size,
+                                                  size_t *out_host_len,
+                                                  uint16_t *out_db_index)
+{
+    *out_host_len = 0;
+    *out_db_index = 0;
+    if (host_buf_size > 0) host_buf[0] = '\0';
+    if (client_or_conn_obj == NULL || client_or_conn_obj->ce == NULL) {
+        return NULL;
+    }
+
+    zend_object *conn_obj = client_or_conn_obj;
+
+    /* If this is Predis\Client (or a subclass), read declared $connection directly. */
+    zval *p_conn = inspector_read_declared_prop(client_or_conn_obj, "connection", 10);
+    if (p_conn != NULL && Z_TYPE_P(p_conn) == IS_OBJECT) {
+        conn_obj = Z_OBJ_P(p_conn);
+    } else {
+        /* Fallback for test stubs exposing $conn. */
+        zval *p_conn2 = inspector_read_declared_prop(client_or_conn_obj, "conn", 4);
+        if (p_conn2 != NULL && Z_TYPE_P(p_conn2) == IS_OBJECT) {
+            conn_obj = Z_OBJ_P(p_conn2);
+        }
+    }
+
+    if (conn_obj != NULL && conn_obj->ce != NULL) {
+        zval *p_params = inspector_read_declared_prop(conn_obj, "parameters", 10);
+        if (p_params == NULL) {
+            p_params = inspector_read_declared_prop(conn_obj, "params", 6);
+        }
+        if (p_params != NULL && Z_TYPE_P(p_params) == IS_OBJECT) {
+            zend_object *par_obj = Z_OBJ_P(p_params);
+            zval *p_arr = inspector_read_declared_prop(par_obj, "parameters", 10);
+            if (p_arr != NULL && Z_TYPE_P(p_arr) == IS_ARRAY) {
+                zval *h = zend_hash_str_find(Z_ARRVAL_P(p_arr), "host", 4);
+                zval *port = zend_hash_str_find(Z_ARRVAL_P(p_arr), "port", 4);
+                zval *path = zend_hash_str_find(Z_ARRVAL_P(p_arr), "path", 4);
+                zval *db = zend_hash_str_find(Z_ARRVAL_P(p_arr), "database", 8);
+                zend_long db_val = 0;
+                if (db != NULL && inspector_zval_to_long_strict(db, &db_val) &&
+                    db_val >= 0 && db_val <= UINT16_MAX) {
+                    *out_db_index = (uint16_t)db_val;
+                }
+                int n = 0;
+                if (path != NULL) {
+                    ZVAL_DEREF(path);
+                }
+                if (h != NULL) {
+                    ZVAL_DEREF(h);
+                }
+                if (path != NULL && Z_TYPE_P(path) == IS_STRING && Z_STRLEN_P(path) > 0) {
+                    n = snprintf(host_buf, host_buf_size, "%.*s",
+                                 (int)Z_STRLEN_P(path), Z_STRVAL_P(path));
+                } else if (h != NULL && Z_TYPE_P(h) == IS_STRING && Z_STRLEN_P(h) > 0) {
+                    zend_long pnum = 6379;
+                    if (port != NULL) {
+                        (void)inspector_zval_to_long_strict(port, &pnum);
+                    }
+                    n = snprintf(host_buf, host_buf_size, "%.*s:%ld",
+                                 (int)Z_STRLEN_P(h), Z_STRVAL_P(h), (long)pnum);
+                }
+                if (n > 0) {
+                    *out_host_len = ((size_t)n < host_buf_size) ? (size_t)n : (host_buf_size - 1);
+                }
+            }
+        }
+        /* Apply mutable SELECT db_index override tracked per connection object. */
+        inspector_redis_conn_t *tracked = inspector_redis_get_conn(conn_obj, false);
+        if (tracked != NULL && tracked->has_db_override) {
+            *out_db_index = tracked->db_index;
+        }
+    }
+
+    return conn_obj;
+}
+
+/* Extract key & key_count from an indexed arguments HashTable using command-aware policy.
+ * base_idx is 0 for Predis Command::$arguments and 1 for Predis::executeRaw($args). */
+static void inspector_predis_extract_key_from_args_ht(HashTable *ht,
+                                                      uint32_t base_idx,
+                                                      const char *cmd_str,
+                                                      size_t cmd_len,
+                                                      char num_key_buf[32],
+                                                      const char **out_key,
+                                                      size_t *out_key_len,
+                                                      uint16_t *out_key_count)
+{
+    *out_key = "";
+    *out_key_len = 0;
+    *out_key_count = 0;
+    if (ht == NULL) {
+        return;
+    }
+    const uint32_t total = zend_hash_num_elements(ht);
+    if (total <= base_idx) {
+        return;
+    }
+    const uint32_t argc = total - base_idx;
+    const uint8_t policy = inspector_redis_cmd_key_policy(cmd_str, cmd_len);
+    if (policy == 0) {
+        return;
+    }
+    if (policy == 2) {
+        /* EVAL/EVALSHA wire order: [script_or_sha, numkeys, key1, ...] */
+        if (argc >= 3) {
+            zval *nk_zv = zend_hash_index_find(ht, base_idx + 1);
+            zend_long numkeys = 0;
+            if (nk_zv != NULL && inspector_zval_to_long_strict(nk_zv, &numkeys) && numkeys > 0) {
+                zval *k_zv = zend_hash_index_find(ht, base_idx + 2);
+                if (k_zv != NULL) {
+                    inspector_redis_extract_key_from_zval(
+                        k_zv, false, num_key_buf, out_key, out_key_len, out_key_count);
+                    const uint32_t avail = argc - 2;
+                    const zend_long eff = (numkeys < (zend_long)avail) ? numkeys : (zend_long)avail;
+                    *out_key_count = (eff > UINT16_MAX) ? UINT16_MAX : (uint16_t)eff;
+                }
+            }
+        }
+        return;
+    }
+    zval *first = zend_hash_index_find(ht, base_idx);
+    if (first == NULL) {
+        return;
+    }
+    if (policy == 3) {
+        /* MSET / MSETNX: either [map] or [k1, v1, k2, v2, ...] */
+        ZVAL_DEREF(first);
+        if (Z_TYPE_P(first) == IS_ARRAY) {
+            inspector_redis_extract_key_from_zval(
+                first, true, num_key_buf, out_key, out_key_len, out_key_count);
+        } else {
+            inspector_redis_extract_key_from_zval(
+                first, false, num_key_buf, out_key, out_key_len, out_key_count);
+            if (argc >= 2) {
+                *out_key_count = ((argc / 2) > UINT16_MAX) ? UINT16_MAX : (uint16_t)(argc / 2);
+            }
+        }
+        return;
+    }
+    inspector_redis_extract_key_from_zval(
+        first, false, num_key_buf, out_key, out_key_len, out_key_count);
+    if (policy == 4 && *out_key_count <= 1 && argc > 1) {
+        *out_key_count = (argc > UINT16_MAX) ? UINT16_MAX : (uint16_t)argc;
+    }
+}
+
+static void inspector_on_predis_execute_command_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (!INSPECTOR_G(enabled) || !inspector_bridge_is_request_active() ||
+        inspector_has_active_predis_batch_on_fiber() || ZEND_CALL_NUM_ARGS(ex) < 1) {
+        return;
+    }
+
+    zval *cmd_zv = ZEND_CALL_ARG(ex, 1);
+    ZVAL_DEREF(cmd_zv);
+    if (Z_TYPE_P(cmd_zv) != IS_OBJECT) {
+        return;
+    }
+    zend_object *cmd_obj = Z_OBJ_P(cmd_zv);
+
+    /* Extract command ID purely from declared properties or class name (zero PHP calls!). */
+    const char *cmd_str = "";
+    size_t cmd_len = 0;
+    zval *p_id = inspector_read_declared_prop(cmd_obj, "commandID", 9);
+    if (p_id == NULL) {
+        p_id = inspector_read_declared_prop(cmd_obj, "id", 2);
+    }
+    if (p_id != NULL && Z_TYPE_P(p_id) == IS_STRING && Z_STRLEN_P(p_id) > 0) {
+        cmd_str = Z_STRVAL_P(p_id);
+        cmd_len = Z_STRLEN_P(p_id);
+    } else if (inspector_ce_matches_or_implements(
+                   cmd_obj->ce, "Predis\\Command\\ScriptCommand",
+                   sizeof("Predis\\Command\\ScriptCommand") - 1)) {
+        cmd_str = "EVALSHA";
+        cmd_len = 7;
+    } else if (cmd_obj->ce != NULL && cmd_obj->ce->name != NULL) {
+        const char *full = ZSTR_VAL(cmd_obj->ce->name);
+        const char *slash = strrchr(full, '\\');
+        cmd_str = (slash != NULL) ? (slash + 1) : full;
+        cmd_len = strlen(cmd_str);
+        /* Predis uses trailing '_' for PHP reserved words like EVAL_, ECHO_. */
+        if (cmd_len > 1 && cmd_str[cmd_len - 1] == '_') {
+            --cmd_len;
+        }
+    }
+
+    /* Extract arguments purely from declared property slots (never call getArguments()!). */
+    zval *p_args = inspector_read_declared_prop(cmd_obj, "arguments", 9);
+    if (p_args == NULL) {
+        p_args = inspector_read_declared_prop(cmd_obj, "args", 4);
+    }
+
+    char num_key_buf[32];
+    const char *key_str = "";
+    size_t key_len = 0;
+    uint16_t key_count = 0;
+    bool is_select = (cmd_len == 6 && strncasecmp(cmd_str, "SELECT", 6) == 0);
+    uint16_t select_db = 0;
+    bool has_select_db = false;
+
+    if (p_args != NULL && Z_TYPE_P(p_args) == IS_ARRAY) {
+        if (is_select) {
+            zval *db_zv = zend_hash_index_find(Z_ARRVAL_P(p_args), 0);
+            zend_long db_val = 0;
+            if (db_zv != NULL && inspector_zval_to_long_strict(db_zv, &db_val) &&
+                db_val >= 0 && db_val <= UINT16_MAX) {
+                select_db = (uint16_t)db_val;
+                has_select_db = true;
+            }
+        } else if (cmd_len > 0) {
+            inspector_predis_extract_key_from_args_ht(
+                Z_ARRVAL_P(p_args), 0, cmd_str, cmd_len, num_key_buf,
+                &key_str, &key_len, &key_count);
+        }
+    }
+
+    if (cmd_len > 0) {
+        char host_buf[128];
+        size_t host_len = 0;
+        uint16_t db_index = 0;
+        zend_object *conn_obj = NULL;
+        if (Z_TYPE(ex->This) == IS_OBJECT) {
+            conn_obj = inspector_predis_extract_host(
+                Z_OBJ(ex->This), host_buf, sizeof(host_buf), &host_len, &db_index);
+        }
+
+        const char *origin_file = "";
+        size_t origin_file_len = 0;
+        uint32_t origin_line = 0;
+        char func_buf[256];
+        size_t func_len = 0;
+        inspector_resolve_origin(
+            ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+        inspector_redis_frame_t frame;
+        memset(&frame, 0, sizeof(frame));
+        frame.ex = ex;
+        frame.fiber = EG(active_fiber);
+        frame.client = INSPECTOR_REDIS_CLIENT_PREDIS;
+        frame.lookup_mode = inspector_redis_lookup_mode_for_cmd(cmd_str, cmd_len);
+        frame.is_select = is_select && has_select_db;
+        frame.select_db = select_db;
+        frame.conn_obj = conn_obj;
+
+        if (inspector_redis_frame_push(&frame)) {
+            inspector_bridge_redis_begin((uintptr_t)ex,
+                                         INSPECTOR_REDIS_CLIENT_PREDIS,
+                                         cmd_str,
+                                         cmd_len,
+                                         key_str,
+                                         key_len,
+                                         key_count,
+                                         0,
+                                         db_index,
+                                         host_buf,
+                                         host_len,
+                                         origin_file,
+                                         origin_file_len,
+                                         origin_line,
+                                         func_buf,
+                                         func_len,
+                                         INSPECTOR_REDIS_FLAG_NONE);
+        } else {
+            inspector_bridge_record_dropped_redis();
+        }
+    }
+}
+
+static void inspector_on_predis_execute_raw_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (!INSPECTOR_G(enabled) || !inspector_bridge_is_request_active() ||
+        inspector_has_active_predis_batch_on_fiber() || ZEND_CALL_NUM_ARGS(ex) < 1) {
+        return;
+    }
+
+    zval *args_zv = ZEND_CALL_ARG(ex, 1);
+    ZVAL_DEREF(args_zv);
+    if (Z_TYPE_P(args_zv) != IS_ARRAY) {
+        return;
+    }
+    zval *cmd_el = zend_hash_index_find(Z_ARRVAL_P(args_zv), 0);
+    if (cmd_el == NULL) return;
+    ZVAL_DEREF(cmd_el);
+    if (Z_TYPE_P(cmd_el) != IS_STRING || Z_STRLEN_P(cmd_el) == 0) {
+        return;
+    }
+    const char *cmd_str = Z_STRVAL_P(cmd_el);
+    const size_t cmd_len = Z_STRLEN_P(cmd_el);
+
+    char num_key_buf[32];
+    const char *key_str = "";
+    size_t key_len = 0;
+    uint16_t key_count = 0;
+    bool is_select = (cmd_len == 6 && strncasecmp(cmd_str, "SELECT", 6) == 0);
+    uint16_t select_db = 0;
+    bool has_select_db = false;
+
+    if (is_select) {
+        zval *db_zv = zend_hash_index_find(Z_ARRVAL_P(args_zv), 1);
+        zend_long db_val = 0;
+        if (db_zv != NULL && inspector_zval_to_long_strict(db_zv, &db_val) &&
+            db_val >= 0 && db_val <= UINT16_MAX) {
+            select_db = (uint16_t)db_val;
+            has_select_db = true;
+        }
+    } else {
+        inspector_predis_extract_key_from_args_ht(
+            Z_ARRVAL_P(args_zv), 1, cmd_str, cmd_len, num_key_buf,
+            &key_str, &key_len, &key_count);
+    }
+
+    char host_buf[128];
+    size_t host_len = 0;
+    uint16_t db_index = 0;
+    zend_object *conn_obj = NULL;
+    if (Z_TYPE(ex->This) == IS_OBJECT) {
+        conn_obj = inspector_predis_extract_host(
+            Z_OBJ(ex->This), host_buf, sizeof(host_buf), &host_len, &db_index);
+    }
+
+    const char *origin_file = "";
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    inspector_redis_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ex = ex;
+    frame.fiber = EG(active_fiber);
+    frame.client = INSPECTOR_REDIS_CLIENT_PREDIS;
+    frame.lookup_mode = inspector_redis_lookup_mode_for_cmd(cmd_str, cmd_len);
+    frame.is_predis_raw = true;
+    frame.is_select = is_select && has_select_db;
+    frame.select_db = select_db;
+    frame.conn_obj = conn_obj;
+
+    if (inspector_redis_frame_push(&frame)) {
+        inspector_bridge_redis_begin((uintptr_t)ex,
+                                     INSPECTOR_REDIS_CLIENT_PREDIS,
+                                     cmd_str,
+                                     cmd_len,
+                                     key_str,
+                                     key_len,
+                                     key_count,
+                                     0,
+                                     db_index,
+                                     host_buf,
+                                     host_len,
+                                     origin_file,
+                                     origin_file_len,
+                                     origin_line,
+                                     func_buf,
+                                     func_len,
+                                     INSPECTOR_REDIS_FLAG_NONE);
+    } else {
+        inspector_bridge_record_dropped_redis();
+    }
+}
+
+static void inspector_on_predis_cmd_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    inspector_redis_frame_t frame;
+    if (inspector_redis_frame_pop(ex, &frame)) {
+        uint8_t result_flags = INSPECTOR_REDIS_FLAG_NONE;
+        bool is_err = (EG(exception) != NULL);
+        /* Predis assigns its optional &$error even when omitted. At userland
+         * observer end, the declared parameter slot still holds that local. */
+        if (!is_err && frame.is_predis_raw && ex->func->common.num_args >= 2) {
+            zval *err_ref = ZEND_CALL_ARG(ex, 2);
+            ZVAL_DEREF(err_ref);
+            if (Z_TYPE_P(err_ref) == IS_TRUE) {
+                is_err = true;
+            }
+        }
+        if (!is_err && retval != NULL && inspector_is_predis_error_response(retval)) {
+            is_err = true;
+        }
+        if (is_err) {
+            result_flags |= INSPECTOR_REDIS_FLAG_ERROR;
+        } else {
+            if (frame.is_select && frame.conn_obj != NULL) {
+                inspector_redis_conn_t *conn = inspector_redis_get_conn(frame.conn_obj, true);
+                if (conn != NULL) {
+                    conn->db_index = frame.select_db;
+                    conn->has_db_override = true;
+                }
+            }
+            result_flags |= inspector_redis_eval_hit_miss(frame.lookup_mode, retval);
+        }
+        (void)inspector_bridge_redis_end((uintptr_t)ex, result_flags, false, 0);
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static uint16_t inspector_zval_count_elements(zval *zv)
+{
+    if (zv == NULL) {
+        return 0;
+    }
+    ZVAL_DEREF(zv);
+    if (Z_TYPE_P(zv) == IS_ARRAY) {
+        uint32_t n = zend_hash_num_elements(Z_ARRVAL_P(zv));
+        return (n > UINT16_MAX) ? UINT16_MAX : (uint16_t)n;
+    }
+    if (Z_TYPE_P(zv) == IS_OBJECT && Z_OBJ_HT_P(zv)->count_elements != NULL) {
+        zend_long cnt = 0;
+        if (Z_OBJ_HT_P(zv)->count_elements(Z_OBJ_P(zv), &cnt) == SUCCESS && cnt > 0) {
+            return (cnt > UINT16_MAX) ? UINT16_MAX : (uint16_t)cnt;
+        }
+    }
+    return 0;
+}
+
+/* Inspect a Predis CommandInterface object purely via declared slots / class name
+ * to check whether it is a SELECT <db> command (zero PHP calls). */
+static bool inspector_predis_cmd_is_select(zval *cmd_zv, uint16_t *out_db)
+{
+    if (cmd_zv == NULL) {
+        return false;
+    }
+    ZVAL_DEREF(cmd_zv);
+    if (Z_TYPE_P(cmd_zv) != IS_OBJECT) {
+        return false;
+    }
+    zend_object *cmd_obj = Z_OBJ_P(cmd_zv);
+    const char *cmd_str = "";
+    size_t cmd_len = 0;
+    zval *p_id = inspector_read_declared_prop(cmd_obj, "commandID", 9);
+    if (p_id == NULL) {
+        p_id = inspector_read_declared_prop(cmd_obj, "id", 2);
+    }
+    if (p_id != NULL && Z_TYPE_P(p_id) == IS_STRING && Z_STRLEN_P(p_id) > 0) {
+        cmd_str = Z_STRVAL_P(p_id);
+        cmd_len = Z_STRLEN_P(p_id);
+    } else if (cmd_obj->ce != NULL && cmd_obj->ce->name != NULL) {
+        const char *full = ZSTR_VAL(cmd_obj->ce->name);
+        const char *slash = strrchr(full, '\\');
+        cmd_str = (slash != NULL) ? (slash + 1) : full;
+        cmd_len = strlen(cmd_str);
+        if (cmd_len > 1 && cmd_str[cmd_len - 1] == '_') {
+            --cmd_len;
+        }
+    }
+    if (cmd_len != 6 || strncasecmp(cmd_str, "SELECT", 6) != 0) {
+        return false;
+    }
+    zval *p_args = inspector_read_declared_prop(cmd_obj, "arguments", 9);
+    if (p_args == NULL) {
+        p_args = inspector_read_declared_prop(cmd_obj, "args", 4);
+    }
+    if (p_args != NULL && Z_TYPE_P(p_args) == IS_ARRAY) {
+        zval *db_zv = zend_hash_index_find(Z_ARRVAL_P(p_args), 0);
+        zend_long db_val = 0;
+        if (db_zv != NULL && inspector_zval_to_long_strict(db_zv, &db_val) &&
+            db_val >= 0 && db_val <= UINT16_MAX) {
+            *out_db = (uint16_t)db_val;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Non-destructively scan a Predis pipeline/transaction SplQueue or array for SELECT commands.
+ * Only iterates internal SplQueue / SplDoublyLinkedList or plain arrays (never userland Iterators). */
+static void inspector_predis_scan_queued_selects(zval *cmds_zv,
+                                                 inspector_redis_selects_t *out)
+{
+    if (cmds_zv == NULL) {
+        return;
+    }
+    ZVAL_DEREF(cmds_zv);
+    if (Z_TYPE_P(cmds_zv) == IS_ARRAY) {
+        uint32_t pos = 0;
+        zval *elem;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(cmds_zv), elem) {
+            uint16_t db = 0;
+            if (inspector_predis_cmd_is_select(elem, &db)) {
+                inspector_redis_queue_select(out, pos, db);
+            }
+            if (pos == UINT32_MAX) break;
+            ++pos;
+        } ZEND_HASH_FOREACH_END();
+        return;
+    }
+    if (Z_TYPE_P(cmds_zv) == IS_OBJECT) {
+        zend_class_entry *ce = Z_OBJCE_P(cmds_zv);
+        if (ce == NULL || ce->get_iterator == NULL ||
+            (!zend_string_equals_literal_ci(ce->name, "SplQueue") &&
+             !zend_string_equals_literal_ci(ce->name, "SplDoublyLinkedList"))) {
+            return;
+        }
+        zend_object_iterator *iter = ce->get_iterator(ce, cmds_zv, 0);
+        if (iter == NULL) {
+            return;
+        }
+        if (iter->funcs->rewind != NULL) {
+            iter->funcs->rewind(iter);
+        }
+        uint32_t pos = 0;
+        while (iter->funcs->valid(iter) == SUCCESS) {
+            zval *elem = iter->funcs->get_current_data(iter);
+            uint16_t db = 0;
+            if (elem != NULL && inspector_predis_cmd_is_select(elem, &db)) {
+                inspector_redis_queue_select(out, pos, db);
+            }
+            if (pos == UINT32_MAX) break;
+            ++pos;
+            iter->funcs->move_forward(iter);
+        }
+        zend_iterator_dtor(iter);
+    }
+}
+
+static void inspector_on_predis_pipeline_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (!INSPECTOR_G(enabled) || !inspector_bridge_is_request_active() ||
+        inspector_has_active_predis_batch_on_fiber()) {
+        return;
+    }
+
+    inspector_redis_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ex = ex;
+    frame.fiber = EG(active_fiber);
+    frame.client = INSPECTOR_REDIS_CLIENT_PREDIS;
+    frame.is_predis_batch = true;
+
+    uint16_t batch_size = 0;
+    if (ZEND_CALL_NUM_ARGS(ex) >= 2) {
+        zval *cmds_zv = ZEND_CALL_ARG(ex, 2);
+        batch_size = inspector_zval_count_elements(cmds_zv);
+        inspector_predis_scan_queued_selects(
+            cmds_zv, &frame.selects);
+    }
+
+    char host_buf[128];
+    size_t host_len = 0;
+    uint16_t db_index = 0;
+    if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
+        zval *conn_zv = ZEND_CALL_ARG(ex, 1);
+        ZVAL_DEREF(conn_zv);
+        if (Z_TYPE_P(conn_zv) == IS_OBJECT) {
+            frame.conn_obj = inspector_predis_extract_host(
+                Z_OBJ_P(conn_zv), host_buf, sizeof(host_buf), &host_len, &db_index);
+        }
+    }
+
+    const bool is_atomic = (ex->func->common.scope != NULL &&
+                            ex->func->common.scope->name != NULL &&
+                            zend_string_equals_literal_ci(ex->func->common.scope->name, "Predis\\Pipeline\\Atomic"));
+    const char *cmd_str = is_atomic ? "EXEC" : "PIPELINE";
+    const size_t cmd_len = is_atomic ? 4 : 8;
+
+    const char *origin_file = "";
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    if (inspector_redis_frame_push(&frame)) {
+        inspector_bridge_redis_begin((uintptr_t)ex,
+                                     INSPECTOR_REDIS_CLIENT_PREDIS,
+                                     cmd_str,
+                                     cmd_len,
+                                     "",
+                                     0,
+                                     batch_size,
+                                     batch_size,
+                                     db_index,
+                                     host_buf,
+                                     host_len,
+                                     origin_file,
+                                     origin_file_len,
+                                     origin_line,
+                                     func_buf,
+                                     func_len,
+                                     INSPECTOR_REDIS_FLAG_PIPELINE | INSPECTOR_REDIS_FLAG_BATCH);
+    } else {
+        free(frame.selects.items);
+        inspector_bridge_record_dropped_redis();
+    }
+}
+
+static void inspector_on_predis_pipeline_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    inspector_redis_frame_t frame;
+    if (inspector_redis_frame_pop(ex, &frame)) {
+        const bool is_err = (EG(exception) != NULL) ||
+                            inspector_predis_array_has_error_response(retval);
+        const uint8_t result_flags =
+            is_err ? INSPECTOR_REDIS_FLAG_ERROR : INSPECTOR_REDIS_FLAG_NONE;
+        uint16_t batch_override = 0;
+        if (retval != NULL) {
+            zval *rv = retval;
+            ZVAL_DEREF(rv);
+            if (Z_TYPE_P(rv) == IS_ARRAY) {
+                uint32_t n = zend_hash_num_elements(Z_ARRVAL_P(rv));
+                if (n > 0) {
+                    batch_override = (n > UINT16_MAX) ? UINT16_MAX : (uint16_t)n;
+                }
+                if (EG(exception) == NULL && frame.conn_obj != NULL && frame.selects.count > 0) {
+                    inspector_redis_conn_t *conn = NULL;
+                    for (size_t i = 0; i < frame.selects.count; ++i) {
+                        zval *res = zend_hash_index_find(Z_ARRVAL_P(rv), frame.selects.items[i].cmd_pos);
+                        if (res != NULL) {
+                            ZVAL_DEREF(res);
+                            if (!inspector_is_predis_error_response(res) &&
+                                Z_TYPE_P(res) != IS_FALSE && Z_TYPE_P(res) != IS_NULL) {
+                                if (conn == NULL) {
+                                    conn = inspector_redis_get_conn(frame.conn_obj, true);
+                                }
+                                if (conn != NULL) {
+                                    conn->db_index = frame.selects.items[i].db_index;
+                                    conn->has_db_override = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        free(frame.selects.items);
+        (void)inspector_bridge_redis_end((uintptr_t)ex, result_flags, false, batch_override);
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
+static bool inspector_predis_exec_strategy(const zend_string *scope)
+{
+    return zend_string_equals_literal_ci(scope, "Predis\\Transaction\\Strategy\\NonClusterConnectionStrategy") ||
+           zend_string_equals_literal_ci(scope, "Predis\\Transaction\\Strategy\\ClusterConnectionStrategy");
+}
+
+static void inspector_on_predis_tx_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+    if (!INSPECTOR_G(enabled) || !inspector_bridge_is_request_active() ||
+        inspector_has_active_predis_batch_on_fiber() || Z_TYPE(ex->This) != IS_OBJECT) {
+        return;
+    }
+
+    zend_object *tx_obj = Z_OBJ(ex->This);
+    /* Predis 3 uses a strategy for the actual EXEC. The enclosing execute()
+     * also runs arbitrary application callbacks and may never send EXEC.
+     * Keep using MultiExec::execute() for clients without this strategy. */
+    if (zend_string_equals_literal_ci(ex->func->common.function_name, "executeTransaction")) {
+        zend_execute_data *caller = ex->prev_execute_data;
+        if (!caller || Z_TYPE(caller->This) != IS_OBJECT ||
+            !inspector_ce_matches_or_implements(Z_OBJCE(caller->This),
+                "Predis\\Transaction\\MultiExec", sizeof("Predis\\Transaction\\MultiExec") - 1)) {
+            return;
+        }
+        tx_obj = Z_OBJ(caller->This);
+    } else {
+        zval *strategy = inspector_read_declared_prop(tx_obj, "connectionStrategy", 18);
+        if (strategy != NULL && Z_TYPE_P(strategy) == IS_OBJECT) {
+            zend_function *method = zend_hash_str_find_ptr(
+                &Z_OBJCE_P(strategy)->function_table, "executetransaction", 18);
+            if (method && method->common.scope &&
+                inspector_predis_exec_strategy(method->common.scope->name)) {
+                return;
+            }
+        }
+    }
+
+    inspector_redis_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.ex = ex;
+    frame.fiber = EG(active_fiber);
+    frame.client = INSPECTOR_REDIS_CLIENT_PREDIS;
+    frame.is_predis_batch = true;
+
+    uint16_t batch_size = 0;
+    zval *p_cmds = inspector_read_declared_prop(tx_obj, "commands", 8);
+    if (p_cmds != NULL) {
+        batch_size = inspector_zval_count_elements(p_cmds);
+        inspector_predis_scan_queued_selects(
+            p_cmds, &frame.selects);
+    }
+
+    char host_buf[128];
+    size_t host_len = 0;
+    uint16_t db_index = 0;
+    zval *p_client = inspector_read_declared_prop(tx_obj, "client", 6);
+    if (p_client != NULL && Z_TYPE_P(p_client) == IS_OBJECT) {
+        frame.conn_obj = inspector_predis_extract_host(
+            Z_OBJ_P(p_client), host_buf, sizeof(host_buf), &host_len, &db_index);
+    }
+
+    const char *origin_file = "";
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_origin(
+        ex, &origin_file, &origin_file_len, &origin_line, func_buf, sizeof(func_buf), &func_len);
+
+    if (inspector_redis_frame_push(&frame)) {
+        inspector_bridge_redis_begin((uintptr_t)ex,
+                                     INSPECTOR_REDIS_CLIENT_PREDIS,
+                                     "EXEC",
+                                     4,
+                                     "",
+                                     0,
+                                     batch_size,
+                                     batch_size,
+                                     db_index,
+                                     host_buf,
+                                     host_len,
+                                     origin_file,
+                                     origin_file_len,
+                                     origin_line,
+                                     func_buf,
+                                     func_len,
+                                     INSPECTOR_REDIS_FLAG_PIPELINE | INSPECTOR_REDIS_FLAG_BATCH);
+    } else {
+        free(frame.selects.items);
+        inspector_bridge_record_dropped_redis();
+    }
+}
+
+static void inspector_on_predis_disconnect_begin(zend_execute_data *ex)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_begin(ex);
+    }
+}
+
+static void inspector_on_predis_disconnect_end(zend_execute_data *ex, zval *retval)
+{
+    if (UNEXPECTED(g_in_internal_probe)) return;
+    if (Z_TYPE(ex->This) == IS_OBJECT) {
+        inspector_redis_conn_t *conn = inspector_redis_get_conn(Z_OBJ(ex->This), false);
+        if (conn != NULL) {
+            conn->has_db_override = false;
+            conn->db_index = 0;
+        }
+    }
+    if (inspector_mode_from_str(INSPECTOR_G(mode)) == INSPECTOR_MODE_DEEP) {
+        inspector_deep_fcall_end(ex, retval);
+    }
+}
+
 static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *ex)
 {
     zend_observer_fcall_handlers handlers = {NULL, NULL};
@@ -3426,6 +5343,88 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
                 handlers.end = inspector_on_mysqli_oop_stmt_close_end;
                 return handlers;
             }
+        } else if (zend_string_equals_literal_ci(func->common.scope->name, "Redis") ||
+                   zend_string_equals_literal_ci(func->common.scope->name, "RedisCluster")) {
+            if (inspector_redis_is_ignored_phpredis_method(func->common.function_name)) {
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "getLastError")) {
+                handlers.end = inspector_on_phpredis_get_last_error_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "clearLastError") ||
+                zend_string_equals_literal_ci(func->common.function_name, "resetLastError")) {
+                handlers.end = inspector_on_phpredis_clear_last_error_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "connect") ||
+                zend_string_equals_literal_ci(func->common.function_name, "pconnect") ||
+                zend_string_equals_literal_ci(func->common.function_name, "open") ||
+                zend_string_equals_literal_ci(func->common.function_name, "popen")) {
+                handlers.begin = inspector_on_phpredis_connect_begin;
+                handlers.end = inspector_on_phpredis_connect_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "close")) {
+                handlers.begin = inspector_on_phpredis_close_begin;
+                handlers.end = inspector_on_phpredis_close_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "select")) {
+                handlers.begin = inspector_on_phpredis_select_begin;
+                handlers.end = inspector_on_phpredis_select_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "multi") ||
+                zend_string_equals_literal_ci(func->common.function_name, "pipeline")) {
+                handlers.begin = inspector_on_phpredis_multi_begin;
+                handlers.end = inspector_on_phpredis_multi_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "discard")) {
+                handlers.begin = inspector_on_phpredis_discard_begin;
+                handlers.end = inspector_on_phpredis_discard_end;
+                return handlers;
+            }
+            handlers.begin = inspector_on_phpredis_cmd_begin;
+            handlers.end = inspector_on_phpredis_cmd_end;
+            return handlers;
+        }
+    }
+
+    /* Predis userland Redis client hooks (work in both always_on and deep, even under /vendor/). */
+    if (ZEND_USER_CODE(func->type) && func->common.scope != NULL &&
+        func->common.scope->name != NULL) {
+        if (zend_string_equals_literal_ci(func->common.scope->name, "Predis\\Client")) {
+            if (zend_string_equals_literal_ci(func->common.function_name, "executeCommand")) {
+                handlers.begin = inspector_on_predis_execute_command_begin;
+                handlers.end = inspector_on_predis_cmd_end;
+                return handlers;
+            }
+            if (zend_string_equals_literal_ci(func->common.function_name, "executeRaw")) {
+                handlers.begin = inspector_on_predis_execute_raw_begin;
+                handlers.end = inspector_on_predis_cmd_end;
+                return handlers;
+            }
+        } else if ((zend_string_equals_literal_ci(func->common.scope->name, "Predis\\Pipeline\\Pipeline") ||
+                    zend_string_equals_literal_ci(func->common.scope->name, "Predis\\Pipeline\\Atomic") ||
+                    zend_string_equals_literal_ci(func->common.scope->name, "Predis\\Pipeline\\FireAndForget")) &&
+                   zend_string_equals_literal_ci(func->common.function_name, "executePipeline")) {
+            handlers.begin = inspector_on_predis_pipeline_begin;
+            handlers.end = inspector_on_predis_pipeline_end;
+            return handlers;
+        } else if ((zend_string_equals_literal_ci(func->common.scope->name, "Predis\\Transaction\\MultiExec") &&
+                    zend_string_equals_literal_ci(func->common.function_name, "execute")) ||
+                   (zend_string_equals_literal_ci(func->common.function_name, "executeTransaction") &&
+                    inspector_predis_exec_strategy(func->common.scope->name))) {
+            handlers.begin = inspector_on_predis_tx_begin;
+            handlers.end = inspector_on_predis_pipeline_end;
+            return handlers;
+        } else if (zend_string_equals_literal_ci(func->common.scope->name, "Predis\\Connection\\AbstractConnection") &&
+                   zend_string_equals_literal_ci(func->common.function_name, "disconnect")) {
+            handlers.begin = inspector_on_predis_disconnect_begin;
+            handlers.end = inspector_on_predis_disconnect_end;
+            return handlers;
         }
     }
 
@@ -3640,6 +5639,46 @@ PHP_FUNCTION(inspector_status)
     add_assoc_long(return_value, "dropped_http", (zend_long)stats.dropped_http);
     add_assoc_long(return_value, "error_count", (zend_long)stats.error_count);
     add_assoc_long(return_value, "dropped_errors", (zend_long)stats.dropped_errors);
+    add_assoc_long(return_value, "redis_count", (zend_long)stats.redis_count);
+    add_assoc_long(return_value, "dropped_redis", (zend_long)stats.dropped_redis);
+}
+
+PHP_FUNCTION(inspector_redis_commands)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    const size_t count = inspector_bridge_redis_count();
+    array_init_size(return_value, (uint32_t)count);
+
+    for (size_t i = 0; i < count; ++i) {
+        inspector_redis_view_t r;
+        if (!inspector_bridge_get_redis(i, &r)) {
+            break;
+        }
+
+        zval item;
+        array_init_size(&item, 19);
+        add_assoc_string(&item, "client", inspector_redis_client_to_str(r.client));
+        add_assoc_stringl(&item, "command", r.command ? r.command : "", r.command ? r.command_len : 0);
+        add_assoc_stringl(&item, "key_pattern", r.key_pattern ? r.key_pattern : "", r.key_pattern ? r.key_pattern_len : 0);
+        add_assoc_stringl(&item, "host", r.host ? r.host : "", r.host ? r.host_len : 0);
+        add_assoc_long(&item, "db_index", (zend_long)r.db_index);
+        add_assoc_long(&item, "key_count", (zend_long)r.key_count);
+        add_assoc_long(&item, "batch_size", (zend_long)r.batch_size);
+        add_assoc_long(&item, "start_ns", (zend_long)r.start_ns);
+        add_assoc_long(&item, "duration_ns", (zend_long)r.duration_ns);
+        add_assoc_long(&item, "fiber_id", (zend_long)r.fiber_id);
+        add_assoc_stringl(&item, "origin_file", r.origin_file ? r.origin_file : "", r.origin_file ? r.origin_file_len : 0);
+        add_assoc_long(&item, "origin_line", (zend_long)r.origin_line);
+        add_assoc_stringl(&item, "origin_func", r.origin_func ? r.origin_func : "", r.origin_func ? r.origin_func_len : 0);
+        add_assoc_bool(&item, "error", (r.flags & INSPECTOR_REDIS_FLAG_ERROR) != 0);
+        add_assoc_bool(&item, "pipeline", (r.flags & INSPECTOR_REDIS_FLAG_PIPELINE) != 0);
+        add_assoc_bool(&item, "hit", (r.flags & INSPECTOR_REDIS_FLAG_HIT) != 0);
+        add_assoc_bool(&item, "miss", (r.flags & INSPECTOR_REDIS_FLAG_MISS) != 0);
+        add_assoc_bool(&item, "read", (r.flags & INSPECTOR_REDIS_FLAG_READ) != 0);
+        add_assoc_bool(&item, "write", (r.flags & INSPECTOR_REDIS_FLAG_WRITE) != 0);
+        add_next_index_zval(return_value, &item);
+    }
 }
 
 PHP_FUNCTION(inspector_errors)
@@ -3934,6 +5973,7 @@ PHP_MSHUTDOWN_FUNCTION(inspector)
         g_exception_hook_installed = false;
     }
     inspector_free_mysqli_frame_buffers();
+    inspector_free_redis_frame_buffer();
     inspector_bridge_shutdown();
     g_observer_registered = false;
     UNREGISTER_INI_ENTRIES();
@@ -3967,6 +6007,8 @@ PHP_RINIT_FUNCTION(inspector)
     inspector_clear_mysqli_stmts();
     inspector_clear_mysqli_multi_batches();
     inspector_clear_seen_exceptions();
+    inspector_clear_redis_conns();
+    inspector_clear_redis_frames();
     if (INSPECTOR_G(enabled)) {
         zend_hash_init(&g_seen_curl_handles, 16, NULL, NULL, 0);
         g_seen_curl_handles_init = true;
@@ -3982,6 +6024,8 @@ PHP_RINIT_FUNCTION(inspector)
         g_mysqli_multi_batches_init = true;
         zend_hash_init(&g_seen_exceptions, 16, NULL, NULL, 0);
         g_seen_exceptions_init = true;
+        zend_hash_init(&g_redis_conns, 8, NULL, inspector_redis_conn_dtor, 0);
+        g_redis_conns_init = true;
     }
     /* Reconcile effective memory capture per request so FPM pool php_admin_value
      * overrides and USE_ZEND_ALLOC=0 stay consistent across Runtime, Fiber, and fcall hooks. */
@@ -4005,6 +6049,8 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
         }
     }
     inspector_clear_seen_exceptions();
+    inspector_clear_redis_conns();
+    inspector_clear_redis_frames();
     g_fatal_cand_count = 0;
     g_formatted_exception_idx = -1;
     const bool req_mem = g_req_memory_enabled;

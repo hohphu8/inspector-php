@@ -406,6 +406,8 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     out->dropped_http = stats.dropped_http;
     out->error_count = stats.error_count;
     out->dropped_errors = stats.dropped_errors;
+    out->redis_count = stats.redis_count;
+    out->dropped_redis = stats.dropped_redis;
     out->memory_sample_count = stats.memory_sample_count;
     out->buffer_capacity = stats.buffer_capacity;
     out->event_size = stats.event_size;
@@ -614,6 +616,83 @@ bool inspector_bridge_get_error(size_t index, inspector_error_view_t *out) {
     out->origin_func_len = e.origin_func.size();
     out->stack_trace = e.stack_trace.c_str();
     out->stack_trace_len = e.stack_trace.size();
+    return true;
+}
+
+void inspector_bridge_redis_begin(uintptr_t frame_ptr,
+                                  uint8_t client,
+                                  const char *command,
+                                  size_t command_len,
+                                  const char *raw_key,
+                                  size_t raw_key_len,
+                                  uint16_t key_count,
+                                  uint16_t batch_size,
+                                  uint16_t db_index,
+                                  const char *host,
+                                  size_t host_len,
+                                  const char *origin_file,
+                                  size_t origin_file_len,
+                                  uint32_t origin_line,
+                                  const char *origin_func,
+                                  size_t origin_func_len,
+                                  uint8_t extra_flags) {
+    g_runtime.on_redis_begin(frame_ptr,
+                             static_cast<inspector::RedisClient>(client),
+                             make_sv(command, command_len),
+                             make_sv(raw_key, raw_key_len),
+                             key_count,
+                             batch_size,
+                             db_index,
+                             make_sv(host, host_len),
+                             make_sv(origin_file, origin_file_len),
+                             origin_line,
+                             make_sv(origin_func, origin_func_len),
+                             extra_flags);
+}
+
+int64_t inspector_bridge_redis_end(uintptr_t frame_ptr,
+                                   uint8_t result_flags,
+                                   bool cancel,
+                                   uint16_t batch_size_override) {
+    return g_runtime.on_redis_end(frame_ptr, result_flags, cancel, batch_size_override);
+}
+
+void inspector_bridge_record_dropped_redis(void) {
+    g_runtime.record_dropped_redis();
+}
+
+size_t inspector_bridge_redis_count(void) {
+    return g_runtime.redis_commands().size();
+}
+
+bool inspector_bridge_get_redis(size_t index, inspector_redis_view_t *out) {
+    if (out == nullptr) {
+        return false;
+    }
+    const auto &cmds = g_runtime.redis_commands();
+    if (index >= cmds.size()) {
+        return false;
+    }
+    const inspector::RedisRecord &r = cmds[index];
+    out->start_ns = r.start_ns;
+    out->duration_ns = r.duration_ns;
+    out->origin_line = r.origin_line;
+    out->fiber_id = r.fiber_id;
+    out->key_count = r.key_count;
+    out->batch_size = r.batch_size;
+    out->db_index = r.db_index;
+    out->client = static_cast<uint8_t>(r.client);
+    out->flags = r.flags;
+    out->command = r.command.c_str();
+    out->command_len = r.command.size();
+    out->key_pattern = r.key_pattern.c_str();
+    out->key_pattern_len = r.key_pattern.size();
+    out->host = r.host.c_str();
+    out->host_len = r.host.size();
+    out->origin_file = r.origin_file.c_str();
+    out->origin_file_len = r.origin_file.size();
+    out->origin_func = r.origin_func.c_str();
+    out->origin_func_len = r.origin_func.size();
     return true;
 }
 

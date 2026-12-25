@@ -59,6 +59,23 @@ enum {
     INSPECTOR_ERROR_FLAG_IN_VENDOR = 1U << 3,
 };
 
+enum {
+    INSPECTOR_REDIS_CLIENT_PHPREDIS = 0,
+    INSPECTOR_REDIS_CLIENT_PREDIS = 1,
+    INSPECTOR_REDIS_CLIENT_UNKNOWN = 2,
+};
+
+enum {
+    INSPECTOR_REDIS_FLAG_NONE = 0,
+    INSPECTOR_REDIS_FLAG_ERROR = 1U << 0,
+    INSPECTOR_REDIS_FLAG_PIPELINE = 1U << 1,
+    INSPECTOR_REDIS_FLAG_MISS = 1U << 2,
+    INSPECTOR_REDIS_FLAG_HIT = 1U << 3,
+    INSPECTOR_REDIS_FLAG_WRITE = 1U << 4,
+    INSPECTOR_REDIS_FLAG_READ = 1U << 5,
+    INSPECTOR_REDIS_FLAG_BATCH = 1U << 6,
+};
+
 typedef struct inspector_stats_t {
     uint64_t request_count;
     uint64_t last_request_duration_ns;
@@ -71,6 +88,8 @@ typedef struct inspector_stats_t {
     uint64_t dropped_http;
     uint64_t error_count;
     uint64_t dropped_errors;
+    uint64_t redis_count;
+    uint64_t dropped_redis;
     uint64_t memory_sample_count;
     uint32_t buffer_capacity;
     uint32_t event_size;
@@ -161,6 +180,28 @@ typedef struct inspector_error_view_t {
     const char *stack_trace;
     size_t stack_trace_len;
 } inspector_error_view_t;
+
+typedef struct inspector_redis_view_t {
+    uint64_t start_ns;
+    uint64_t duration_ns;
+    uint32_t origin_line;
+    uint32_t fiber_id;
+    uint16_t key_count;
+    uint16_t batch_size;
+    uint16_t db_index;
+    uint8_t client;
+    uint8_t flags;
+    const char *command;
+    size_t command_len;
+    const char *key_pattern;
+    size_t key_pattern_len;
+    const char *host;
+    size_t host_len;
+    const char *origin_file;
+    size_t origin_file_len;
+    const char *origin_func;
+    size_t origin_func_len;
+} inspector_redis_view_t;
 
 typedef struct inspector_event_view_t {
     uint64_t timestamp_ns;
@@ -320,6 +361,29 @@ bool inspector_bridge_try_mark_uncaught_exception(const char *file,
                                                   const char *error_message,
                                                   size_t error_message_len);
 
+void inspector_bridge_redis_begin(uintptr_t frame_ptr,
+                                  uint8_t client,
+                                  const char *command,
+                                  size_t command_len,
+                                  const char *raw_key,
+                                  size_t raw_key_len,
+                                  uint16_t key_count,
+                                  uint16_t batch_size,
+                                  uint16_t db_index,
+                                  const char *host,
+                                  size_t host_len,
+                                  const char *origin_file,
+                                  size_t origin_file_len,
+                                  uint32_t origin_line,
+                                  const char *origin_func,
+                                  size_t origin_func_len,
+                                  uint8_t extra_flags);
+int64_t inspector_bridge_redis_end(uintptr_t frame_ptr,
+                                   uint8_t result_flags,
+                                   bool cancel,
+                                   uint16_t batch_size_override);
+void inspector_bridge_record_dropped_redis(void);
+
 void inspector_bridge_get_stats(inspector_stats_t *out);
 size_t inspector_bridge_event_count(void);
 bool inspector_bridge_get_event(size_t index, inspector_event_view_t *out);
@@ -329,6 +393,8 @@ size_t inspector_bridge_http_count(void);
 bool inspector_bridge_get_http(size_t index, inspector_http_view_t *out);
 size_t inspector_bridge_error_count(void);
 bool inspector_bridge_get_error(size_t index, inspector_error_view_t *out);
+size_t inspector_bridge_redis_count(void);
+bool inspector_bridge_get_redis(size_t index, inspector_redis_view_t *out);
 
 #ifdef __cplusplus
 }

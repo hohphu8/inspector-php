@@ -7,12 +7,14 @@ ZEND_END_ARG_INFO()
 #define arginfo_inspector_queries arginfo_inspector_status
 #define arginfo_inspector_http_requests arginfo_inspector_status
 #define arginfo_inspector_errors arginfo_inspector_status
+#define arginfo_inspector_redis_commands arginfo_inspector_status
 
 ZEND_FUNCTION(inspector_status);
 ZEND_FUNCTION(inspector_events);
 ZEND_FUNCTION(inspector_queries);
 ZEND_FUNCTION(inspector_http_requests);
 ZEND_FUNCTION(inspector_errors);
+ZEND_FUNCTION(inspector_redis_commands);
 
 static const zend_function_entry ext_functions[] = {
     ZEND_FE(inspector_status, arginfo_inspector_status)
@@ -20,5 +22,6 @@ static const zend_function_entry ext_functions[] = {
     ZEND_FE(inspector_queries, arginfo_inspector_queries)
     ZEND_FE(inspector_http_requests, arginfo_inspector_http_requests)
     ZEND_FE(inspector_errors, arginfo_inspector_errors)
+    ZEND_FE(inspector_redis_commands, arginfo_inspector_redis_commands)
     ZEND_FE_END
 };
