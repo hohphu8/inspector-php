@@ -23,6 +23,7 @@ enum class DiagnosticCategory : uint8_t {
     Memory = 3,
     Request = 4,
     Errors = 5,
+    Redis = 6,
 };
 
 enum class DiagnosticConfidence : uint8_t {
@@ -39,6 +40,7 @@ enum class BottleneckKind : uint8_t {
     Memory = 4,
     Mixed = 5,
     Errors = 6,
+    Redis = 7,
 };
 
 [[nodiscard]] inline const char* diagnostic_severity_str(DiagnosticSeverity s) noexcept {
@@ -67,6 +69,8 @@ enum class BottleneckKind : uint8_t {
             return "request";
         case DiagnosticCategory::Errors:
             return "errors";
+        case DiagnosticCategory::Redis:
+            return "redis";
     }
     return "request";
 }
@@ -99,6 +103,8 @@ enum class BottleneckKind : uint8_t {
             return "mixed";
         case BottleneckKind::Errors:
             return "errors";
+        case BottleneckKind::Redis:
+            return "redis";
     }
     return "none";
 }
@@ -151,6 +157,14 @@ struct DiagnosisConfig {
     int64_t mem_churn_warn_bytes = 8LL * 1024 * 1024;               // 8 MiB
     int64_t mem_churn_critical_bytes = 64LL * 1024 * 1024;          // 64 MiB
 
+    // Redis thresholds (CK21)
+    uint64_t redis_repeated_min_count = 3;
+    uint64_t redis_repeated_critical_count = 15;
+    uint64_t slow_redis_warn_ns = 10'000'000ULL;            // 10 ms
+    uint64_t slow_redis_critical_ns = 50'000'000ULL;        // 50 ms
+    uint64_t redis_low_hit_rate_min_lookups = 5;
+    double redis_low_hit_rate_warn_pct = 50.0;
+
     // Output caps to prevent noisy reports
     size_t max_php_hotspots = 5;
     size_t max_mem_hotspots = 5;
@@ -184,6 +198,7 @@ struct Diagnostic {
     std::vector<uint32_t> related_http;
     std::vector<uint32_t> related_symbols;
     std::vector<uint32_t> related_errors;
+    std::vector<uint32_t> related_redis;
     bool truncated_evidence = false;
 };
 
@@ -193,11 +208,14 @@ struct RequestTimeBreakdown {
     uint64_t database_sum_ns = 0;
     uint64_t network_wall_ns = 0;
     uint64_t network_sum_ns = 0;
+    uint64_t redis_wall_ns = 0;
+    uint64_t redis_sum_ns = 0;
     uint64_t io_union_ns = 0;
     uint64_t io_overlap_ns = 0;
     uint64_t php_other_wall_ns = 0;
     double database_pct = 0.0;
     double network_pct = 0.0;
+    double redis_pct = 0.0;
     double io_overlap_pct = 0.0;
     double php_other_pct = 0.0;
 };

@@ -138,6 +138,38 @@ struct ErrorDiffRow {
     DiffStatus status = DiffStatus::Unchanged;
 };
 
+struct RedisDiffRow {
+    std::string command;
+    std::string key_pattern;
+    std::string host;
+    std::string origin_file;
+    uint32_t origin_line = 0;
+    std::string origin_func;
+
+    uint64_t base_count = 0;
+    uint64_t target_count = 0;
+    int64_t delta_count = 0;
+
+    uint64_t base_total_ns = 0;
+    uint64_t target_total_ns = 0;
+    int64_t delta_total_ns = 0;
+
+    uint64_t base_errors = 0;
+    uint64_t target_errors = 0;
+    int64_t delta_errors = 0;
+
+    uint64_t base_hits = 0;
+    uint64_t target_hits = 0;
+    uint64_t base_misses = 0;
+    uint64_t target_misses = 0;
+
+    bool base_repeated = false;
+    bool target_repeated = false;
+    bool repeated_fixed = false;
+    bool repeated_new = false;
+    DiffStatus status = DiffStatus::Unchanged;
+};
+
 struct InsightDiffRow {
     std::string rule_id;
     DiagnosticCategory category = DiagnosticCategory::Request;
@@ -170,6 +202,7 @@ struct InsightDiffRow {
     std::vector<uint32_t> target_related_http;
     std::vector<uint32_t> target_related_symbols;
     std::vector<uint32_t> target_related_errors;
+    std::vector<uint32_t> target_related_redis;
 };
 
 struct InsightCompareSummary {
@@ -207,6 +240,11 @@ struct CompareResult {
     bool base_has_error_capture = true;
     bool target_has_error_capture = true;
     bool errors_comparable = true;
+    bool base_redis_truncated = false;
+    bool target_redis_truncated = false;
+    bool base_has_redis_capture = true;
+    bool target_has_redis_capture = true;
+    bool redis_comparable = true;
     bool base_has_memory = false;
     bool target_has_memory = false;
     bool memory_comparable = false;
@@ -236,6 +274,10 @@ struct CompareResult {
     int64_t delta_total_errors = 0;
     int64_t delta_uncaught_errors = 0;
     int64_t delta_warnings = 0;
+    int64_t delta_total_redis = 0;
+    int64_t delta_total_redis_ns = 0;
+    int64_t delta_redis_errors = 0;
+    int64_t delta_repeated_redis_groups = 0;
 
     uint32_t regressed_functions = 0;
     uint32_t improved_functions = 0;
@@ -255,10 +297,15 @@ struct CompareResult {
     uint32_t new_errors = 0;
     uint32_t incomplete_errors = 0;
 
+    uint32_t fixed_repeated_redis = 0;
+    uint32_t new_repeated_redis = 0;
+    uint32_t incomplete_redis = 0;
+
     std::vector<FunctionDiffRow> functions;
     std::vector<QueryDiffRow> queries;
     std::vector<HttpDiffRow> http_requests;
     std::vector<ErrorDiffRow> errors;
+    std::vector<RedisDiffRow> redis_commands;
     InsightCompareSummary insights;
 };
 

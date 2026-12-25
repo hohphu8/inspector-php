@@ -191,8 +191,10 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
     const bool target_http_trunc = target_analysis.http_truncated;
     const bool base_err_trunc = base_analysis.errors_truncated;
     const bool target_err_trunc = target_analysis.errors_truncated;
-    // Real .itrace v1 lacked SQL/HTTP/error capture; v2 lacked HTTP/error; v3-v4 lacked error.
-    // Version 0 is used by in-memory synthetic TraceData fixtures.
+    const bool base_redis_trunc = base_analysis.redis_truncated;
+    const bool target_redis_trunc = target_analysis.redis_truncated;
+    // Real .itrace v1 lacked SQL/HTTP/error/redis; v2 lacked HTTP/error/redis;
+    // v3-v4 lacked error/redis; v5 lacked redis. Version 0 is in-memory synthetic fixtures.
     const bool base_has_db_capture =
         (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersionV2);
     const bool target_has_db_capture =
@@ -202,8 +204,12 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
     const bool target_has_http_capture =
         (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV3);
     const bool base_has_err_capture =
-        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersion);
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersionV5);
     const bool target_has_err_capture =
+        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV5);
+    const bool base_has_redis_capture =
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersion);
+    const bool target_has_redis_capture =
         (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersion);
     const bool mode_mismatch = base_trace.header.mode != target_trace.header.mode;
     const bool mem_comparable = base_analysis.has_memory && target_analysis.has_memory;
@@ -278,6 +284,10 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
             return missing_is_target ? (target_err_trunc || !target_has_err_capture)
                                      : (base_err_trunc || !base_has_err_capture);
         }
+        if (present.category == DiagnosticCategory::Redis) {
+            return missing_is_target ? (target_redis_trunc || !target_has_redis_capture)
+                                     : (base_redis_trunc || !base_has_redis_capture);
+        }
         if (present.category == DiagnosticCategory::Php) {
             return mode_mismatch || (missing_is_target ? target_events_trunc : base_events_trunc);
         }
@@ -329,6 +339,7 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
             row.target_related_http = td->related_http;
             row.target_related_symbols = td->related_symbols;
             row.target_related_errors = td->related_errors;
+            row.target_related_redis = td->related_redis;
         }
         row.delta_impact_score = static_cast<int32_t>(row.target_impact_score) -
                                  static_cast<int32_t>(row.base_impact_score);
@@ -554,7 +565,9 @@ CompareResult compare_traces(const TraceData& base_trace,
     CompareResult res;
 
     const bool base_events_incomplete =
-        (base_analysis.incomplete && !base_analysis.queries_truncated && !base_analysis.http_truncated)
+        (base_analysis.incomplete && !base_analysis.queries_truncated &&
+         !base_analysis.http_truncated && !base_analysis.errors_truncated &&
+         !base_analysis.redis_truncated)
             ? true
             : (base_trace.header.dropped_events > 0 ||
                (base_trace.header.flags &
@@ -563,7 +576,8 @@ CompareResult compare_traces(const TraceData& base_trace,
                base_analysis.unclosed_frames > 0 || base_analysis.mismatched_ends > 0);
     const bool target_events_incomplete =
         (target_analysis.incomplete && !target_analysis.queries_truncated &&
-         !target_analysis.http_truncated)
+         !target_analysis.http_truncated && !target_analysis.errors_truncated &&
+         !target_analysis.redis_truncated)
             ? true
             : (target_trace.header.dropped_events > 0 ||
                (target_trace.header.flags &
@@ -579,6 +593,8 @@ CompareResult compare_traces(const TraceData& base_trace,
     res.target_http_truncated = target_analysis.http_truncated;
     res.base_errors_truncated = base_analysis.errors_truncated;
     res.target_errors_truncated = target_analysis.errors_truncated;
+    res.base_redis_truncated = base_analysis.redis_truncated;
+    res.target_redis_truncated = target_analysis.redis_truncated;
     res.base_has_memory = base_analysis.has_memory;
     res.target_has_memory = target_analysis.has_memory;
     res.memory_comparable = base_analysis.has_memory && target_analysis.has_memory;
@@ -627,9 +643,9 @@ CompareResult compare_traces(const TraceData& base_trace,
     res.delta_repeated_http_groups = signed_diff(target_analysis.http_analysis.repeated_groups,
                                                  base_analysis.http_analysis.repeated_groups);
     res.base_has_error_capture =
-        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersion);
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersionV5);
     res.target_has_error_capture =
-        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersion);
+        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV5);
     res.errors_comparable = res.base_has_error_capture && res.target_has_error_capture &&
                             !res.base_errors_truncated && !res.target_errors_truncated;
     if (res.errors_comparable) {
@@ -639,6 +655,22 @@ CompareResult compare_traces(const TraceData& base_trace,
                                                 base_analysis.error_analysis.uncaught_count);
         res.delta_warnings = signed_diff(target_analysis.error_analysis.warning_count,
                                          base_analysis.error_analysis.warning_count);
+    }
+    res.base_has_redis_capture =
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersion);
+    res.target_has_redis_capture =
+        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersion);
+    res.redis_comparable = res.base_has_redis_capture && res.target_has_redis_capture &&
+                           !res.base_redis_truncated && !res.target_redis_truncated;
+    if (res.redis_comparable) {
+        res.delta_total_redis = signed_diff(target_analysis.redis_analysis.total_commands,
+                                            base_analysis.redis_analysis.total_commands);
+        res.delta_total_redis_ns = signed_diff(target_analysis.redis_analysis.total_redis_ns,
+                                               base_analysis.redis_analysis.total_redis_ns);
+        res.delta_redis_errors = signed_diff(target_analysis.redis_analysis.error_count,
+                                             base_analysis.redis_analysis.error_count);
+        res.delta_repeated_redis_groups = signed_diff(target_analysis.redis_analysis.repeated_groups,
+                                                      base_analysis.redis_analysis.repeated_groups);
     }
 
     // 1. Function diff keyed by (name, filename) so per-request symbol IDs and line shifts match cleanly.
@@ -1449,6 +1481,198 @@ CompareResult compare_traces(const TraceData& base_trace,
                       if (a.type_name != b.type_name) return a.type_name < b.type_name;
                       if (a.origin_file != b.origin_file) return a.origin_file < b.origin_file;
                       return a.origin_line < b.origin_line;
+                  });
+    }
+
+    // 3c. Redis diff aligned by (command, key_pattern, origin_file, normalized origin_func)
+    // using order-preserving banded DP over line numbers.
+    {
+        const bool redis_unreliable = !res.redis_comparable;
+
+        struct RedisBucket {
+            std::vector<const RedisGroup*> base;
+            std::vector<const RedisGroup*> target;
+        };
+        std::unordered_map<std::string, RedisBucket> redis_buckets;
+        redis_buckets.reserve(base_analysis.redis_analysis.groups.size() +
+                              target_analysis.redis_analysis.groups.size());
+
+        auto make_redis_bucket_key = [](const RedisGroup& g) -> std::string {
+            const std::string norm_func = normalize_closure_name(g.origin_func);
+            std::string key;
+            key.reserve(g.command.size() + g.key_pattern.size() + g.origin_file.size() +
+                        norm_func.size() + 3);
+            key.append(g.command);
+            key.push_back('\0');
+            key.append(g.key_pattern);
+            key.push_back('\0');
+            key.append(g.origin_file);
+            key.push_back('\0');
+            key.append(norm_func);
+            return key;
+        };
+
+        for (const auto& g : base_analysis.redis_analysis.groups) {
+            redis_buckets[make_redis_bucket_key(g)].base.push_back(&g);
+        }
+        for (const auto& g : target_analysis.redis_analysis.groups) {
+            redis_buckets[make_redis_bucket_key(g)].target.push_back(&g);
+        }
+
+        auto emit_redis_pair = [&](const RedisGroup* b, const RedisGroup* t) {
+            const RedisGroup* ref = t ? t : b;
+            RedisDiffRow r;
+            r.command = ref->command;
+            r.key_pattern = ref->key_pattern;
+            r.host = ref->host;
+            r.origin_file = ref->origin_file;
+            r.origin_line = ref->origin_line;
+            r.origin_func = ref->origin_func;
+            if (b) {
+                r.base_count = b->count;
+                r.base_total_ns = b->total_ns;
+                r.base_errors = b->error_count;
+                r.base_hits = b->hit_count;
+                r.base_misses = b->miss_count;
+                r.base_repeated = b->is_repeated;
+            }
+            if (t) {
+                r.target_count = t->count;
+                r.target_total_ns = t->total_ns;
+                r.target_errors = t->error_count;
+                r.target_hits = t->hit_count;
+                r.target_misses = t->miss_count;
+                r.target_repeated = t->is_repeated;
+            }
+            r.delta_count = signed_diff(r.target_count, r.base_count);
+            r.delta_total_ns = signed_diff(r.target_total_ns, r.base_total_ns);
+            r.delta_errors = signed_diff(r.target_errors, r.base_errors);
+            if (redis_unreliable) {
+                r.status = DiffStatus::Incomplete;
+                ++res.incomplete_redis;
+            } else {
+                r.repeated_fixed = (r.base_repeated && !r.target_repeated);
+                r.repeated_new = (!r.base_repeated && r.target_repeated);
+                if (r.repeated_fixed) ++res.fixed_repeated_redis;
+                if (r.repeated_new) ++res.new_repeated_redis;
+                constexpr int64_t kRedisNoiseThresholdNs = 250'000LL;  // 0.25 ms
+                if (r.base_count == 0 && r.target_count > 0) {
+                    r.status = DiffStatus::Added;
+                } else if (r.base_count > 0 && r.target_count == 0) {
+                    r.status = DiffStatus::Removed;
+                } else if (r.delta_errors > 0 || r.repeated_new) {
+                    r.status = DiffStatus::Regressed;
+                } else if (r.delta_errors < 0 || r.repeated_fixed) {
+                    r.status = DiffStatus::Improved;
+                } else if (r.delta_count > 0 ||
+                           (r.delta_count == 0 && r.delta_total_ns > kRedisNoiseThresholdNs)) {
+                    r.status = DiffStatus::Regressed;
+                } else if (r.delta_count < 0 ||
+                           (r.delta_count == 0 && r.delta_total_ns < -kRedisNoiseThresholdNs)) {
+                    r.status = DiffStatus::Improved;
+                } else {
+                    r.status = DiffStatus::Unchanged;
+                }
+            }
+            res.redis_commands.push_back(std::move(r));
+        };
+
+        for (auto& [bkey, bucket] : redis_buckets) {
+            (void)bkey;
+            auto by_line = [](const RedisGroup* a, const RedisGroup* b) {
+                return a->origin_line < b->origin_line;
+            };
+            std::sort(bucket.base.begin(), bucket.base.end(), by_line);
+            std::sort(bucket.target.begin(), bucket.target.end(), by_line);
+
+            const size_t full_m = bucket.base.size();
+            const size_t full_n = bucket.target.size();
+            if (full_m == full_n) {
+                for (size_t k = 0; k < full_m; ++k) {
+                    emit_redis_pair(bucket.base[k], bucket.target[k]);
+                }
+                continue;
+            }
+
+            const bool swapped = (full_m > full_n);
+            const auto& small_vec = swapped ? bucket.target : bucket.base;
+            const auto& large_vec = swapped ? bucket.base : bucket.target;
+            const size_t s_len = small_vec.size();
+            const size_t l_len = large_vec.size();
+            const size_t diff = l_len - s_len;
+
+            auto emit_oriented = [&](const RedisGroup* si, const RedisGroup* li) {
+                if (swapped) emit_redis_pair(li, si);
+                else emit_redis_pair(si, li);
+            };
+            if (s_len == 0) {
+                for (const auto* item : large_vec) emit_oriented(nullptr, item);
+                continue;
+            }
+
+            constexpr size_t limit = Runtime::kMaxRedisCommandsPerRequest;
+            constexpr size_t kMaxChoiceBytes = (limit / 2 + 1) * (limit - limit / 2 + 1);
+            const size_t cols = diff + 1;
+            if ((s_len + 1) <= kMaxChoiceBytes / cols) {
+                constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max() / 4;
+                std::vector<uint64_t> prev_dp(cols, 0);
+                std::vector<uint64_t> curr_dp(cols, kInf);
+                std::vector<uint8_t> choice((s_len + 1) * cols, 0);
+                for (size_t k = 1; k <= diff; ++k) choice[k] = 1;
+                for (size_t i = 1; i <= s_len; ++i) {
+                    const uint32_t sl = small_vec[i - 1]->origin_line;
+                    for (size_t k = 0; k <= diff; ++k) {
+                        const uint32_t ll = large_vec[i + k - 1]->origin_line;
+                        const uint64_t dist = (sl >= ll) ? static_cast<uint64_t>(sl - ll)
+                                                         : static_cast<uint64_t>(ll - sl);
+                        uint64_t best = prev_dp[k] + dist;
+                        uint8_t ch = 0;
+                        if (k > 0 && curr_dp[k - 1] < best) {
+                            best = curr_dp[k - 1];
+                            ch = 1;
+                        }
+                        curr_dp[k] = best;
+                        choice[i * cols + k] = ch;
+                    }
+                    prev_dp.swap(curr_dp);
+                    std::fill(curr_dp.begin(), curr_dp.end(), kInf);
+                }
+                std::vector<std::pair<const RedisGroup*, const RedisGroup*>> aligned;
+                aligned.reserve(l_len);
+                size_t i = s_len;
+                size_t k = diff;
+                while (i > 0 || k > 0) {
+                    if (choice[i * cols + k] == 1 && k > 0) {
+                        aligned.emplace_back(nullptr, large_vec[i + k - 1]);
+                        --k;
+                    } else {
+                        aligned.emplace_back(small_vec[i - 1], large_vec[i + k - 1]);
+                        --i;
+                    }
+                }
+                std::reverse(aligned.begin(), aligned.end());
+                for (const auto& [si, li] : aligned) emit_oriented(si, li);
+            } else {
+                for (size_t k = 0; k < s_len; ++k) emit_oriented(small_vec[k], large_vec[k]);
+                for (size_t k = s_len; k < l_len; ++k) emit_oriented(nullptr, large_vec[k]);
+            }
+        }
+
+        std::sort(res.redis_commands.begin(),
+                  res.redis_commands.end(),
+                  [](const RedisDiffRow& a, const RedisDiffRow& b) {
+                      if ((a.delta_errors != 0) != (b.delta_errors != 0)) {
+                          return a.delta_errors != 0;
+                      }
+                      if ((a.repeated_fixed || a.repeated_new) !=
+                          (b.repeated_fixed || b.repeated_new)) {
+                          return a.repeated_fixed || a.repeated_new;
+                      }
+                      if (abs_i64(a.delta_total_ns) != abs_i64(b.delta_total_ns)) {
+                          return abs_i64(a.delta_total_ns) > abs_i64(b.delta_total_ns);
+                      }
+                      if (a.command != b.command) return a.command < b.command;
+                      return a.key_pattern < b.key_pattern;
                   });
     }
 

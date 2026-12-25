@@ -560,8 +560,16 @@ const std::vector<DiagnosisRuleInfo>& registered_diagnosis_rules() noexcept {
          "Same exception or PHP warning/deprecation occurred repeatedly at the same origin"},
         {"err.php_errors", DiagnosticCategory::Errors, "PHP Warnings, Deprecations, or Caught Exceptions",
          "Non-suppressed PHP runtime warnings, deprecations, notices, or caught exceptions"},
+        {"redis.errors", DiagnosticCategory::Redis, "Redis Command Error",
+         "One or more Redis commands failed or threw an exception during the request"},
+        {"redis.n_plus_one", DiagnosticCategory::Redis, "Repeated Redis Commands (N+1)",
+         "Same Redis command and key pattern executed repeatedly at one origin instead of MGET/pipeline"},
+        {"redis.slow_command", DiagnosticCategory::Redis, "Slow or Blocking Redis Command",
+         "Individual Redis command exceeded latency threshold or used an O(N) blocking operation"},
+        {"redis.low_hit_rate", DiagnosticCategory::Redis, "Low Redis Cache Hit Rate",
+         "Cache hit rate fell below threshold across multiple Redis lookup commands"},
         {"req.truncated_trace", DiagnosticCategory::Request, "Incomplete or Truncated Trace",
-         "Events, SQL queries, HTTP spans, or error records were truncated or call stack was unbalanced"},
+         "Events, SQL queries, HTTP spans, error records, or Redis commands were truncated or call stack was unbalanced"},
     };
     return kRules;
 }
@@ -612,23 +620,36 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         analysis.http_analysis.http_wall_ns > 0 ? analysis.http_analysis.http_wall_ns
                                                 : sum_intervals(http_merged));
 
+    std::vector<Interval> redis_ivs;
+    redis_ivs.reserve(trace.redis_commands.size());
+    for (const auto& r : trace.redis_commands) {
+        if (r.duration_ns > 0) {
+            redis_ivs.push_back(Interval{r.start_ns, r.start_ns + r.duration_ns});
+        }
+    }
+    const auto redis_merged = merge_intervals(std::move(redis_ivs));
+    const uint64_t redis_wall_ns = std::min(request_wall_ns, sum_intervals(redis_merged));
+
     std::vector<Interval> io_all;
-    io_all.reserve(db_merged.size() + http_merged.size());
+    io_all.reserve(db_merged.size() + http_merged.size() + redis_merged.size());
     io_all.insert(io_all.end(), db_merged.begin(), db_merged.end());
     io_all.insert(io_all.end(), http_merged.begin(), http_merged.end());
+    io_all.insert(io_all.end(), redis_merged.begin(), redis_merged.end());
     const auto io_merged = merge_intervals(std::move(io_all));
 
-    // Blocking I/O only (SQL + synchronous HTTP): async HTTP transfers run in the
+    // Blocking I/O only (SQL + synchronous HTTP + Redis): async HTTP transfers run in the
     // background and must NOT be subtracted from concurrent userland PHP compute nodes.
     std::vector<Interval> blocking_all;
-    blocking_all.reserve(db_merged.size() + sync_http_merged.size());
+    blocking_all.reserve(db_merged.size() + sync_http_merged.size() + redis_merged.size());
     blocking_all.insert(blocking_all.end(), db_merged.begin(), db_merged.end());
     blocking_all.insert(blocking_all.end(), sync_http_merged.begin(), sync_http_merged.end());
+    blocking_all.insert(blocking_all.end(), redis_merged.begin(), redis_merged.end());
     const auto blocking_io_merged = merge_intervals(std::move(blocking_all));
 
     const uint64_t io_union_ns = std::min(request_wall_ns, sum_intervals(io_merged));
+    const uint64_t io_sum_wall_ns = db_wall_ns + http_wall_ns + redis_wall_ns;
     const uint64_t io_overlap_ns =
-        (db_wall_ns + http_wall_ns > io_union_ns) ? (db_wall_ns + http_wall_ns - io_union_ns) : 0ULL;
+        (io_sum_wall_ns > io_union_ns) ? (io_sum_wall_ns - io_union_ns) : 0ULL;
     const uint64_t php_other_ns =
         (request_wall_ns > io_union_ns) ? (request_wall_ns - io_union_ns) : 0ULL;
 
@@ -645,11 +666,14 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     bd.database_sum_ns = analysis.query_analysis.total_query_ns;
     bd.network_wall_ns = http_wall_ns;
     bd.network_sum_ns = analysis.http_analysis.total_http_ns;
+    bd.redis_wall_ns = redis_wall_ns;
+    bd.redis_sum_ns = analysis.redis_analysis.total_redis_ns;
     bd.io_union_ns = io_union_ns;
     bd.io_overlap_ns = io_overlap_ns;
     bd.php_other_wall_ns = php_other_ns;
     bd.database_pct = share_of(db_wall_ns) * 100.0;
     bd.network_pct = share_of(http_wall_ns) * 100.0;
+    bd.redis_pct = share_of(redis_wall_ns) * 100.0;
     bd.io_overlap_pct = share_of(io_overlap_ns) * 100.0;
     bd.php_other_pct = share_of(php_other_ns) * 100.0;
 
@@ -666,10 +690,14 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         ((trace.header.flags & static_cast<uint8_t>(TraceFlags::HttpTruncated)) != 0);
     const bool errors_truncated =
         analysis.errors_truncated ||
-        (trace.header.version >= kTraceFormatVersion &&
+        ((trace.header.version == 0 || trace.header.version >= kTraceFormatVersionV5) &&
          (trace.header.flags & static_cast<uint8_t>(TraceFlags::ErrorsTruncated)) != 0);
+    const bool redis_truncated =
+        analysis.redis_truncated ||
+        ((trace.header.version == 0 || trace.header.version >= kTraceFormatVersion) &&
+         (trace.header.flags & static_cast<uint8_t>(TraceFlags::RedisTruncated)) != 0);
     const bool any_truncated =
-        events_truncated || db_truncated || http_truncated || errors_truncated;
+        events_truncated || db_truncated || http_truncated || errors_truncated || redis_truncated;
     result.summary.incomplete_trace = any_truncated;
 
     auto emit = [&](Diagnostic d) {
@@ -683,8 +711,9 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             if (events_truncated) {
                 d.confidence = downgrade_confidence(d.confidence, analysis.balanced ? 1 : 2);
                 d.truncated_evidence = true;
-            } else if ((db_truncated || http_truncated) && d.rule_id != "php.deep_recursion") {
-                // Missing SQL/HTTP spans can overstate I/O-adjusted PHP self/inclusive time.
+            } else if ((db_truncated || http_truncated || redis_truncated) &&
+                       d.rule_id != "php.deep_recursion") {
+                // Missing SQL/HTTP/Redis spans can overstate I/O-adjusted PHP self/inclusive time.
                 d.confidence = downgrade_confidence(d.confidence, 1);
                 d.truncated_evidence = true;
             }
@@ -700,6 +729,11 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             }
         } else if (d.category == DiagnosticCategory::Errors) {
             if (errors_truncated) {
+                d.confidence = downgrade_confidence(d.confidence, 1);
+                d.truncated_evidence = true;
+            }
+        } else if (d.category == DiagnosticCategory::Redis) {
+            if (redis_truncated) {
                 d.confidence = downgrade_confidence(d.confidence, 1);
                 d.truncated_evidence = true;
             }
@@ -2538,13 +2572,161 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     }
 
     // ------------------------------------------------------------------
+    // 6c. Redis rules (CK21: errors, N+1/repeated, slow/O(N), low hit rate)
+    // ------------------------------------------------------------------
+    for (const auto& g : analysis.redis_analysis.groups) {
+        const std::string subject =
+            g.key_pattern.empty() ? g.command : (g.command + " " + g.key_pattern);
+
+        if (g.error_count > 0) {
+            Diagnostic d;
+            d.rule_id = "redis.errors";
+            d.group_key = "redis.errors:" + subject + "\x1f" + g.origin_file + "\x1f" +
+                          std::to_string(g.origin_line);
+            d.severity = DiagnosticSeverity::Critical;
+            d.category = DiagnosticCategory::Redis;
+            d.confidence = DiagnosticConfidence::High;
+            d.impact_score = clamp_score(80.0 + std::min<double>(15.0, static_cast<double>(g.error_count) * 3.0));
+            d.title = "Redis command error: " + subject + " (" + std::to_string(g.error_count) + "x)";
+            d.origin_file = g.origin_file;
+            d.origin_line = g.origin_line;
+            d.origin_func = g.origin_func;
+            d.description = subject + " failed " + std::to_string(g.error_count) + " of " +
+                            std::to_string(g.count) + " executions.";
+            d.recommendation =
+                "Check Redis connectivity, command arguments, key types (WRONGTYPE), and timeouts.";
+            d.evidence = {
+                ev_str("command", g.command),
+                ev_str("key_pattern", g.key_pattern),
+                ev_num("errors", std::to_string(g.error_count), static_cast<int64_t>(g.error_count), "count"),
+                ev_num("count", std::to_string(g.count), static_cast<int64_t>(g.count), "count"),
+            };
+            for (uint32_t idx : g.redis_indices) {
+                if (idx < trace.redis_commands.size() &&
+                    (trace.redis_commands[idx].flags & static_cast<uint8_t>(RedisFlags::Error)) != 0) {
+                    push_limited(d.related_redis, idx, config.max_related_items);
+                }
+            }
+            emit(std::move(d));
+            continue;
+        }
+
+        if (g.is_repeated && g.count >= config.redis_repeated_min_count) {
+            const bool is_crit = (g.count >= config.redis_repeated_critical_count) ||
+                                 (g.total_ns >= config.slow_redis_critical_ns);
+            Diagnostic d;
+            d.rule_id = "redis.n_plus_one";
+            d.group_key = "redis.n_plus_one:" + subject + "\x1f" + g.origin_file + "\x1f" +
+                          std::to_string(g.origin_line);
+            d.severity = is_crit ? DiagnosticSeverity::Critical : DiagnosticSeverity::Warning;
+            d.category = DiagnosticCategory::Redis;
+            d.confidence = DiagnosticConfidence::High;
+            d.impact_score = clamp_score(
+                54.0 + std::min<double>(26.0, static_cast<double>(g.count) * 1.5) +
+                share_of(g.total_ns) * 25.0);
+            d.title = "Repeated Redis " + subject + " (" + std::to_string(g.count) + "x)";
+            d.origin_file = g.origin_file;
+            d.origin_line = g.origin_line;
+            d.origin_func = g.origin_func;
+            d.description = subject + " executed " + std::to_string(g.count) +
+                            " times sequentially from the same call site (" + fmt_ms(g.total_ns) +
+                            " total).";
+            d.recommendation =
+                (g.command == "GET" || g.command == "HGET")
+                    ? "Batch repeated lookups with MGET/HMGET or pipeline() to eliminate round-trip latency."
+                    : "Use Redis pipeline() or batch commands (MSET/DEL with multiple keys) to combine round-trips.";
+            d.evidence = {
+                ev_str("command", g.command),
+                ev_str("key_pattern", g.key_pattern),
+                ev_num("count", std::to_string(g.count), static_cast<int64_t>(g.count), "count"),
+                ev_num("total_ns", fmt_ms(g.total_ns), static_cast<int64_t>(g.total_ns), "ns"),
+            };
+            for (uint32_t idx : g.redis_indices) {
+                push_limited(d.related_redis, idx, config.max_related_items);
+            }
+            emit(std::move(d));
+        } else if (g.is_dangerous || g.max_ns >= config.slow_redis_warn_ns) {
+            const bool is_crit = g.is_dangerous || (g.max_ns >= config.slow_redis_critical_ns);
+            Diagnostic d;
+            d.rule_id = "redis.slow_command";
+            d.group_key = "redis.slow_command:" + subject + "\x1f" + g.origin_file + "\x1f" +
+                          std::to_string(g.origin_line);
+            d.severity = is_crit ? DiagnosticSeverity::Critical : DiagnosticSeverity::Warning;
+            d.category = DiagnosticCategory::Redis;
+            d.confidence = DiagnosticConfidence::High;
+            d.impact_score = g.is_dangerous
+                                 ? 82U
+                                 : clamp_score(52.0 + share_of(g.total_ns) * 40.0);
+            d.title = g.is_dangerous
+                          ? ("Blocking Redis command: " + subject)
+                          : ("Slow Redis command: " + subject + " (" + fmt_ms(g.max_ns) + ")");
+            d.origin_file = g.origin_file;
+            d.origin_line = g.origin_line;
+            d.origin_func = g.origin_func;
+            d.description = g.is_dangerous
+                                ? (subject + " is an O(N) / blocking Redis command that can stall the Redis server (" +
+                                   fmt_ms(g.max_ns) + ").")
+                                : (subject + " took up to " + fmt_ms(g.max_ns) + " (" +
+                                   std::to_string(g.count) + "x, " + fmt_ms(g.total_ns) + " total).");
+            d.recommendation =
+                g.is_dangerous
+                    ? "Replace KEYS with incremental SCAN and avoid FLUSHDB/FLUSHALL/SAVE in request paths."
+                    : "Inspect payload size, server latency, or large collection scans for this Redis command.";
+            d.evidence = {
+                ev_str("command", g.command),
+                ev_str("key_pattern", g.key_pattern),
+                ev_num("max_ns", fmt_ms(g.max_ns), static_cast<int64_t>(g.max_ns), "ns"),
+                ev_num("count", std::to_string(g.count), static_cast<int64_t>(g.count), "count"),
+            };
+            for (uint32_t idx : g.redis_indices) {
+                push_limited(d.related_redis, idx, config.max_related_items);
+            }
+            emit(std::move(d));
+        }
+    }
+
+    {
+        const auto& ra = analysis.redis_analysis;
+        const uint64_t lookups = ra.hit_count + ra.miss_count;
+        if (lookups >= config.redis_low_hit_rate_min_lookups &&
+            ra.hit_rate_pct >= 0.0 && ra.hit_rate_pct < config.redis_low_hit_rate_warn_pct) {
+            Diagnostic d;
+            d.rule_id = "redis.low_hit_rate";
+            d.group_key = "redis.low_hit_rate:request";
+            d.severity = (ra.hit_rate_pct < 20.0 && lookups >= 10) ? DiagnosticSeverity::Warning
+                                                                    : DiagnosticSeverity::Info;
+            d.category = DiagnosticCategory::Redis;
+            d.confidence = DiagnosticConfidence::Medium;
+            d.impact_score = clamp_score(35.0 + (50.0 - ra.hit_rate_pct) * 0.5);
+            d.title = "Low Redis cache hit rate (" + fmt_pct(ra.hit_rate_pct) + ")";
+            d.description = std::to_string(ra.hit_count) + " hits / " +
+                            std::to_string(ra.miss_count) + " misses across " +
+                            std::to_string(lookups) + " Redis cache lookups.";
+            d.recommendation =
+                "Review cache key TTLs, key naming consistency, and cache warming for hot paths.";
+            d.evidence = {
+                ev_num("hits", std::to_string(ra.hit_count), static_cast<int64_t>(ra.hit_count), "count"),
+                ev_num("misses", std::to_string(ra.miss_count), static_cast<int64_t>(ra.miss_count), "count"),
+                ev_str("hit_rate", fmt_pct(ra.hit_rate_pct)),
+            };
+            for (uint32_t idx = 0; idx < static_cast<uint32_t>(trace.redis_commands.size()); ++idx) {
+                if ((trace.redis_commands[idx].flags & static_cast<uint8_t>(RedisFlags::Miss)) != 0) {
+                    push_limited(d.related_redis, idx, config.max_related_items);
+                }
+            }
+            emit(std::move(d));
+        }
+    }
+
+    // ------------------------------------------------------------------
     // 7. Request completeness rule (domain-aware truncation advice)
     // ------------------------------------------------------------------
     if (any_truncated) {
         Diagnostic d;
         d.rule_id = "req.truncated_trace";
         d.group_key = "req.truncated_trace:request";
-        d.severity = (!analysis.balanced || db_truncated || http_truncated || errors_truncated)
+        d.severity = (!analysis.balanced || db_truncated || http_truncated || errors_truncated ||
+                      redis_truncated)
                          ? DiagnosticSeverity::Warning
                          : DiagnosticSeverity::Info;
         d.category = DiagnosticCategory::Request;
@@ -2568,6 +2750,9 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         }
         if (errors_truncated) {
             add_part("errors truncated (1,024/request cap)");
+        }
+        if (redis_truncated) {
+            add_part("Redis commands truncated (4,096/request cap)");
         }
         if (analysis.unclosed_frames > 0) {
             add_part(std::to_string(analysis.unclosed_frames) + " unclosed frames");
@@ -2613,6 +2798,10 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
                    errors_truncated ? "true" : "false",
                    errors_truncated ? 1 : 0,
                    ""),
+            ev_num("redis_truncated",
+                   redis_truncated ? "true" : "false",
+                   redis_truncated ? 1 : 0,
+                   ""),
             ev_num("unobserved_tail_ns",
                    fmt_ms(analysis.unobserved_tail_ns),
                    static_cast<int64_t>(analysis.unobserved_tail_ns),
@@ -2650,6 +2839,7 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
     bool has_mem_crit = false;
     bool has_err_diag = false;
     bool has_err_fatal = false;
+    bool has_redis_diag = false;
 
     for (const auto& d : result.diagnostics) {
         if (d.severity == DiagnosticSeverity::Critical) {
@@ -2679,6 +2869,8 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             if (d.rule_id == "err.uncaught_exception") {
                 has_err_fatal = true;
             }
+        } else if (d.category == DiagnosticCategory::Redis) {
+            has_redis_diag = true;
         }
     }
 
@@ -2691,10 +2883,11 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
 
     const double db_s = share_of(db_wall_ns);
     const double http_s = share_of(http_wall_ns);
+    const double redis_s = share_of(redis_wall_ns);
     const double php_s = share_of(php_other_ns);
     const int active_diag_domains = (has_db_diag ? 1 : 0) + (has_http_diag ? 1 : 0) +
                                     (has_php_diag ? 1 : 0) + (has_mem_diag ? 1 : 0) +
-                                    (has_err_diag ? 1 : 0);
+                                    (has_err_diag ? 1 : 0) + (has_redis_diag ? 1 : 0);
 
     auto append_overlap_note = [&](std::string& hl) {
         if (bd.io_overlap_ns > 0) {
@@ -2740,6 +2933,10 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             sum.primary_bottleneck = BottleneckKind::Network;
             sum.headline =
                 "Network bottleneck (" + fmt_pct(bd.network_pct) + " wall in outbound HTTP)";
+        } else if (has_redis_diag) {
+            sum.primary_bottleneck = BottleneckKind::Redis;
+            sum.headline =
+                "Redis bottleneck (" + fmt_pct(bd.redis_pct) + " wall in Redis)";
         } else if (has_mem_diag) {
             sum.primary_bottleneck = BottleneckKind::Memory;
             sum.headline =
@@ -2749,6 +2946,12 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
             sum.primary_bottleneck = BottleneckKind::Php;
             sum.headline = php_headline();
         }
+        append_overlap_note(sum.headline);
+    } else if (redis_s >= 0.50 && redis_s > db_s + 0.15 && redis_s > http_s + 0.15 &&
+               (!has_php_diag || redis_s > php_s + 0.15)) {
+        sum.primary_bottleneck = BottleneckKind::Redis;
+        sum.headline =
+            "Redis-bound request (" + fmt_pct(bd.redis_pct) + " wall in Redis)";
         append_overlap_note(sum.headline);
     } else if (db_s >= 0.50 && db_s > http_s + 0.15 && (!has_php_diag || db_s > php_s + 0.15)) {
         sum.primary_bottleneck = BottleneckKind::Database;
@@ -2936,6 +3139,18 @@ std::string diagnosis_to_json(const DiagnosisResult& result, bool pretty) {
 
     out.push_back(',');
     append_indent(out, pretty, 3);
+    out.append("\"redis_wall_ns\"");
+    out.append(colon);
+    out.append(std::to_string(bd.redis_wall_ns));
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"redis_sum_ns\"");
+    out.append(colon);
+    out.append(std::to_string(bd.redis_sum_ns));
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
     out.append("\"io_union_ns\"");
     out.append(colon);
     out.append(std::to_string(bd.io_union_ns));
@@ -2963,6 +3178,12 @@ std::string diagnosis_to_json(const DiagnosisResult& result, bool pretty) {
     out.append("\"network_pct\"");
     out.append(colon);
     append_json_double(out, bd.network_pct);
+
+    out.push_back(',');
+    append_indent(out, pretty, 3);
+    out.append("\"redis_pct\"");
+    out.append(colon);
+    append_json_double(out, bd.redis_pct);
 
     out.push_back(',');
     append_indent(out, pretty, 3);
@@ -3140,6 +3361,12 @@ std::string diagnosis_to_json(const DiagnosisResult& result, bool pretty) {
         out.append("\"related_errors\"");
         out.append(colon);
         append_u32_array(out, d.related_errors, pretty);
+
+        out.push_back(',');
+        append_indent(out, pretty, 3);
+        out.append("\"related_redis\"");
+        out.append(colon);
+        append_u32_array(out, d.related_redis, pretty);
 
         append_indent(out, pretty, 2);
         out.push_back('}');

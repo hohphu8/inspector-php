@@ -49,17 +49,21 @@ AnalysisResult analyze_trace(const TraceData& trace) {
     const bool http_truncated =
         (trace.header.flags & static_cast<uint8_t>(TraceFlags::HttpTruncated)) != 0;
     const bool errors_truncated =
-        trace.header.version >= kTraceFormatVersion &&
+        (trace.header.version == 0 || trace.header.version >= kTraceFormatVersionV5) &&
         (trace.header.flags & static_cast<uint8_t>(TraceFlags::ErrorsTruncated)) != 0;
+    const bool redis_truncated =
+        (trace.header.version == 0 || trace.header.version >= kTraceFormatVersion) &&
+        (trace.header.flags & static_cast<uint8_t>(TraceFlags::RedisTruncated)) != 0;
     const bool has_memory =
         !trace.memory_samples.empty() && trace.memory_samples.size() == trace.events.size();
     result.queries_truncated = queries_truncated;
     result.http_truncated = http_truncated;
     result.errors_truncated = errors_truncated;
+    result.redis_truncated = redis_truncated;
     result.has_memory = has_memory;
     result.incomplete =
         header_truncated || header_incomplete || queries_truncated || http_truncated ||
-        errors_truncated;
+        errors_truncated || redis_truncated;
 
     std::vector<FiberAnalysisState> fibers(1);
     uint32_t active_fiber = 0;
@@ -348,6 +352,7 @@ AnalysisResult analyze_trace(const TraceData& trace) {
     result.query_analysis = analyze_queries(trace.queries);
     result.http_analysis = analyze_http(trace.http_requests);
     result.error_analysis = analyze_errors(trace.errors);
+    result.redis_analysis = analyze_redis(trace.redis_commands);
     return result;
 }
 

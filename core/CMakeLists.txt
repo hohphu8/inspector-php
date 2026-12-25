@@ -4,6 +4,7 @@ add_library(inspector_core STATIC
     src/diagnosis.cpp
     src/error_analyzer.cpp
     src/http_analyzer.cpp
+    src/redis_analyzer.cpp
     src/runtime.cpp
     src/socket_transport.cpp
     src/sql_analyzer.cpp

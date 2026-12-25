@@ -12,6 +12,7 @@
 #include "inspector/event_buffer.hpp"
 #include "inspector/http.hpp"
 #include "inspector/query.hpp"
+#include "inspector/redis.hpp"
 #include "inspector/symbol_table.hpp"
 
 namespace inspector {
@@ -44,6 +45,8 @@ struct RuntimeStats {
     uint64_t dropped_http = 0;
     uint64_t error_count = 0;
     uint64_t dropped_errors = 0;
+    uint64_t redis_count = 0;
+    uint64_t dropped_redis = 0;
     uint64_t memory_sample_count = 0;
     uint64_t socket_sent_count = 0;
     uint64_t socket_failed_count = 0;
@@ -84,6 +87,7 @@ public:
     static constexpr size_t kMaxQueriesPerRequest = 4096;
     static constexpr size_t kMaxHttpRequestsPerRequest = 4096;
     static constexpr size_t kMaxErrorsPerRequest = 1024;
+    static constexpr size_t kMaxRedisCommandsPerRequest = 4096;
     static constexpr size_t kMaxSqlBytes = 8192;
     static constexpr size_t kMaxErrorMsgBytes = 512;
     static constexpr size_t kMaxErrorStackBytes = 2048;
@@ -194,6 +198,24 @@ public:
                                      uint32_t line,
                                      std::string_view error_message = {}) noexcept;
 
+    void on_redis_begin(uintptr_t frame_ptr,
+                        RedisClient client,
+                        std::string_view command,
+                        std::string_view raw_key,
+                        uint16_t key_count,
+                        uint16_t batch_size,
+                        uint16_t db_index,
+                        std::string_view host,
+                        std::string_view origin_file,
+                        uint32_t origin_line,
+                        std::string_view origin_func,
+                        uint8_t extra_flags = 0) noexcept;
+    int64_t on_redis_end(uintptr_t frame_ptr,
+                         uint8_t result_flags,
+                         bool cancel = false,
+                         uint16_t batch_size_override = 0) noexcept;
+    void record_dropped_redis() noexcept;
+
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool is_memory_enabled() const noexcept { return memory_enabled_; }
     [[nodiscard]] bool is_request_active() const noexcept { return request_active_; }
@@ -209,6 +231,9 @@ public:
         return http_requests_;
     }
     [[nodiscard]] const std::vector<ErrorRecord>& errors() const noexcept { return errors_; }
+    [[nodiscard]] const std::vector<RedisRecord>& redis_commands() const noexcept {
+        return redis_commands_;
+    }
     [[nodiscard]] const std::string& last_trace_path() const noexcept { return last_trace_path_; }
     [[nodiscard]] size_t fiber_slot_count() const noexcept { return fiber_stacks_.size(); }
 
@@ -274,6 +299,23 @@ private:
         uint32_t line = 0;
     };
 
+    struct PendingRedis {
+        uintptr_t frame_ptr = 0;
+        uint64_t start_ns = 0;
+        uint32_t origin_line = 0;
+        uint32_t fiber_id = 0;
+        uint16_t key_count = 0;
+        uint16_t batch_size = 0;
+        uint16_t db_index = 0;
+        RedisClient client = RedisClient::PhpRedis;
+        uint8_t flags = 0;
+        std::string command;
+        std::string key_pattern;
+        std::string host;
+        std::string origin_file;
+        std::string origin_func;
+    };
+
     FiberStack* find_or_create_fiber(uintptr_t ctx) noexcept;
     void record_exception_meta(int64_t error_idx,
                                std::string_view type_name,
@@ -307,6 +349,8 @@ private:
     std::vector<ExceptionMeta> exc_meta_;
     std::vector<ExceptionMeta> dropped_exc_meta_;
     uint64_t throw_seq_ = 0;
+    std::vector<RedisRecord> redis_commands_;
+    std::vector<PendingRedis> pending_redis_;
     size_t active_fiber_index_ = 0;
     uint32_t next_fiber_id_ = 1;
     std::string last_trace_path_;
@@ -317,6 +361,7 @@ private:
     uint64_t dropped_queries_ = 0;
     uint64_t dropped_http_ = 0;
     uint64_t dropped_errors_ = 0;
+    uint64_t dropped_redis_ = 0;
     uint64_t socket_sent_count_ = 0;
     uint64_t socket_failed_count_ = 0;
     uint32_t pid_ = 0;

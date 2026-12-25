@@ -90,9 +90,13 @@ void Runtime::shutdown() noexcept {
     dropped_exc_meta_.clear();
     dropped_exc_meta_.shrink_to_fit();
     throw_seq_ = 0;
+    redis_commands_.clear();
+    redis_commands_.shrink_to_fit();
+    pending_redis_.clear();
     dropped_queries_ = 0;
     dropped_http_ = 0;
     dropped_errors_ = 0;
+    dropped_redis_ = 0;
     active_fiber_index_ = 0;
     next_fiber_id_ = 1;
     last_trace_path_.clear();
@@ -148,9 +152,12 @@ void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_byt
     exc_meta_.clear();
     dropped_exc_meta_.clear();
     throw_seq_ = 0;
+    redis_commands_.clear();
+    pending_redis_.clear();
     dropped_queries_ = 0;
     dropped_http_ = 0;
     dropped_errors_ = 0;
+    dropped_redis_ = 0;
     if (!fiber_stacks_.empty()) {
         fiber_stacks_.resize(1);
         fiber_stacks_[0].ctx = 0;
@@ -236,6 +243,9 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         if (dropped_errors_ > 0) {
             hdr_flags |= static_cast<uint8_t>(TraceFlags::ErrorsTruncated);
         }
+        if (dropped_redis_ > 0) {
+            hdr_flags |= static_cast<uint8_t>(TraceFlags::RedisTruncated);
+        }
         const auto mem_view = buffer_.memory_view();
         if (!mem_view.empty()) {
             hdr_flags |= static_cast<uint8_t>(TraceFlags::HasMemory);
@@ -271,7 +281,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                      queries_,
                                      http_requests_,
                                      mem_view,
-                                     errors_)) {
+                                     errors_,
+                                     redis_commands_)) {
                     last_trace_path_ = std::move(path);
                 }
             } catch (...) {
@@ -290,7 +301,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                        queries_,
                                        http_requests_,
                                        mem_view,
-                                       errors_)) {
+                                       errors_,
+                                       redis_commands_)) {
                 ++socket_sent_count_;
             } else {
                 ++socket_failed_count_;
@@ -305,6 +317,7 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
     exc_meta_.clear();
     dropped_exc_meta_.clear();
     throw_seq_ = 0;
+    pending_redis_.clear();
     active_fiber_index_ = 0;
     request_active_ = false;
 }
@@ -565,6 +578,132 @@ bool Runtime::try_mark_uncaught_exception(std::string_view file,
     } catch (...) {
     }
     return false;
+}
+
+void Runtime::on_redis_begin(uintptr_t frame_ptr,
+                             RedisClient client,
+                             std::string_view command,
+                             std::string_view raw_key,
+                             uint16_t key_count,
+                             uint16_t batch_size,
+                             uint16_t db_index,
+                             std::string_view host,
+                             std::string_view origin_file,
+                             uint32_t origin_line,
+                             std::string_view origin_func,
+                             uint8_t extra_flags) noexcept {
+    if (!request_active_) {
+        return;
+    }
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t start_ns = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+    const uint32_t fiber_id =
+        (!fiber_stacks_.empty() && active_fiber_index_ < fiber_stacks_.size())
+            ? fiber_stacks_[active_fiber_index_].fiber_id
+            : 0;
+    try {
+        std::string upper_cmd = normalize_redis_command(command);
+        if (upper_cmd.empty()) {
+            return;
+        }
+        std::string key_pat;
+        if (is_redis_auth_command(upper_cmd)) {
+            key_pat = "<redacted>";
+        } else if (!raw_key.empty()) {
+            key_pat = normalize_redis_key(raw_key, 256);
+        }
+        const uint8_t base_flags =
+            static_cast<uint8_t>(classify_redis_command_flags(upper_cmd) | extra_flags);
+        pending_redis_.push_back(PendingRedis{
+            .frame_ptr = frame_ptr,
+            .start_ns = start_ns,
+            .origin_line = origin_line,
+            .fiber_id = fiber_id,
+            .key_count = key_count,
+            .batch_size = batch_size,
+            .db_index = db_index,
+            .client = client,
+            .flags = base_flags,
+            .command = std::move(upper_cmd),
+            .key_pattern = std::move(key_pat),
+            .host = sanitize_redis_host(host, 128),
+            .origin_file = truncate_utf8(origin_file, 512),
+            .origin_func = truncate_utf8(origin_func, 256),
+        });
+    } catch (...) {
+        ++dropped_redis_;
+    }
+}
+
+int64_t Runtime::on_redis_end(uintptr_t frame_ptr,
+                              uint8_t result_flags,
+                              bool cancel,
+                              uint16_t batch_size_override) noexcept {
+    if (!request_active_ || pending_redis_.empty()) {
+        return -1;
+    }
+    size_t idx_pos = pending_redis_.size();
+    while (idx_pos > 0) {
+        --idx_pos;
+        if (pending_redis_[idx_pos].frame_ptr == frame_ptr) {
+            break;
+        }
+        if (idx_pos == 0) {
+            return -1;
+        }
+    }
+    PendingRedis pending = std::move(pending_redis_[idx_pos]);
+    pending_redis_.erase(pending_redis_.begin() + static_cast<std::ptrdiff_t>(idx_pos));
+    if (cancel) {
+        return -1;
+    }
+    if (redis_commands_.size() >= kMaxRedisCommandsPerRequest) {
+        ++dropped_redis_;
+        return -1;
+    }
+    if (batch_size_override > 0) {
+        pending.batch_size = batch_size_override;
+        if (pending.key_count == 0) {
+            pending.key_count = batch_size_override;
+        }
+    }
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t end_ns = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+    const uint64_t dur_ns = (end_ns >= pending.start_ns) ? (end_ns - pending.start_ns) : 0;
+    uint8_t flags = static_cast<uint8_t>(pending.flags | result_flags);
+    if ((flags & static_cast<uint8_t>(RedisFlags::Error)) != 0) {
+        flags = static_cast<uint8_t>(flags & ~static_cast<uint8_t>(RedisFlags::Hit) &
+                                     ~static_cast<uint8_t>(RedisFlags::Miss));
+    }
+    try {
+        const int64_t out_idx = static_cast<int64_t>(redis_commands_.size());
+        redis_commands_.push_back(RedisRecord{
+            .start_ns = pending.start_ns,
+            .duration_ns = dur_ns,
+            .origin_line = pending.origin_line,
+            .fiber_id = pending.fiber_id,
+            .key_count = pending.key_count,
+            .batch_size = pending.batch_size,
+            .db_index = pending.db_index,
+            .client = pending.client,
+            .flags = flags,
+            .command = std::move(pending.command),
+            .key_pattern = std::move(pending.key_pattern),
+            .host = std::move(pending.host),
+            .origin_file = std::move(pending.origin_file),
+            .origin_func = std::move(pending.origin_func),
+        });
+        return out_idx;
+    } catch (...) {
+        ++dropped_redis_;
+        return -1;
+    }
+}
+
+void Runtime::record_dropped_redis() noexcept {
+    if (request_active_) {
+        ++dropped_redis_;
+    }
 }
 
 void Runtime::on_pdo_prepare_begin(uintptr_t frame_ptr,
@@ -1252,6 +1391,8 @@ RuntimeStats Runtime::stats() const noexcept {
         .dropped_http = dropped_http_,
         .error_count = static_cast<uint64_t>(errors_.size()),
         .dropped_errors = dropped_errors_,
+        .redis_count = static_cast<uint64_t>(redis_commands_.size()),
+        .dropped_redis = dropped_redis_,
         .memory_sample_count = static_cast<uint64_t>(buffer_.memory_view().size()),
         .socket_sent_count = socket_sent_count_,
         .socket_failed_count = socket_failed_count_,
@@ -1260,7 +1401,7 @@ RuntimeStats Runtime::stats() const noexcept {
         .pid = pid_,
         .active = request_active_,
         .incomplete = trace_incomplete_ || (buffer_.dropped() > 0) || (dropped_queries_ > 0) ||
-                      (dropped_http_ > 0) || (dropped_errors_ > 0),
+                      (dropped_http_ > 0) || (dropped_errors_ > 0) || (dropped_redis_ > 0),
         .memory_enabled = memory_enabled_,
         .mode = current_mode_,
     };

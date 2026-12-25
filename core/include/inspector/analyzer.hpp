@@ -59,6 +59,7 @@ struct AnalysisResult {
     bool queries_truncated = false;
     bool http_truncated = false;
     bool errors_truncated = false;
+    bool redis_truncated = false;
     bool has_memory = false;
     bool has_total_net_memory = false;
     uint32_t unclosed_frames = 0;
@@ -74,6 +75,7 @@ struct AnalysisResult {
     QueryAnalysis query_analysis;
     HttpAnalysis http_analysis;
     ErrorAnalysis error_analysis;
+    RedisAnalysis redis_analysis;
 };
 
 AnalysisResult analyze_trace(const TraceData& trace);

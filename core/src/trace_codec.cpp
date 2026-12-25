@@ -49,7 +49,8 @@ bool serialize_trace(const TraceHeader& header_in,
                      std::span<const QueryRecord> queries,
                      std::span<const HttpRecord> http_requests,
                      std::span<const int64_t> memory_samples,
-                     std::span<const ErrorRecord> errors) noexcept {
+                     std::span<const ErrorRecord> errors,
+                     std::span<const RedisRecord> redis_commands) noexcept {
     try {
         const size_t method_len = std::min(method.size(), kMaxStringLen);
         const size_t uri_len = std::min(uri.size(), kMaxStringLen);
@@ -59,7 +60,8 @@ bool serialize_trace(const TraceHeader& header_in,
             events.size() > std::numeric_limits<uint32_t>::max() ||
             queries.size() > std::numeric_limits<uint32_t>::max() ||
             http_requests.size() > std::numeric_limits<uint32_t>::max() ||
-            errors.size() > std::numeric_limits<uint32_t>::max()) {
+            errors.size() > std::numeric_limits<uint32_t>::max() ||
+            redis_commands.size() > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
         if (!memory_samples.empty() && memory_samples.size() != events.size()) {
@@ -118,6 +120,15 @@ bool serialize_trace(const TraceHeader& header_in,
             total_size += std::min(e.origin_file.size(), kMaxStringLen);
             total_size += std::min(e.origin_func.size(), kMaxStringLen);
             total_size += std::min(e.stack_trace.size(), kMaxStringLen);
+        }
+        total_size += sizeof(uint32_t);
+        for (const RedisRecord& r : redis_commands) {
+            total_size += sizeof(RedisRecordHeader);
+            total_size += std::min(r.command.size(), kMaxStringLen);
+            total_size += std::min(r.key_pattern.size(), kMaxStringLen);
+            total_size += std::min(r.host.size(), kMaxStringLen);
+            total_size += std::min(r.origin_file.size(), kMaxStringLen);
+            total_size += std::min(r.origin_func.size(), kMaxStringLen);
         }
 
         out.clear();
@@ -248,6 +259,39 @@ bool serialize_trace(const TraceHeader& header_in,
             append_bytes(out, e.stack_trace.data(), trace_len);
         }
 
+        const uint32_t redis_count = static_cast<uint32_t>(redis_commands.size());
+        append_bytes(out, &redis_count, sizeof(redis_count));
+        for (const RedisRecord& r : redis_commands) {
+            const size_t cmd_len = std::min(r.command.size(), kMaxStringLen);
+            const size_t key_len = std::min(r.key_pattern.size(), kMaxStringLen);
+            const size_t host_len = std::min(r.host.size(), kMaxStringLen);
+            const size_t ofile_len = std::min(r.origin_file.size(), kMaxStringLen);
+            const size_t ofunc_len = std::min(r.origin_func.size(), kMaxStringLen);
+
+            RedisRecordHeader rrec{};
+            rrec.start_ns = r.start_ns;
+            rrec.duration_ns = r.duration_ns;
+            rrec.origin_line = r.origin_line;
+            rrec.fiber_id = r.fiber_id;
+            rrec.key_count = r.key_count;
+            rrec.batch_size = r.batch_size;
+            rrec.db_index = r.db_index;
+            rrec.command_len = static_cast<uint16_t>(cmd_len);
+            rrec.key_pattern_len = static_cast<uint16_t>(key_len);
+            rrec.host_len = static_cast<uint16_t>(host_len);
+            rrec.origin_file_len = static_cast<uint16_t>(ofile_len);
+            rrec.origin_func_len = static_cast<uint16_t>(ofunc_len);
+            rrec.client = static_cast<uint8_t>(r.client);
+            rrec.flags = r.flags;
+
+            append_bytes(out, &rrec, sizeof(rrec));
+            append_bytes(out, r.command.data(), cmd_len);
+            append_bytes(out, r.key_pattern.data(), key_len);
+            append_bytes(out, r.host.data(), host_len);
+            append_bytes(out, r.origin_file.data(), ofile_len);
+            append_bytes(out, r.origin_func.data(), ofunc_len);
+        }
+
         return true;
     } catch (...) {
         out.clear();
@@ -271,6 +315,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
             header.version != kTraceFormatVersionV2 &&
             header.version != kTraceFormatVersionV3 &&
             header.version != kTraceFormatVersionV4 &&
+            header.version != kTraceFormatVersionV5 &&
             header.version != kTraceFormatVersion) {
             return false;
         }
@@ -459,7 +504,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         }
 
         std::vector<ErrorRecord> errors;
-        if (header.version >= kTraceFormatVersion) {
+        if (header.version >= kTraceFormatVersionV5) {
             if (bytes.size() - pos < sizeof(uint32_t)) {
                 return false;
             }
@@ -515,6 +560,64 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
             }
         }
 
+        std::vector<RedisRecord> redis_commands;
+        if (header.version >= kTraceFormatVersion) {
+            if (bytes.size() - pos < sizeof(uint32_t)) {
+                return false;
+            }
+            uint32_t redis_count = 0;
+            std::memcpy(&redis_count, bytes.data() + pos, sizeof(redis_count));
+            pos += sizeof(redis_count);
+
+            const size_t min_redis_bytes =
+                static_cast<size_t>(redis_count) * sizeof(RedisRecordHeader);
+            if (redis_count != 0 &&
+                min_redis_bytes / sizeof(RedisRecordHeader) != redis_count) {
+                return false;
+            }
+            if (bytes.size() - pos < min_redis_bytes) {
+                return false;
+            }
+
+            redis_commands.reserve(redis_count);
+            for (uint32_t i = 0; i < redis_count; ++i) {
+                if (bytes.size() - pos < sizeof(RedisRecordHeader)) {
+                    return false;
+                }
+                RedisRecordHeader rrec{};
+                std::memcpy(&rrec, bytes.data() + pos, sizeof(rrec));
+                pos += sizeof(rrec);
+
+                auto read_str = [&](uint16_t len, std::string& dst) -> bool {
+                    if (bytes.size() - pos < len) {
+                        return false;
+                    }
+                    dst.assign(reinterpret_cast<const char*>(bytes.data() + pos), len);
+                    pos += len;
+                    return true;
+                };
+
+                RedisRecord rr;
+                rr.start_ns = rrec.start_ns;
+                rr.duration_ns = rrec.duration_ns;
+                rr.origin_line = rrec.origin_line;
+                rr.fiber_id = rrec.fiber_id;
+                rr.key_count = rrec.key_count;
+                rr.batch_size = rrec.batch_size;
+                rr.db_index = rrec.db_index;
+                rr.client = static_cast<RedisClient>(rrec.client);
+                rr.flags = rrec.flags;
+                if (!read_str(rrec.command_len, rr.command) ||
+                    !read_str(rrec.key_pattern_len, rr.key_pattern) ||
+                    !read_str(rrec.host_len, rr.host) ||
+                    !read_str(rrec.origin_file_len, rr.origin_file) ||
+                    !read_str(rrec.origin_func_len, rr.origin_func)) {
+                    return false;
+                }
+                redis_commands.push_back(std::move(rr));
+            }
+        }
+
         if (pos != bytes.size()) {
             return false;
         }
@@ -528,6 +631,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         out.http_requests = std::move(http_requests);
         out.memory_samples = std::move(memory_samples);
         out.errors = std::move(errors);
+        out.redis_commands = std::move(redis_commands);
         return true;
     } catch (...) {
         return false;
@@ -543,7 +647,8 @@ bool write_trace_file(std::string_view path,
                       std::span<const QueryRecord> queries,
                       std::span<const HttpRecord> http_requests,
                       std::span<const int64_t> memory_samples,
-                      std::span<const ErrorRecord> errors) noexcept {
+                      std::span<const ErrorRecord> errors,
+                      std::span<const RedisRecord> redis_commands) noexcept {
     if (path.empty()) {
         return false;
     }
@@ -558,7 +663,8 @@ bool write_trace_file(std::string_view path,
                          queries,
                          http_requests,
                          memory_samples,
-                         errors)) {
+                         errors,
+                         redis_commands)) {
         return false;
     }
 
