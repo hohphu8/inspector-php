@@ -169,7 +169,8 @@ bool send_trace_unix_socket(std::string_view socket_path,
                             std::span<const int64_t> memory_samples,
                             std::span<const ErrorRecord> errors,
                             std::span<const RedisRecord> redis_commands,
-                            uint32_t trigger_flags) noexcept {
+                            uint32_t trigger_flags,
+                            const TraceContext* trace_context) noexcept {
     // Connect BEFORE serializing so requests pay zero serialization cost when
     // no daemon is listening on socket_path.
     const int fd = connect_nonblocking_unix(socket_path, timeout_ms);
@@ -189,7 +190,8 @@ bool send_trace_unix_socket(std::string_view socket_path,
                          memory_samples,
                          errors,
                          redis_commands,
-                         trigger_flags)) {
+                         trigger_flags,
+                         trace_context)) {
         ::close(fd);
         return false;
     }

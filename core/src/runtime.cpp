@@ -1,5 +1,6 @@
 #include "inspector/runtime.hpp"
 
+#include <sys/random.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -65,7 +66,9 @@ bool Runtime::init(uint32_t buffer_capacity, bool memory_enabled) noexcept {
     current_mode_ = Mode::AlwaysOn;
     trigger_cfg_ = TriggerConfig{};
     head_decision_ = HeadTriggerDecision{};
+    trace_context_ = TraceContext{};
     last_trigger_reasons_ = 0;
+    distributed_tracing_enabled_ = false;
     trigger_policy_active_ = false;
     manual_triggered_ = false;
     request_active_ = false;
@@ -76,7 +79,11 @@ bool Runtime::init(uint32_t buffer_capacity, bool memory_enabled) noexcept {
 }
 
 void Runtime::seed_prng() noexcept {
-    uint64_t s = (static_cast<uint64_t>(pid_) << 32) ^ monotonic_now_ns() ^ wall_now_ns();
+    uint64_t ent = 0;
+    if (::getrandom(&ent, sizeof(ent), GRND_NONBLOCK) != static_cast<ssize_t>(sizeof(ent))) {
+        ent = 0;
+    }
+    uint64_t s = ent ^ (static_cast<uint64_t>(pid_) << 32) ^ monotonic_now_ns() ^ wall_now_ns();
     // SplitMix64 avalanche to ensure non-zero well-mixed state even on low-entropy clocks.
     s += 0x9e3779b97f4a7c15ULL;
     s = (s ^ (s >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -203,6 +210,8 @@ void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_byt
     trigger_policy_active_ = false;
     manual_triggered_ = false;
     has_active_error_ = false;
+    distributed_tracing_enabled_ = false;
+    trace_context_ = TraceContext{};
     head_decision_ = HeadTriggerDecision{};
     head_decision_.should_record = enabled;
     head_decision_.force_emit = enabled;
@@ -241,13 +250,16 @@ bool Runtime::on_request_begin_triggered(bool enabled,
                                          std::string_view uri,
                                          std::string_view header_value,
                                          std::string_view query_value,
-                                         std::string_view cookie_value) noexcept {
+                                         std::string_view cookie_value,
+                                         bool distributed_tracing,
+                                         std::string_view incoming_traceparent,
+                                         std::string_view service_name) noexcept {
     if (!initialized_) {
         return false;
     }
 
-    // Refresh PID and PRNG before head sampling so forked PHP-FPM workers
-    // always produce independent random sampling sequences.
+    // Refresh PID and PRNG before head sampling and trace ID generation so forked
+    // PHP-FPM workers always produce independent sampling and trace ID streams.
     const auto current_pid = static_cast<uint32_t>(::getpid());
     if (pid_ != current_pid) {
         pid_ = current_pid;
@@ -269,18 +281,76 @@ bool Runtime::on_request_begin_triggered(bool enabled,
         return false;
     }
 
+    ParsedTraceparent parsed_tp{};
+    const bool has_valid_tp =
+        distributed_tracing && !incoming_traceparent.empty() &&
+        parse_traceparent(incoming_traceparent, parsed_tp);
+    const bool tp_sampled = has_valid_tp && ((parsed_tp.trace_flags & 0x01U) != 0);
+
     const HeadTriggerDecision decision = evaluate_head_trigger(
-        cfg, uri, header_value, query_value, cookie_value, next_random_u64());
+        cfg, uri, header_value, query_value, cookie_value, next_random_u64(), tp_sampled);
     on_request_begin(decision.should_record, mode, start_memory_bytes);
     trigger_cfg_ = cfg;
     head_decision_ = decision;
     trigger_policy_active_ = true;
+    distributed_tracing_enabled_ = distributed_tracing;
     manual_triggered_ = false;
     last_trigger_reasons_ = decision.head_reasons;
+
+    if (distributed_tracing) {
+        TraceContext tc{};
+        if (has_valid_tp) {
+            tc.trace_id_hi = parsed_tp.trace_id_hi;
+            tc.trace_id_lo = parsed_tp.trace_id_lo;
+            tc.parent_span_id = parsed_tp.parent_span_id;
+        } else {
+            tc.trace_id_hi = next_random_u64();
+            tc.trace_id_lo = next_random_u64();
+            if (tc.trace_id_hi == 0 && tc.trace_id_lo == 0) {
+                tc.trace_id_lo = 1;
+            }
+            tc.parent_span_id = 0;
+        }
+        tc.span_id = next_random_u64();
+        if (tc.span_id == 0) {
+            tc.span_id = 1;
+        }
+        tc.trace_flags = decision.should_record ? 0x01U : 0x00U;
+        try {
+            tc.service_name = sanitize_service_name(service_name);
+        } catch (...) {
+            tc.service_name.clear();
+        }
+        trace_context_ = std::move(tc);
+    }
+
     if (!decision.should_record) {
         ++suppressed_count_;
     }
     return decision.should_record;
+}
+
+std::string Runtime::current_traceparent() const {
+    if (!initialized_ || !distributed_tracing_enabled_ || !trace_context_.has_trace_id() ||
+        !trace_context_.has_span_id()) {
+        return {};
+    }
+    return format_traceparent(trace_context_.trace_id_hi,
+                              trace_context_.trace_id_lo,
+                              trace_context_.span_id,
+                              trace_context_.trace_flags);
+}
+
+uint64_t Runtime::allocate_child_span_id() noexcept {
+    if (!initialized_ || !request_active_ || !distributed_tracing_enabled_ ||
+        !trace_context_.has_trace_id()) {
+        return 0;
+    }
+    uint64_t id = next_random_u64();
+    if (id == 0) {
+        id = 1;
+    }
+    return id;
 }
 
 bool Runtime::trigger_manual() noexcept {
@@ -399,6 +469,13 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         header.peak_memory_bytes = meta.peak_memory_bytes;
         header.dropped_events = buffer_.dropped();
 
+        const TraceContext* emit_tc =
+            (distributed_tracing_enabled_ && trace_context_.has_trace_id()) ? &trace_context_
+                                                                            : nullptr;
+        if (emit_tc != nullptr) {
+            trace_context_.trace_flags = 0x01U;
+        }
+
         if (has_file_sink) {
             try {
                 std::string path(meta.trace_dir);
@@ -422,7 +499,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                      mem_view,
                                      errors_,
                                      redis_commands_,
-                                     trigger_flags)) {
+                                     trigger_flags,
+                                     emit_tc)) {
                     last_trace_path_ = std::move(path);
                 }
             } catch (...) {
@@ -443,7 +521,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                        mem_view,
                                        errors_,
                                        redis_commands_,
-                                       trigger_flags)) {
+                                       trigger_flags,
+                                       emit_tc)) {
                 ++socket_sent_count_;
             } else {
                 ++socket_failed_count_;
@@ -1083,7 +1162,8 @@ void Runtime::on_curl_exec_begin(uintptr_t frame_ptr,
                                  uint32_t handle_id,
                                  std::string_view origin_file,
                                  uint32_t origin_line,
-                                 std::string_view origin_func) noexcept {
+                                 std::string_view origin_func,
+                                 uint64_t child_span_id) noexcept {
     if (!request_active_) {
         return;
     }
@@ -1095,6 +1175,7 @@ void Runtime::on_curl_exec_begin(uintptr_t frame_ptr,
         pending_http_.push_back(PendingHttp{
             .frame_ptr = frame_ptr,
             .start_ns = start_ns,
+            .child_span_id = child_span_id,
             .handle_id = handle_id,
             .origin_line = origin_line,
             .origin_file = std::string(origin_file),
@@ -1243,6 +1324,7 @@ void Runtime::record_http_completion(uint64_t start_ns,
         rec.curl_errno = res.curl_errno;
         rec.redirect_count = res.redirect_count;
         rec.flags = flags;
+        rec.child_span_id = res.child_span_id;
         rec.method = std::move(method_str);
         rec.host = clean.host;
         rec.path = clean.path;
@@ -1266,13 +1348,17 @@ void Runtime::on_curl_exec_end(uintptr_t frame_ptr, const HttpExecResult& res) n
         if (it->frame_ptr == frame_ptr) {
             PendingHttp pending = std::move(*it);
             pending_http_.erase(std::next(it).base());
+            HttpExecResult effective_res = res;
+            if (effective_res.child_span_id == 0 && pending.child_span_id != 0) {
+                effective_res.child_span_id = pending.child_span_id;
+            }
             record_http_completion(pending.start_ns,
                                    end_ns,
                                    pending.handle_id,
                                    pending.origin_line,
                                    std::move(pending.origin_file),
                                    std::move(pending.origin_func),
-                                   res,
+                                   effective_res,
                                    false,
                                    false);
             return;
@@ -1338,6 +1424,14 @@ void Runtime::on_curl_multi_mark_error(uint64_t multi_req_id) noexcept {
     }
 }
 
+void Runtime::on_curl_multi_set_child_span_id(uint64_t multi_req_id,
+                                              uint64_t child_span_id) noexcept {
+    auto it = pending_multi_http_.find(multi_req_id);
+    if (it != pending_multi_http_.end()) {
+        it->second.child_span_id = child_span_id;
+    }
+}
+
 bool Runtime::is_curl_multi_pending_started(uint64_t multi_req_id) const noexcept {
     auto it = pending_multi_http_.find(multi_req_id);
     return it != pending_multi_http_.end() && it->second.started;
@@ -1375,13 +1469,17 @@ void Runtime::on_curl_multi_finish(uint64_t multi_req_id, const HttpExecResult& 
 
     const uint64_t now = monotonic_now_ns();
     const uint64_t end_ns = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
+    HttpExecResult effective_res = res;
+    if (effective_res.child_span_id == 0 && pending.child_span_id != 0) {
+        effective_res.child_span_id = pending.child_span_id;
+    }
     record_http_completion(pending.start_ns,
                            end_ns,
                            0,
                            pending.origin_line,
                            std::move(pending.origin_file),
                            std::move(pending.origin_func),
-                           res,
+                           effective_res,
                            true,
                            pending.callback_error);
 }

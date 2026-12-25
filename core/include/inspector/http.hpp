@@ -35,6 +35,7 @@ struct HttpRecord {
     uint16_t curl_errno = 0;
     uint16_t redirect_count = 0;
     uint8_t flags = 0;
+    uint64_t child_span_id = 0;  // CK24: W3C child span ID propagated on outbound request (0 = none)
     std::string method;
     std::string host;
     std::string path;

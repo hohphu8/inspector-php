@@ -14,6 +14,7 @@
 #include "inspector/query.hpp"
 #include "inspector/redis.hpp"
 #include "inspector/symbol_table.hpp"
+#include "inspector/trace_context.hpp"
 
 namespace inspector {
 
@@ -24,7 +25,8 @@ inline constexpr uint16_t kTraceFormatVersionV3 = 3;
 inline constexpr uint16_t kTraceFormatVersionV4 = 4;
 inline constexpr uint16_t kTraceFormatVersionV5 = 5;
 inline constexpr uint16_t kTraceFormatVersionV6 = 6;
-inline constexpr uint16_t kTraceFormatVersion = 7;
+inline constexpr uint16_t kTraceFormatVersionV7 = 7;
+inline constexpr uint16_t kTraceFormatVersion = 8;
 
 enum class TraceFlags : uint8_t {
     None = 0,
@@ -179,6 +181,22 @@ static_assert(alignof(RedisRecordHeader) == 8, "RedisRecordHeader must be 8-byte
 static_assert(std::is_trivially_copyable_v<RedisRecordHeader>);
 static_assert(std::is_standard_layout_v<RedisRecordHeader>);
 
+struct TraceContextRecordHeader {
+    uint64_t trace_id_hi;
+    uint64_t trace_id_lo;
+    uint64_t span_id;
+    uint64_t parent_span_id;
+    uint8_t trace_flags;
+    uint8_t reserved;
+    uint16_t service_name_len;
+    uint32_t http_span_id_count;
+};
+
+static_assert(sizeof(TraceContextRecordHeader) == 40, "TraceContextRecordHeader must be 40 bytes");
+static_assert(alignof(TraceContextRecordHeader) == 8, "TraceContextRecordHeader must be 8-byte aligned");
+static_assert(std::is_trivially_copyable_v<TraceContextRecordHeader>);
+static_assert(std::is_standard_layout_v<TraceContextRecordHeader>);
+
 struct TraceData {
     TraceHeader header{};
     std::string method;
@@ -191,6 +209,7 @@ struct TraceData {
     std::vector<ErrorRecord> errors;
     std::vector<RedisRecord> redis_commands;
     uint32_t trigger_flags = 0;
+    TraceContext trace_context{};
 };
 
 bool serialize_trace(const TraceHeader& header,
@@ -204,7 +223,8 @@ bool serialize_trace(const TraceHeader& header,
                      std::span<const int64_t> memory_samples = {},
                      std::span<const ErrorRecord> errors = {},
                      std::span<const RedisRecord> redis_commands = {},
-                     uint32_t trigger_flags = 0) noexcept;
+                     uint32_t trigger_flags = 0,
+                     const TraceContext* trace_context = nullptr) noexcept;
 
 bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept;
 
@@ -219,7 +239,8 @@ bool write_trace_file(std::string_view path,
                       std::span<const int64_t> memory_samples = {},
                       std::span<const ErrorRecord> errors = {},
                       std::span<const RedisRecord> redis_commands = {},
-                      uint32_t trigger_flags = 0) noexcept;
+                      uint32_t trigger_flags = 0,
+                      const TraceContext* trace_context = nullptr) noexcept;
 
 bool read_trace_file(std::string_view path, TraceData& out) noexcept;
 

@@ -14,6 +14,7 @@
 #include "inspector/query.hpp"
 #include "inspector/redis.hpp"
 #include "inspector/symbol_table.hpp"
+#include "inspector/trace_context.hpp"
 #include "inspector/trigger.hpp"
 
 namespace inspector {
@@ -81,6 +82,7 @@ struct HttpExecResult {
     uint16_t status_code = 0;
     uint16_t curl_errno = 0;
     uint16_t redirect_count = 0;
+    uint64_t child_span_id = 0;
     bool handle_reused = false;
     bool connection_reused = false;
     bool is_async = false;
@@ -114,9 +116,16 @@ public:
                                     std::string_view uri,
                                     std::string_view header_value,
                                     std::string_view query_value,
-                                    std::string_view cookie_value) noexcept;
+                                    std::string_view cookie_value,
+                                    bool distributed_tracing = true,
+                                    std::string_view incoming_traceparent = {},
+                                    std::string_view service_name = {}) noexcept;
     bool trigger_manual() noexcept;
     void on_request_end(const RequestMeta& meta = {}) noexcept;
+
+    [[nodiscard]] const TraceContext& trace_context() const noexcept { return trace_context_; }
+    [[nodiscard]] std::string current_traceparent() const;
+    [[nodiscard]] uint64_t allocate_child_span_id() noexcept;
 
     [[nodiscard]] uint32_t lookup_symbol(uintptr_t key) const noexcept {
         return symbols_.lookup(key);
@@ -175,7 +184,8 @@ public:
                             uint32_t handle_id,
                             std::string_view origin_file,
                             uint32_t origin_line,
-                            std::string_view origin_func) noexcept;
+                            std::string_view origin_func,
+                            uint64_t child_span_id = 0) noexcept;
     void on_curl_exec_end(uintptr_t frame_ptr, const HttpExecResult& res) noexcept;
 
     uint64_t on_curl_multi_add(uint64_t mh_key,
@@ -185,6 +195,7 @@ public:
     void on_curl_multi_exec_begin(uint64_t mh_key) noexcept;
     void on_curl_multi_exec_end(uint64_t mh_key) noexcept;
     void on_curl_multi_mark_error(uint64_t multi_req_id) noexcept;
+    void on_curl_multi_set_child_span_id(uint64_t multi_req_id, uint64_t child_span_id) noexcept;
     [[nodiscard]] bool is_curl_multi_pending_started(uint64_t multi_req_id) const noexcept;
     [[nodiscard]] uint64_t curl_multi_pending_mh(uint64_t multi_req_id) const noexcept;
     void on_curl_multi_cancel(uint64_t multi_req_id) noexcept;
@@ -287,6 +298,7 @@ private:
     struct PendingHttp {
         uintptr_t frame_ptr = 0;
         uint64_t start_ns = 0;
+        uint64_t child_span_id = 0;
         uint32_t handle_id = 0;
         uint32_t origin_line = 0;
         std::string origin_file;
@@ -296,6 +308,7 @@ private:
     struct PendingMultiHttp {
         uint64_t mh_key = 0;
         uint64_t start_ns = 0;
+        uint64_t child_span_id = 0;
         uint32_t origin_line = 0;
         bool started = false;
         bool callback_error = false;
@@ -389,7 +402,9 @@ private:
     Mode current_mode_ = Mode::AlwaysOn;
     TriggerConfig trigger_cfg_{};
     HeadTriggerDecision head_decision_{};
+    TraceContext trace_context_{};
     uint32_t last_trigger_reasons_ = 0;
+    bool distributed_tracing_enabled_ = false;
     bool trigger_policy_active_ = false;
     bool manual_triggered_ = false;
     bool has_active_error_ = false;

@@ -10,6 +10,7 @@ add_library(inspector_core STATIC
     src/sql_analyzer.cpp
     src/symbol_table.cpp
     src/trace_codec.cpp
+    src/trace_context.cpp
     src/trigger.cpp
 )
 

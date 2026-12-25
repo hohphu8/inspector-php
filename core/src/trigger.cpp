@@ -102,6 +102,7 @@ std::vector<std::string_view> trigger_reasons_to_strings(uint32_t flags) {
     if ((flags & static_cast<uint32_t>(TriggerReason::Memory)) != 0) out.emplace_back("memory");
     if ((flags & static_cast<uint32_t>(TriggerReason::NPlusOne)) != 0) out.emplace_back("n_plus_one");
     if ((flags & static_cast<uint32_t>(TriggerReason::Sampled)) != 0) out.emplace_back("sampled");
+    if ((flags & static_cast<uint32_t>(TriggerReason::Propagated)) != 0) out.emplace_back("propagated");
     return out;
 }
 
@@ -377,7 +378,8 @@ HeadTriggerDecision evaluate_head_trigger(const TriggerConfig& cfg,
                                           std::string_view header_value,
                                           std::string_view query_value,
                                           std::string_view cookie_value,
-                                          uint64_t rand_u64) noexcept {
+                                          uint64_t rand_u64,
+                                          bool traceparent_sampled) noexcept {
     HeadTriggerDecision d{};
     d.effective_mode = resolve_effective_trigger_mode(cfg);
 
@@ -385,7 +387,7 @@ HeadTriggerDecision evaluate_head_trigger(const TriggerConfig& cfg,
         matches_trigger_value(header_value, cfg.token) ||
         (!cfg.query_param.empty() && matches_trigger_value(query_value, cfg.token)) ||
         (!cfg.cookie_name.empty() && matches_trigger_value(cookie_value, cfg.token));
-    d.head_triggered = head_ok;
+    const bool propagated_ok = cfg.on_traceparent && traceparent_sampled;
 
     if (!head_ok) {
         if (!cfg.exclude_uris.empty() && match_uri_list(uri, cfg.exclude_uris)) {
@@ -402,13 +404,18 @@ HeadTriggerDecision evaluate_head_trigger(const TriggerConfig& cfg,
         }
     }
 
-    const bool tail_rules = has_tail_trigger_rules(cfg);
+    d.head_triggered = head_ok || propagated_ok;
 
     if (d.effective_mode == TriggerMode::OnDemand) {
-        if (head_ok) {
+        if (head_ok || propagated_ok) {
             d.should_record = true;
             d.force_emit = true;
-            d.head_reasons = static_cast<uint32_t>(TriggerReason::Manual);
+            if (head_ok) {
+                d.head_reasons |= static_cast<uint32_t>(TriggerReason::Manual);
+            }
+            if (propagated_ok) {
+                d.head_reasons |= static_cast<uint32_t>(TriggerReason::Propagated);
+            }
         } else {
             d.should_record = false;
             d.force_emit = false;
@@ -418,10 +425,15 @@ HeadTriggerDecision evaluate_head_trigger(const TriggerConfig& cfg,
 
     if (d.effective_mode == TriggerMode::Always) {
         const double rate = cfg.sample_rate_set ? std::clamp(cfg.sample_rate, 0.0, 1.0) : 1.0;
-        if (head_ok) {
+        if (head_ok || propagated_ok) {
             d.should_record = true;
             d.force_emit = true;
-            d.head_reasons = static_cast<uint32_t>(TriggerReason::Manual);
+            if (head_ok) {
+                d.head_reasons |= static_cast<uint32_t>(TriggerReason::Manual);
+            }
+            if (propagated_ok) {
+                d.head_reasons |= static_cast<uint32_t>(TriggerReason::Propagated);
+            }
             return d;
         }
         if (rate >= 1.0) {
@@ -458,15 +470,17 @@ HeadTriggerDecision evaluate_head_trigger(const TriggerConfig& cfg,
         sampled = true;
     }
     d.sampled = sampled;
-    d.force_emit = head_ok || sampled;
+    d.force_emit = head_ok || propagated_ok || sampled;
     if (head_ok) {
         d.head_reasons |= static_cast<uint32_t>(TriggerReason::Manual);
+    }
+    if (propagated_ok) {
+        d.head_reasons |= static_cast<uint32_t>(TriggerReason::Propagated);
     }
     if (sampled) {
         d.head_reasons |= static_cast<uint32_t>(TriggerReason::Sampled);
     }
     d.should_record = true;
-    (void)tail_rules;
     return d;
 }
 

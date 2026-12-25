@@ -51,7 +51,8 @@ bool serialize_trace(const TraceHeader& header_in,
                      std::span<const int64_t> memory_samples,
                      std::span<const ErrorRecord> errors,
                      std::span<const RedisRecord> redis_commands,
-                     uint32_t trigger_flags) noexcept {
+                     uint32_t trigger_flags,
+                     const TraceContext* trace_context) noexcept {
     try {
         const size_t method_len = std::min(method.size(), kMaxStringLen);
         const size_t uri_len = std::min(uri.size(), kMaxStringLen);
@@ -132,6 +133,20 @@ bool serialize_trace(const TraceHeader& header_in,
             total_size += std::min(r.origin_func.size(), kMaxStringLen);
         }
         total_size += sizeof(uint32_t);  // v7 trigger_flags
+        const size_t svc_len = (trace_context != nullptr)
+                                   ? std::min<size_t>(trace_context->service_name.size(), 128U)
+                                   : 0U;
+        bool any_http_child_span = false;
+        for (const HttpRecord& h : http_requests) {
+            if (h.child_span_id != 0) {
+                any_http_child_span = true;
+                break;
+            }
+        }
+        const uint32_t http_span_id_count =
+            any_http_child_span ? static_cast<uint32_t>(http_requests.size()) : 0U;
+        total_size += sizeof(TraceContextRecordHeader) + svc_len +
+                      static_cast<size_t>(http_span_id_count) * sizeof(uint64_t);
 
         out.clear();
         out.reserve(total_size);
@@ -296,6 +311,26 @@ bool serialize_trace(const TraceHeader& header_in,
 
         append_bytes(out, &trigger_flags, sizeof(trigger_flags));
 
+        TraceContextRecordHeader tcrec{};
+        if (trace_context != nullptr) {
+            tcrec.trace_id_hi = trace_context->trace_id_hi;
+            tcrec.trace_id_lo = trace_context->trace_id_lo;
+            tcrec.span_id = trace_context->span_id;
+            tcrec.parent_span_id = trace_context->parent_span_id;
+            tcrec.trace_flags = trace_context->trace_flags;
+            tcrec.service_name_len = static_cast<uint16_t>(svc_len);
+        }
+        tcrec.http_span_id_count = http_span_id_count;
+        append_bytes(out, &tcrec, sizeof(tcrec));
+        if (svc_len > 0 && trace_context != nullptr) {
+            append_bytes(out, trace_context->service_name.data(), svc_len);
+        }
+        if (http_span_id_count > 0) {
+            for (const HttpRecord& h : http_requests) {
+                append_bytes(out, &h.child_span_id, sizeof(h.child_span_id));
+            }
+        }
+
         return true;
     } catch (...) {
         out.clear();
@@ -321,6 +356,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
             header.version != kTraceFormatVersionV4 &&
             header.version != kTraceFormatVersionV5 &&
             header.version != kTraceFormatVersionV6 &&
+            header.version != kTraceFormatVersionV7 &&
             header.version != kTraceFormatVersion) {
             return false;
         }
@@ -624,12 +660,48 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         }
 
         uint32_t trigger_flags = 0;
-        if (header.version >= kTraceFormatVersion) {
+        if (header.version >= kTraceFormatVersionV7) {
             if (bytes.size() - pos < sizeof(trigger_flags)) {
                 return false;
             }
             std::memcpy(&trigger_flags, bytes.data() + pos, sizeof(trigger_flags));
             pos += sizeof(trigger_flags);
+        }
+
+        TraceContext trace_context{};
+        if (header.version >= kTraceFormatVersion) {
+            TraceContextRecordHeader tcrec{};
+            if (bytes.size() - pos < sizeof(tcrec)) {
+                return false;
+            }
+            std::memcpy(&tcrec, bytes.data() + pos, sizeof(tcrec));
+            pos += sizeof(tcrec);
+            if (tcrec.service_name_len > 128U || bytes.size() - pos < tcrec.service_name_len) {
+                return false;
+            }
+            trace_context.service_name.assign(
+                reinterpret_cast<const char*>(bytes.data() + pos), tcrec.service_name_len);
+            pos += tcrec.service_name_len;
+            if (tcrec.http_span_id_count > http_requests.size()) {
+                return false;
+            }
+            const size_t span_bytes =
+                static_cast<size_t>(tcrec.http_span_id_count) * sizeof(uint64_t);
+            if (bytes.size() - pos < span_bytes) {
+                return false;
+            }
+            for (uint32_t i = 0; i < tcrec.http_span_id_count; ++i) {
+                uint64_t csid = 0;
+                std::memcpy(&csid, bytes.data() + pos, sizeof(csid));
+                pos += sizeof(csid);
+                http_requests[i].child_span_id = csid;
+            }
+            trace_context.trace_id_hi = tcrec.trace_id_hi;
+            trace_context.trace_id_lo = tcrec.trace_id_lo;
+            trace_context.span_id = tcrec.span_id;
+            trace_context.parent_span_id = tcrec.parent_span_id;
+            trace_context.trace_flags = tcrec.trace_flags;
+            trace_context.service_name = sanitize_service_name(trace_context.service_name);
         }
 
         if (pos != bytes.size()) {
@@ -647,6 +719,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         out.errors = std::move(errors);
         out.redis_commands = std::move(redis_commands);
         out.trigger_flags = trigger_flags;
+        out.trace_context = std::move(trace_context);
         return true;
     } catch (...) {
         return false;
@@ -664,7 +737,8 @@ bool write_trace_file(std::string_view path,
                       std::span<const int64_t> memory_samples,
                       std::span<const ErrorRecord> errors,
                       std::span<const RedisRecord> redis_commands,
-                      uint32_t trigger_flags) noexcept {
+                      uint32_t trigger_flags,
+                      const TraceContext* trace_context) noexcept {
     if (path.empty()) {
         return false;
     }
@@ -681,7 +755,8 @@ bool write_trace_file(std::string_view path,
                          memory_samples,
                          errors,
                          redis_commands,
-                         trigger_flags)) {
+                         trigger_flags,
+                         trace_context)) {
         return false;
     }
 

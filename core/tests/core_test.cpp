@@ -711,10 +711,10 @@ void test_trace_v2_queries_and_v1_compat() {
     CHECK(analysis.query_analysis.total_queries == 4);
     CHECK(analysis.query_analysis.n_plus_one_groups == 1);
 
-    // Verify backward compatibility with .itrace v2 payloads (version=2, queries, no http/error sections).
+    // Verify backward compatibility with .itrace v2 payloads (version=2, queries, no http/error/dist sections).
     std::vector<uint8_t> v2_bytes = bytes;
-    CHECK(v2_bytes.size() >= 16);
-    v2_bytes.resize(v2_bytes.size() - 16);  // drop v3 http_count=0, v5 error_count=0, v6 redis_count=0, v7 trigger_flags=0
+    CHECK(v2_bytes.size() >= 56);
+    v2_bytes.resize(v2_bytes.size() - 56);  // drop v3..v8 empty sections (16B + 40B TraceContextRecordHeader)
     v2_bytes[8] = 2;
     v2_bytes[9] = 0;
     inspector::TraceData v2_decoded;
@@ -723,11 +723,11 @@ void test_trace_v2_queries_and_v1_compat() {
     CHECK(v2_decoded.queries.size() == 4);
     CHECK(v2_decoded.http_requests.empty());
 
-    // Verify backward compatibility with .itrace v1 payloads (version=1, no query/http/error sections).
+    // Verify backward compatibility with .itrace v1 payloads (version=1, no query/http/error/dist sections).
     std::vector<uint8_t> v1_bytes;
     CHECK(inspector::serialize_trace(
         hdr, "GET", "/legacy", rt.symbols(), rt.buffer().view(), v1_bytes));
-    v1_bytes.resize(v1_bytes.size() - 16);  // drop v3 http_count=0, v5 error_count=0, v6 redis_count=0, v7 trigger_flags=0
+    v1_bytes.resize(v1_bytes.size() - 56);  // drop v3..v8 empty sections (16B + 40B TraceContextRecordHeader)
     v1_bytes[8] = 1;                       // version = 1 (little-endian uint16)
     v1_bytes[9] = 0;
     inspector::TraceData v1_decoded;
@@ -1983,8 +1983,8 @@ void test_trace_v4_memory_codec_and_compat() {
 
         // 5. Backward-compatible v3 decode: patch version=3 (and set bit 4 to verify v3 ignores it).
         auto bytes_v3 = bytes_nomem;
-        CHECK(bytes_v3.size() >= 12);
-        bytes_v3.resize(bytes_v3.size() - 12);  // drop v5 error_count=0, v6 redis_count=0, v7 trigger_flags=0
+        CHECK(bytes_v3.size() >= 52);
+        bytes_v3.resize(bytes_v3.size() - 52);  // drop v5..v8 empty sections (12B + 40B TraceContextRecordHeader)
         inspector::TraceHeader h3{};
         std::memcpy(&h3, bytes_v3.data(), sizeof(h3));
         h3.version = inspector::kTraceFormatVersionV3;
@@ -4357,8 +4357,8 @@ void test_redis_v6_codec_analyzer_diagnosis_and_compare() {
         std::vector<uint8_t> v5_bytes;
         CHECK(serialize_trace(hc, "GET", "/clean", rt_clean.symbols(), rt_clean.buffer().view(),
                               v5_bytes));
-        CHECK(v5_bytes.size() >= sizeof(TraceHeader) + 8);
-        v5_bytes.resize(v5_bytes.size() - 8);
+        CHECK(v5_bytes.size() >= sizeof(TraceHeader) + 48);
+        v5_bytes.resize(v5_bytes.size() - 48);
         TraceHeader h5{};
         std::memcpy(&h5, v5_bytes.data(), sizeof(h5));
         h5.version = kTraceFormatVersionV5;
@@ -4541,13 +4541,13 @@ void test_trigger_policy_and_v7_codec() {
         CHECK((dec.trigger_flags & static_cast<uint32_t>(TriggerReason::Manual)) != 0);
         CHECK((dec.trigger_flags & static_cast<uint32_t>(TriggerReason::NPlusOne)) != 0);
 
-        // Downgrade v7 -> v6 (strip trailing 4B trigger_flags) must decode cleanly with trigger_flags == 0
+        // Downgrade v8 -> v6 (strip trailing 40B TraceContextRecordHeader + 4B trigger_flags)
         std::vector<uint8_t> v6_bytes;
         CHECK(serialize_trace(dec.header, dec.method, dec.uri, rt.symbols(), rt.buffer().view(),
                               v6_bytes, dec.queries, dec.http_requests, dec.memory_samples,
                               dec.errors, dec.redis_commands, dec.trigger_flags));
-        CHECK(v6_bytes.size() >= sizeof(TraceHeader) + 4);
-        v6_bytes.resize(v6_bytes.size() - 4);
+        CHECK(v6_bytes.size() >= sizeof(TraceHeader) + 44);
+        v6_bytes.resize(v6_bytes.size() - 44);
         TraceHeader h6{};
         std::memcpy(&h6, v6_bytes.data(), sizeof(h6));
         h6.version = kTraceFormatVersionV6;
@@ -4690,6 +4690,158 @@ void test_trigger_policy_and_v7_codec() {
     }
 }
 
+void test_distributed_tracing_w3c_and_v8_codec() {
+    using namespace inspector;
+
+    // 1. Strict W3C traceparent parsing (Level 1)
+    {
+        ParsedTraceparent tp{};
+        CHECK(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", tp));
+        CHECK(tp.version == 0);
+        CHECK(format_trace_id(tp.trace_id_hi, tp.trace_id_lo) == "4bf92f3577b34da6a3ce929d0e0e4736");
+        CHECK(format_span_id(tp.parent_span_id) == "00f067aa0ba902b7");
+        CHECK(tp.trace_flags == 0x01);
+        CHECK(format_traceparent(tp.trace_id_hi, tp.trace_id_lo, tp.parent_span_id, tp.trace_flags) ==
+              "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+
+        // Leading/trailing HTTP OWS allowed
+        CHECK(parse_traceparent(" \t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00\t ", tp));
+        CHECK(tp.trace_flags == 0x00);
+
+        // Future version (01..fe) with trailing extension allowed
+        CHECK(parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra", tp));
+        CHECK(tp.version == 1);
+
+        // Invalid cases strictly rejected
+        CHECK(!parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", tp));
+        CHECK(!parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01", tp));
+        CHECK(!parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", tp));
+        CHECK(!parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", tp));
+        CHECK(!parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra", tp));
+        CHECK(!parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01extra", tp));
+        CHECK(!parse_traceparent("not-a-traceparent", tp));
+    }
+
+    // 2. Service name sanitization (UTF-8 multi-byte boundary) & host propagation allowlist
+    {
+        CHECK(sanitize_service_name("  api-gateway\r\n ") == "api-gateway");
+        // E: multi-byte UTF-8 endings must NOT be chopped when they fit within max_len
+        CHECK(sanitize_service_name("d\xE1\xBB\x8B" "ch-v\xE1\xBB\xA5") == "d\xE1\xBB\x8B" "ch-v\xE1\xBB\xA5");
+        const std::string utf8_2b_128 = std::string(126, 'a') + "\xC3\xA9";          // 128B exact
+        const std::string utf8_3b_128 = std::string(125, 'a') + "\xE1\xBB\xA5";      // 128B exact
+        const std::string utf8_4b_128 = std::string(124, 'a') + "\xF0\x9F\x9A\x80";  // 128B exact
+        const std::string utf8_3b_129 = std::string(126, 'a') + "\xE1\xBB\xA5";      // 129B -> trim to 126B
+        CHECK(sanitize_service_name(utf8_2b_128) == utf8_2b_128);
+        CHECK(sanitize_service_name(utf8_3b_128) == utf8_3b_128);
+        CHECK(sanitize_service_name(utf8_4b_128) == utf8_4b_128);
+        CHECK(sanitize_service_name(utf8_3b_129) == std::string(126, 'a'));
+        CHECK(is_http_or_https_url("https://api.internal:8443/v1/pay"));
+        CHECK(is_http_or_https_url("HTTP://127.0.0.1:8080/ok"));
+        CHECK(!is_http_or_https_url("file:///etc/passwd"));
+        CHECK(!is_http_or_https_url("ftp://files.internal/a"));
+
+        CHECK(match_propagate_host("http://127.0.0.1:8080/a", ""));
+        CHECK(match_propagate_host("https://user:pw@pay.internal:443/x", "*.internal,localhost"));
+        CHECK(match_propagate_host("http://[::1]:8080/x", "::1,localhost"));
+        CHECK(!match_propagate_host("https://api.stripe.com/v1/charges", "*.internal,localhost"));
+        CHECK(!match_propagate_host("file:///etc/passwd", ""));
+    }
+
+    // 3. Opt-in trigger_on_traceparent respects trigger_token security when off
+    {
+        TriggerConfig cfg{};
+        cfg.token = "secret";
+        cfg.on_traceparent = false;
+        const auto h_off = evaluate_head_trigger(cfg, "/api", "", "", "", 0, true);
+        CHECK(!h_off.should_record);
+
+        cfg.on_traceparent = true;
+        const auto h_on = evaluate_head_trigger(cfg, "/api", "", "", "", 0, true);
+        CHECK(h_on.should_record && h_on.force_emit && h_on.head_triggered);
+        CHECK((h_on.head_reasons & static_cast<uint32_t>(TriggerReason::Propagated)) != 0);
+        CHECK(format_trigger_reasons(h_on.head_reasons) == "propagated");
+
+        // Excluded URIs are still respected for propagated triggers
+        cfg.exclude_uris = "/health";
+        const auto h_ex = evaluate_head_trigger(cfg, "/health", "", "", "", 0, true);
+        CHECK(!h_ex.should_record && !h_ex.head_triggered && h_ex.excluded_by_uri);
+    }
+
+    // 4. Runtime trace context inheritance, child_span_id on HTTP, .itrace v8 round-trip, v7 compat
+    {
+        const std::string dir = "/tmp/inspector_ck24_core_" + std::to_string(::getpid());
+        ::mkdir(dir.c_str(), 0755);
+
+        Runtime rt;
+        CHECK(rt.init(64));
+
+        TriggerConfig cfg{};
+        const std::string incoming =
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        CHECK(rt.on_request_begin_triggered(
+            true, Mode::AlwaysOn, 0, cfg, "/checkout", "", "", "", true, incoming, "gateway-svc"));
+        CHECK(format_trace_id(rt.trace_context().trace_id_hi, rt.trace_context().trace_id_lo) ==
+              "4bf92f3577b34da6a3ce929d0e0e4736");
+        CHECK(format_span_id(rt.trace_context().parent_span_id) == "00f067aa0ba902b7");
+        CHECK(rt.trace_context().span_id != 0);
+        CHECK(rt.trace_context().span_id != rt.trace_context().parent_span_id);
+        CHECK(rt.trace_context().service_name == "gateway-svc");
+        CHECK(rt.current_traceparent().size() == 55);
+
+        const uint64_t child_sid = rt.allocate_child_span_id();
+        CHECK(child_sid != 0 && child_sid != rt.trace_context().span_id);
+
+        rt.on_curl_exec_begin(0x9001, 1, "/app/Checkout.php", 42, "charge");
+        HttpExecResult hres{};
+        hres.method = "POST";
+        hres.raw_url = "http://billing.internal/charge";
+        hres.status_code = 200;
+        hres.child_span_id = child_sid;
+        rt.on_curl_exec_end(0x9001, hres);
+
+        RequestMeta meta{};
+        meta.method = "POST";
+        meta.uri = "/checkout";
+        meta.trace_dir = dir;
+        rt.on_request_end(meta);
+        CHECK(!rt.last_trace_path().empty());
+
+        TraceData dec;
+        CHECK(read_trace_file(rt.last_trace_path(), dec));
+        CHECK(dec.header.version == kTraceFormatVersion);
+        CHECK(format_trace_id(dec.trace_context.trace_id_hi, dec.trace_context.trace_id_lo) ==
+              "4bf92f3577b34da6a3ce929d0e0e4736");
+        CHECK(format_span_id(dec.trace_context.parent_span_id) == "00f067aa0ba902b7");
+        CHECK(dec.trace_context.span_id == rt.trace_context().span_id);
+        CHECK(dec.trace_context.service_name == "gateway-svc");
+        CHECK(dec.http_requests.size() == 1);
+        CHECK(dec.http_requests[0].child_span_id == child_sid);
+
+        // Downgrade v8 -> v7 (strip TraceContext section) decodes cleanly with empty trace_context
+        std::vector<uint8_t> v7_bytes;
+        CHECK(serialize_trace(dec.header, dec.method, dec.uri, rt.symbols(), rt.buffer().view(),
+                              v7_bytes, dec.queries, dec.http_requests, dec.memory_samples,
+                              dec.errors, dec.redis_commands, dec.trigger_flags, nullptr));
+        const size_t strip_bytes =
+            sizeof(TraceContextRecordHeader) + dec.http_requests.size() * sizeof(uint64_t);
+        CHECK(v7_bytes.size() >= sizeof(TraceHeader) + strip_bytes);
+        v7_bytes.resize(v7_bytes.size() - strip_bytes);
+        TraceHeader h7{};
+        std::memcpy(&h7, v7_bytes.data(), sizeof(h7));
+        h7.version = kTraceFormatVersionV7;
+        std::memcpy(v7_bytes.data(), &h7, sizeof(h7));
+        TraceData dec_v7;
+        CHECK(deserialize_trace(v7_bytes, dec_v7));
+        CHECK(dec_v7.header.version == kTraceFormatVersionV7);
+        CHECK(!dec_v7.trace_context.has_trace_id());
+        CHECK(dec_v7.http_requests.size() == 1 && dec_v7.http_requests[0].child_span_id == 0);
+
+        ::unlink(rt.last_trace_path().c_str());
+        ::rmdir(dir.c_str());
+        rt.shutdown();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4718,6 +4870,7 @@ int main() {
     test_error_v5_codec_analyzer_diagnosis_and_compare();
     test_redis_v6_codec_analyzer_diagnosis_and_compare();
     test_trigger_policy_and_v7_codec();
+    test_distributed_tracing_w3c_and_v8_codec();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

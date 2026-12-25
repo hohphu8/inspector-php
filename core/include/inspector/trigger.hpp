@@ -22,6 +22,7 @@ enum class TriggerReason : uint32_t {
     Memory = 1U << 3,
     NPlusOne = 1U << 4,
     Sampled = 1U << 5,
+    Propagated = 1U << 6,
 };
 
 struct TriggerConfig {
@@ -34,6 +35,7 @@ struct TriggerConfig {
     uint64_t memory_mb = 0;    // 0 = disabled
     bool on_error = false;
     bool on_n_plus_one = false;
+    bool on_traceparent = false;  // CK24: opt-in head trigger when incoming W3C traceparent sampled=1
     bool sample_rate_set = false;
     double sample_rate = 1.0;  // clamped to [0.0, 1.0] when sample_rate_set == true
     std::string include_uris;  // comma-separated glob patterns
@@ -103,7 +105,8 @@ struct TailTriggerDecision {
                                                         std::string_view header_value,
                                                         std::string_view query_value,
                                                         std::string_view cookie_value,
-                                                        uint64_t rand_u64) noexcept;
+                                                        uint64_t rand_u64,
+                                                        bool traceparent_sampled = false) noexcept;
 
 [[nodiscard]] TailTriggerDecision evaluate_tail_trigger(const TriggerConfig& cfg,
                                                         const HeadTriggerDecision& head,
