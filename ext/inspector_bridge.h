@@ -38,6 +38,27 @@ enum {
     INSPECTOR_QUERY_FLAG_MYSQLI = 1U << 1,
 };
 
+enum {
+    INSPECTOR_ERROR_KIND_EXCEPTION = 0,
+    INSPECTOR_ERROR_KIND_PHP_ERROR = 1,
+};
+
+enum {
+    INSPECTOR_ERROR_SEV_NOTICE = 0,
+    INSPECTOR_ERROR_SEV_DEPRECATION = 1,
+    INSPECTOR_ERROR_SEV_WARNING = 2,
+    INSPECTOR_ERROR_SEV_ERROR = 3,
+    INSPECTOR_ERROR_SEV_FATAL = 4,
+};
+
+enum {
+    INSPECTOR_ERROR_FLAG_NONE = 0,
+    INSPECTOR_ERROR_FLAG_UNCAUGHT = 1U << 0,
+    INSPECTOR_ERROR_FLAG_SUPPRESSED = 1U << 1,
+    INSPECTOR_ERROR_FLAG_RETHROWN = 1U << 2,
+    INSPECTOR_ERROR_FLAG_IN_VENDOR = 1U << 3,
+};
+
 typedef struct inspector_stats_t {
     uint64_t request_count;
     uint64_t last_request_duration_ns;
@@ -48,6 +69,8 @@ typedef struct inspector_stats_t {
     uint64_t dropped_queries;
     uint64_t http_count;
     uint64_t dropped_http;
+    uint64_t error_count;
+    uint64_t dropped_errors;
     uint64_t memory_sample_count;
     uint32_t buffer_capacity;
     uint32_t event_size;
@@ -115,6 +138,30 @@ typedef struct inspector_query_view_t {
     const char *origin_func;
 } inspector_query_view_t;
 
+typedef struct inspector_error_view_t {
+    uint64_t timestamp_ns;
+    int64_t code;
+    uint32_t line;
+    uint32_t origin_line;
+    uint32_t fiber_id;
+    uint16_t rethrow_count;
+    uint8_t kind;
+    uint8_t severity;
+    uint8_t flags;
+    const char *type_name;
+    size_t type_name_len;
+    const char *message;
+    size_t message_len;
+    const char *file;
+    size_t file_len;
+    const char *origin_file;
+    size_t origin_file_len;
+    const char *origin_func;
+    size_t origin_func_len;
+    const char *stack_trace;
+    size_t stack_trace_len;
+} inspector_error_view_t;
+
 typedef struct inspector_event_view_t {
     uint64_t timestamp_ns;
     int64_t memory_bytes;
@@ -143,6 +190,10 @@ const char *inspector_mode_to_str(uint8_t mode);
 const char *inspector_event_type_to_str(uint8_t type);
 const char *inspector_query_op_to_str(uint8_t op);
 const char *inspector_query_driver_to_str(uint8_t flags);
+const char *inspector_error_kind_to_str(uint8_t kind);
+const char *inspector_error_severity_to_str(uint8_t severity);
+const char *inspector_php_error_type_name(int php_errno);
+uint8_t inspector_php_error_type_severity(int php_errno);
 
 bool inspector_bridge_init(uint32_t buffer_capacity, bool memory_enabled);
 void inspector_bridge_shutdown(void);
@@ -150,6 +201,7 @@ bool inspector_bridge_set_memory_enabled(bool memory_enabled);
 bool inspector_bridge_is_memory_enabled(void);
 void inspector_bridge_request_begin(bool enabled, uint8_t mode, int64_t start_memory_bytes);
 void inspector_bridge_request_end(const inspector_request_meta_t *meta);
+bool inspector_bridge_is_request_active(void);
 
 bool inspector_bridge_is_func_tracing_active(void);
 bool inspector_bridge_try_func_begin(uintptr_t frame_ptr, uintptr_t func_key, uint8_t flags);
@@ -240,6 +292,34 @@ void inspector_bridge_curl_multi_cancel_mh(uint64_t mh_key);
 void inspector_bridge_curl_multi_finish(uint64_t multi_req_id,
                                         const inspector_http_exec_result_t *res);
 
+int64_t inspector_bridge_record_error(uint8_t kind,
+                                      uint8_t severity,
+                                      uint8_t flags,
+                                      int64_t code,
+                                      const char *type_name,
+                                      size_t type_name_len,
+                                      const char *message,
+                                      size_t message_len,
+                                      const char *file,
+                                      size_t file_len,
+                                      uint32_t line,
+                                      const char *origin_file,
+                                      size_t origin_file_len,
+                                      uint32_t origin_line,
+                                      const char *origin_func,
+                                      size_t origin_func_len,
+                                      const char *stack_trace,
+                                      size_t stack_trace_len,
+                                      bool has_custom_to_string);
+void inspector_bridge_error_rethrow(uint32_t error_idx);
+void inspector_bridge_mark_error_uncaught(uint32_t error_idx);
+void inspector_bridge_mark_error_fatal(uint32_t error_idx);
+bool inspector_bridge_try_mark_uncaught_exception(const char *file,
+                                                  size_t file_len,
+                                                  uint32_t line,
+                                                  const char *error_message,
+                                                  size_t error_message_len);
+
 void inspector_bridge_get_stats(inspector_stats_t *out);
 size_t inspector_bridge_event_count(void);
 bool inspector_bridge_get_event(size_t index, inspector_event_view_t *out);
@@ -247,6 +327,8 @@ size_t inspector_bridge_query_count(void);
 bool inspector_bridge_get_query(size_t index, inspector_query_view_t *out);
 size_t inspector_bridge_http_count(void);
 bool inspector_bridge_get_http(size_t index, inspector_http_view_t *out);
+size_t inspector_bridge_error_count(void);
+bool inspector_bridge_get_error(size_t index, inspector_error_view_t *out);
 
 #ifdef __cplusplus
 }

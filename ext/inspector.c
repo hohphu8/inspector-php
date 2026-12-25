@@ -47,6 +47,37 @@ static bool g_mysqli_stmts_init = false;
 static HashTable g_mysqli_multi_batches;
 static bool g_mysqli_multi_batches_init = false;
 static uint32_t g_next_mysqli_batch_id = 1;
+static HashTable g_seen_exceptions;
+static bool g_seen_exceptions_init = false;
+static void (*g_orig_throw_exception_hook)(zend_object *ex) = NULL;
+static bool g_exception_hook_installed = false;
+/* A candidate only. Userland string casts are not evidence of a fatal error. */
+static int64_t g_formatted_exception_idx = -1;
+static size_t g_formatted_exception_len = 0;
+static uint64_t g_formatted_exception_hash = 0;
+static void (*g_orig_error_cb)(int type,
+                               zend_string *error_filename,
+                               const uint32_t error_lineno,
+                               zend_string *message) = NULL;
+static bool g_error_cb_installed = false;
+typedef struct inspector_fatal_cand_t {
+    int64_t error_idx; /* -1 when dropped at cap */
+    int base_type;
+    uint32_t line;
+    uint64_t file_hash;
+} inspector_fatal_cand_t;
+static inspector_fatal_cand_t g_fatal_cands[16];
+static size_t g_fatal_cand_count = 0;
+
+static uint64_t inspector_fnv1a(const char *s, size_t len)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 typedef struct inspector_mysqli_direct_frame_t {
     const zend_execute_data *ex;
     zend_object *db_obj;
@@ -220,6 +251,19 @@ static void inspector_clear_mysqli_multi_batches(void)
     } ZEND_HASH_FOREACH_END();
     zend_hash_destroy(&g_mysqli_multi_batches);
     g_mysqli_multi_batches_init = false;
+}
+
+static void inspector_clear_seen_exceptions(void)
+{
+    if (!g_seen_exceptions_init) {
+        return;
+    }
+    zend_ulong obj_key;
+    ZEND_HASH_FOREACH_NUM_KEY(&g_seen_exceptions, obj_key) {
+        zend_weakrefs_hash_del(&g_seen_exceptions, zend_weakref_key_to_object(obj_key));
+    } ZEND_HASH_FOREACH_END();
+    zend_hash_destroy(&g_seen_exceptions);
+    g_seen_exceptions_init = false;
 }
 
 static zend_long inspector_pack_mysqli_batch(uint32_t batch_id, uint32_t query_idx)
@@ -823,6 +867,475 @@ static void inspector_on_fiber_switch(zend_fiber_context *from, zend_fiber_conte
 static void inspector_on_fiber_destroy(zend_fiber_context *destroying)
 {
     inspector_bridge_fiber_destroy((uintptr_t)destroying);
+}
+
+static void inspector_resolve_error_origin(const zend_execute_data *ex,
+                                           const char **out_file,
+                                           size_t *out_file_len,
+                                           uint32_t *out_line,
+                                           char *func_buf,
+                                           size_t func_buf_size,
+                                           size_t *out_func_len)
+{
+    *out_file = "";
+    *out_file_len = 0;
+    *out_line = 0;
+    *out_func_len = 0;
+    func_buf[0] = '\0';
+
+    const zend_execute_data *chosen = NULL;
+    const zend_execute_data *fallback = NULL;
+
+    for (const zend_execute_data *cur = ex; cur != NULL; cur = cur->prev_execute_data) {
+        if (cur->func == NULL || !ZEND_USER_CODE(cur->func->type)) {
+            continue;
+        }
+        if (fallback == NULL) {
+            fallback = cur;
+        }
+        if (cur->func->op_array.filename != NULL &&
+            !inspector_is_vendor_file(cur->func->op_array.filename)) {
+            chosen = cur;
+            break;
+        }
+    }
+
+    if (chosen == NULL) {
+        chosen = fallback;
+    }
+    if (chosen == NULL) {
+        return;
+    }
+
+    const zend_op_array *op = &chosen->func->op_array;
+    if (op->filename != NULL) {
+        *out_file = ZSTR_VAL(op->filename);
+        *out_file_len = ZSTR_LEN(op->filename);
+    }
+    if (chosen->opline != NULL) {
+        *out_line = chosen->opline->lineno;
+    } else {
+        *out_line = op->line_start;
+    }
+
+    if (op->function_name != NULL) {
+        if (op->scope != NULL && op->scope->name != NULL) {
+            int n = snprintf(func_buf,
+                             func_buf_size,
+                             "%.*s::%.*s",
+                             (int)ZSTR_LEN(op->scope->name),
+                             ZSTR_VAL(op->scope->name),
+                             (int)ZSTR_LEN(op->function_name),
+                             ZSTR_VAL(op->function_name));
+            if (n > 0) {
+                *out_func_len = ((size_t)n < func_buf_size) ? (size_t)n : (func_buf_size - 1);
+            }
+        } else {
+            int n = snprintf(func_buf,
+                             func_buf_size,
+                             "%.*s",
+                             (int)ZSTR_LEN(op->function_name),
+                             ZSTR_VAL(op->function_name));
+            if (n > 0) {
+                *out_func_len = ((size_t)n < func_buf_size) ? (size_t)n : (func_buf_size - 1);
+            }
+        }
+    }
+}
+
+static size_t inspector_build_error_stack(const zend_execute_data *ex,
+                                          char *buf,
+                                          size_t buf_size)
+{
+    if (buf_size == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+    size_t pos = 0;
+    int depth = 0;
+    for (const zend_execute_data *cur = ex; cur != NULL && depth < 8; cur = cur->prev_execute_data) {
+        if (cur->func == NULL) {
+            continue;
+        }
+        if (pos + 2 >= buf_size) {
+            break;
+        }
+        int n = 0;
+        if (ZEND_USER_CODE(cur->func->type)) {
+            const zend_op_array *op = &cur->func->op_array;
+            const char *fname = (op->filename != NULL) ? ZSTR_VAL(op->filename) : "<unknown>";
+            const uint32_t lineno = (cur->opline != NULL) ? cur->opline->lineno : op->line_start;
+            if (op->function_name != NULL && op->scope != NULL && op->scope->name != NULL) {
+                n = snprintf(buf + pos,
+                             buf_size - pos,
+                             "#%d %.*s::%.*s @ %s:%u\n",
+                             depth,
+                             (int)ZSTR_LEN(op->scope->name),
+                             ZSTR_VAL(op->scope->name),
+                             (int)ZSTR_LEN(op->function_name),
+                             ZSTR_VAL(op->function_name),
+                             fname,
+                             lineno);
+            } else if (op->function_name != NULL) {
+                n = snprintf(buf + pos,
+                             buf_size - pos,
+                             "#%d %.*s @ %s:%u\n",
+                             depth,
+                             (int)ZSTR_LEN(op->function_name),
+                             ZSTR_VAL(op->function_name),
+                             fname,
+                             lineno);
+            } else {
+                n = snprintf(buf + pos, buf_size - pos, "#%d {main} @ %s:%u\n", depth, fname, lineno);
+            }
+        } else if (cur->func->common.function_name != NULL) {
+            if (cur->func->common.scope != NULL && cur->func->common.scope->name != NULL) {
+                n = snprintf(buf + pos,
+                             buf_size - pos,
+                             "#%d [internal] %.*s::%.*s\n",
+                             depth,
+                             (int)ZSTR_LEN(cur->func->common.scope->name),
+                             ZSTR_VAL(cur->func->common.scope->name),
+                             (int)ZSTR_LEN(cur->func->common.function_name),
+                             ZSTR_VAL(cur->func->common.function_name));
+            } else {
+                n = snprintf(buf + pos,
+                             buf_size - pos,
+                             "#%d [internal] %.*s\n",
+                             depth,
+                             (int)ZSTR_LEN(cur->func->common.function_name),
+                             ZSTR_VAL(cur->func->common.function_name));
+            }
+        } else {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        if ((size_t)n >= buf_size - pos) {
+            pos = buf_size - 1;
+            break;
+        }
+        pos += (size_t)n;
+        ++depth;
+    }
+    return pos;
+}
+
+static bool inspector_cstr_contains_vendor(const char *path, size_t len)
+{
+    if (path == NULL || len < 8) {
+        return false;
+    }
+    return memmem(path, len, "/vendor/", 8) != NULL;
+}
+
+static void inspector_on_throw_exception(zend_object *ex)
+{
+    g_formatted_exception_idx = -1;
+    if (ex != NULL && !UNEXPECTED(g_in_internal_probe) && INSPECTOR_G(enabled) &&
+        inspector_bridge_is_request_active() &&
+        !zend_is_unwind_exit(ex) && !zend_is_graceful_exit(ex)) {
+        bool already_seen = false;
+        if (g_seen_exceptions_init) {
+            const zend_ulong wkey = zend_object_to_weakref_key(ex);
+            zval *existing = zend_hash_index_find(&g_seen_exceptions, wkey);
+            if (existing != NULL && Z_TYPE_P(existing) == IS_LONG && Z_LVAL_P(existing) >= 0) {
+                inspector_bridge_error_rethrow((uint32_t)Z_LVAL_P(existing));
+                already_seen = true;
+            }
+        }
+
+        if (!already_seen) {
+            zend_class_entry *base_ce = zend_get_exception_base(ex);
+            const char *cls_name =
+                (ex->ce != NULL && ex->ce->name != NULL) ? ZSTR_VAL(ex->ce->name) : "Throwable";
+            const size_t cls_len =
+                (ex->ce != NULL && ex->ce->name != NULL) ? ZSTR_LEN(ex->ce->name) : 9;
+
+            const char *msg_str = "";
+            size_t msg_len = 0;
+            int64_t code_val = 0;
+            const char *file_str = "";
+            size_t file_len = 0;
+            uint32_t line_val = 0;
+
+            zval rv_msg, rv_code, rv_file, rv_line;
+            ZVAL_UNDEF(&rv_msg);
+            ZVAL_UNDEF(&rv_code);
+            ZVAL_UNDEF(&rv_file);
+            ZVAL_UNDEF(&rv_line);
+
+            if (base_ce != NULL) {
+                zval *p_msg = zend_read_property(
+                    base_ce, ex, "message", sizeof("message") - 1, 1, &rv_msg);
+                if (p_msg != NULL) {
+                    ZVAL_DEREF(p_msg);
+                    if (Z_TYPE_P(p_msg) == IS_STRING) {
+                        msg_str = Z_STRVAL_P(p_msg);
+                        msg_len = Z_STRLEN_P(p_msg);
+                    }
+                }
+                zval *p_code = zend_read_property(
+                    base_ce, ex, "code", sizeof("code") - 1, 1, &rv_code);
+                if (p_code != NULL) {
+                    ZVAL_DEREF(p_code);
+                    if (Z_TYPE_P(p_code) == IS_LONG) {
+                        code_val = (int64_t)Z_LVAL_P(p_code);
+                    } else if (Z_TYPE_P(p_code) == IS_STRING && Z_STRLEN_P(p_code) > 0) {
+                        code_val = strtoll(Z_STRVAL_P(p_code), NULL, 10);
+                    }
+                }
+                zval *p_file = zend_read_property(
+                    base_ce, ex, "file", sizeof("file") - 1, 1, &rv_file);
+                if (p_file != NULL) {
+                    ZVAL_DEREF(p_file);
+                    if (Z_TYPE_P(p_file) == IS_STRING) {
+                        file_str = Z_STRVAL_P(p_file);
+                        file_len = Z_STRLEN_P(p_file);
+                    }
+                }
+                zval *p_line = zend_read_property(
+                    base_ce, ex, "line", sizeof("line") - 1, 1, &rv_line);
+                if (p_line != NULL) {
+                    ZVAL_DEREF(p_line);
+                    if (Z_TYPE_P(p_line) == IS_LONG && Z_LVAL_P(p_line) > 0) {
+                        line_val = (uint32_t)Z_LVAL_P(p_line);
+                    }
+                }
+            }
+
+            const char *origin_file = "";
+            size_t origin_file_len = 0;
+            uint32_t origin_line = 0;
+            char func_buf[256];
+            size_t func_len = 0;
+            inspector_resolve_error_origin(EG(current_execute_data),
+                                           &origin_file,
+                                           &origin_file_len,
+                                           &origin_line,
+                                           func_buf,
+                                           sizeof(func_buf),
+                                           &func_len);
+
+            char stack_buf[2048];
+            const size_t stack_len =
+                inspector_build_error_stack(EG(current_execute_data), stack_buf, sizeof(stack_buf));
+
+            uint8_t flags = INSPECTOR_ERROR_FLAG_NONE;
+            if (inspector_cstr_contains_vendor(file_str, file_len)) {
+                flags |= INSPECTOR_ERROR_FLAG_IN_VENDOR;
+            }
+
+            const bool has_custom_to_string =
+                (base_ce != NULL && ex->ce != NULL && ex->ce->__tostring != base_ce->__tostring);
+
+            const int64_t idx = inspector_bridge_record_error(INSPECTOR_ERROR_KIND_EXCEPTION,
+                                                              INSPECTOR_ERROR_SEV_ERROR,
+                                                              flags,
+                                                              code_val,
+                                                              cls_name,
+                                                              cls_len,
+                                                              msg_str,
+                                                              msg_len,
+                                                              file_str,
+                                                              file_len,
+                                                              line_val,
+                                                              origin_file,
+                                                              origin_file_len,
+                                                              origin_line,
+                                                              func_buf,
+                                                              func_len,
+                                                              stack_buf,
+                                                              stack_len,
+                                                              has_custom_to_string);
+            if (idx >= 0 && g_seen_exceptions_init &&
+                zend_hash_num_elements(&g_seen_exceptions) < 1024) {
+                zval idx_zv;
+                ZVAL_LONG(&idx_zv, (zend_long)idx);
+                zend_weakrefs_hash_add(&g_seen_exceptions, ex, &idx_zv);
+            }
+
+            if (Z_TYPE(rv_msg) != IS_UNDEF) zval_ptr_dtor(&rv_msg);
+            if (Z_TYPE(rv_code) != IS_UNDEF) zval_ptr_dtor(&rv_code);
+            if (Z_TYPE(rv_file) != IS_UNDEF) zval_ptr_dtor(&rv_file);
+            if (Z_TYPE(rv_line) != IS_UNDEF) zval_ptr_dtor(&rv_line);
+        }
+    }
+
+    if (g_orig_throw_exception_hook != NULL) {
+        g_orig_throw_exception_hook(ex);
+    }
+}
+
+/* Zend formats the actual Throwable before reporting its uncaught wrapper.
+ * Observe this existing call only. Never invoke user code or retain a zval. */
+static void inspector_on_exception_string_end(zend_execute_data *ex, zval *retval)
+{
+    g_formatted_exception_idx = -1;
+    if (!g_seen_exceptions_init || g_in_internal_probe || !retval ||
+        Z_TYPE_P(retval) != IS_STRING || Z_TYPE(ex->This) != IS_OBJECT) {
+        return;
+    }
+    zval *idx = zend_hash_index_find(&g_seen_exceptions,
+        zend_object_to_weakref_key(Z_OBJ(ex->This)));
+    if (idx == NULL || Z_TYPE_P(idx) != IS_LONG || Z_LVAL_P(idx) < 0) {
+        return;
+    }
+    const char *str = Z_STRVAL_P(retval);
+    const char *nul = memchr(str, 0, Z_STRLEN_P(retval));
+    g_formatted_exception_len = nul ? (size_t)(nul - str) : Z_STRLEN_P(retval);
+    g_formatted_exception_hash = inspector_fnv1a(str, g_formatted_exception_len);
+    g_formatted_exception_idx = Z_LVAL_P(idx);
+}
+
+static void inspector_on_traced_exception_string_end(zend_execute_data *ex, zval *retval)
+{
+    inspector_on_exception_string_end(ex, retval);
+    inspector_deep_fcall_end(ex, retval);
+}
+
+static void inspector_on_php_error(int type,
+                                   zend_string *error_filename,
+                                   uint32_t error_lineno,
+                                   zend_string *message)
+{
+    if (UNEXPECTED(g_in_internal_probe) || !INSPECTOR_G(enabled) ||
+        !inspector_bridge_is_request_active()) {
+        return;
+    }
+
+    /* Strip Zend's internal E_DONT_BAIL flag (used e.g. by zend_exception_error
+     * when reporting uncaught exceptions as E_ERROR | E_DONT_BAIL). */
+    const int base_type = type & ~E_DONT_BAIL;
+
+    const char *file_str = (error_filename != NULL) ? ZSTR_VAL(error_filename) : "";
+    const size_t file_len = (error_filename != NULL) ? ZSTR_LEN(error_filename) : 0;
+    const char *msg_str = (message != NULL) ? ZSTR_VAL(message) : "";
+    const size_t msg_len = (message != NULL) ? ZSTR_LEN(message) : 0;
+
+    /* Deduplicate PHP's "Uncaught ..." E_ERROR | E_DONT_BAIL wrapper by matching
+     * exception metadata on (file, line) and formatted chain header (handles chained
+     * exceptions, finally inner throws, same-site rethrows, custom __toString(),
+     * anonymous classes, and cap drops without ever guessing by class name). */
+    if (base_type == E_ERROR && (type & E_DONT_BAIL) != 0 &&
+        msg_len > 9 && memcmp(msg_str, "Uncaught ", 9) == 0) {
+        const int64_t idx = g_formatted_exception_idx;
+        g_formatted_exception_idx = -1;
+        const size_t n = g_formatted_exception_len;
+        const size_t rest = msg_len - 9;
+        if (idx >= 0 && n <= rest &&
+            (rest == n || (rest - n == sizeof("\n  thrown") - 1 &&
+                           memcmp(msg_str + 9 + n, "\n  thrown", rest - n) == 0)) &&
+            inspector_fnv1a(msg_str + 9, n) == g_formatted_exception_hash) {
+            inspector_bridge_mark_error_uncaught((uint32_t)idx);
+            return;
+        }
+        if (inspector_bridge_try_mark_uncaught_exception(
+                file_str, file_len, error_lineno, msg_str, msg_len)) {
+            return;
+        }
+    }
+
+    const bool is_fatal_like =
+        (base_type & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR |
+                      E_RECOVERABLE_ERROR)) != 0;
+    const bool suppressed = !is_fatal_like && ((EG(error_reporting) & base_type) == 0);
+
+    uint8_t flags = INSPECTOR_ERROR_FLAG_NONE;
+    if (suppressed) {
+        flags |= INSPECTOR_ERROR_FLAG_SUPPRESSED;
+    }
+    if (inspector_cstr_contains_vendor(file_str, file_len)) {
+        flags |= INSPECTOR_ERROR_FLAG_IN_VENDOR;
+    }
+
+    const char *origin_file = "";
+    size_t origin_file_len = 0;
+    uint32_t origin_line = 0;
+    char func_buf[256];
+    size_t func_len = 0;
+    inspector_resolve_error_origin(EG(current_execute_data),
+                                   &origin_file,
+                                   &origin_file_len,
+                                   &origin_line,
+                                   func_buf,
+                                   sizeof(func_buf),
+                                   &func_len);
+
+    char stack_buf[2048];
+    const size_t stack_len =
+        inspector_build_error_stack(EG(current_execute_data), stack_buf, sizeof(stack_buf));
+
+    const char *type_name = inspector_php_error_type_name(base_type);
+    const uint8_t severity = inspector_php_error_type_severity(base_type);
+
+    const int64_t err_idx = inspector_bridge_record_error(INSPECTOR_ERROR_KIND_PHP_ERROR,
+                                                          severity,
+                                                          flags,
+                                                          (int64_t)base_type,
+                                                          type_name,
+                                                          strlen(type_name),
+                                                          msg_str,
+                                                          msg_len,
+                                                          file_str,
+                                                          file_len,
+                                                          error_lineno,
+                                                          origin_file,
+                                                          origin_file_len,
+                                                          origin_line,
+                                                          func_buf,
+                                                          func_len,
+                                                          stack_buf,
+                                                          stack_len,
+                                                          false);
+    /* Always track E_USER_ERROR / E_RECOVERABLE_ERROR candidates (even err_idx == -1
+     * when dropped at cap) so a later unhandled fatal never promotes an earlier handled
+     * error at the same call site. */
+    if (base_type == E_USER_ERROR || base_type == E_RECOVERABLE_ERROR) {
+        if (g_fatal_cand_count >= 16) {
+            memmove(&g_fatal_cands[0], &g_fatal_cands[1], 15 * sizeof(g_fatal_cands[0]));
+            g_fatal_cand_count = 15;
+        }
+        g_fatal_cands[g_fatal_cand_count].error_idx = err_idx;
+        g_fatal_cands[g_fatal_cand_count].base_type = base_type;
+        g_fatal_cands[g_fatal_cand_count].line = error_lineno;
+        g_fatal_cands[g_fatal_cand_count].file_hash = inspector_fnv1a(file_str, file_len);
+        ++g_fatal_cand_count;
+    }
+}
+
+static void inspector_error_cb(int type,
+                               zend_string *error_filename,
+                               const uint32_t error_lineno,
+                               zend_string *message)
+{
+    const int base_type = type & ~E_DONT_BAIL;
+    if (INSPECTOR_G(enabled) && inspector_bridge_is_request_active() &&
+        (base_type == E_USER_ERROR || base_type == E_RECOVERABLE_ERROR)) {
+        const char *fstr = (error_filename != NULL) ? ZSTR_VAL(error_filename) : "";
+        const size_t flen = (error_filename != NULL) ? ZSTR_LEN(error_filename) : 0;
+        const uint64_t fhash = inspector_fnv1a(fstr, flen);
+        for (size_t i = g_fatal_cand_count; i > 0; --i) {
+            if (g_fatal_cands[i - 1].base_type == base_type &&
+                g_fatal_cands[i - 1].line == error_lineno &&
+                g_fatal_cands[i - 1].file_hash == fhash) {
+                if (g_fatal_cands[i - 1].error_idx >= 0) {
+                    inspector_bridge_mark_error_fatal((uint32_t)g_fatal_cands[i - 1].error_idx);
+                }
+                if (i < g_fatal_cand_count) {
+                    memmove(&g_fatal_cands[i - 1],
+                            &g_fatal_cands[i],
+                            (g_fatal_cand_count - i) * sizeof(g_fatal_cands[0]));
+                }
+                --g_fatal_cand_count;
+                break;
+            }
+        }
+    }
+    if (g_orig_error_cb != NULL) {
+        g_orig_error_cb(type, error_filename, error_lineno, message);
+    }
 }
 
 static void inspector_resolve_origin(const zend_execute_data *ex,
@@ -2818,6 +3331,20 @@ static zend_observer_fcall_handlers inspector_observer_init(zend_execute_data *e
         return handlers;
     }
 
+    if (func->common.scope != NULL &&
+        zend_string_equals_literal_ci(func->common.function_name, "__toString") &&
+        instanceof_function(func->common.scope, zend_ce_throwable)) {
+        if (mode == INSPECTOR_MODE_ALWAYS_ON &&
+            (func->type == ZEND_INTERNAL_FUNCTION ||
+             (ZEND_USER_CODE(func->type) && inspector_is_vendor_file(func->op_array.filename)))) {
+            handlers.end = inspector_on_exception_string_end;
+        } else {
+            handlers.begin = g_req_memory_enabled ? inspector_on_fcall_begin_mem : inspector_on_fcall_begin;
+            handlers.end = inspector_on_traced_exception_string_end;
+        }
+        return handlers;
+    }
+
     if (func->type == ZEND_INTERNAL_FUNCTION && func->common.scope != NULL &&
         func->common.scope->name != NULL) {
         if (zend_string_equals_literal_ci(func->common.scope->name, "PDO")) {
@@ -3111,6 +3638,44 @@ PHP_FUNCTION(inspector_status)
     add_assoc_long(return_value, "dropped_queries", (zend_long)stats.dropped_queries);
     add_assoc_long(return_value, "http_count", (zend_long)stats.http_count);
     add_assoc_long(return_value, "dropped_http", (zend_long)stats.dropped_http);
+    add_assoc_long(return_value, "error_count", (zend_long)stats.error_count);
+    add_assoc_long(return_value, "dropped_errors", (zend_long)stats.dropped_errors);
+}
+
+PHP_FUNCTION(inspector_errors)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    const size_t count = inspector_bridge_error_count();
+    array_init_size(return_value, (uint32_t)count);
+
+    for (size_t i = 0; i < count; ++i) {
+        inspector_error_view_t e;
+        if (!inspector_bridge_get_error(i, &e)) {
+            break;
+        }
+
+        zval item;
+        array_init_size(&item, 17);
+        add_assoc_string(&item, "kind", inspector_error_kind_to_str(e.kind));
+        add_assoc_string(&item, "severity", inspector_error_severity_to_str(e.severity));
+        add_assoc_stringl(&item, "type", e.type_name ? e.type_name : "", e.type_name ? e.type_name_len : 0);
+        add_assoc_stringl(&item, "message", e.message ? e.message : "", e.message ? e.message_len : 0);
+        add_assoc_long(&item, "code", (zend_long)e.code);
+        add_assoc_stringl(&item, "file", e.file ? e.file : "", e.file ? e.file_len : 0);
+        add_assoc_long(&item, "line", (zend_long)e.line);
+        add_assoc_stringl(&item, "origin_file", e.origin_file ? e.origin_file : "", e.origin_file ? e.origin_file_len : 0);
+        add_assoc_long(&item, "origin_line", (zend_long)e.origin_line);
+        add_assoc_stringl(&item, "origin_func", e.origin_func ? e.origin_func : "", e.origin_func ? e.origin_func_len : 0);
+        add_assoc_stringl(&item, "stack_trace", e.stack_trace ? e.stack_trace : "", e.stack_trace ? e.stack_trace_len : 0);
+        add_assoc_long(&item, "timestamp_ns", (zend_long)e.timestamp_ns);
+        add_assoc_long(&item, "fiber_id", (zend_long)e.fiber_id);
+        add_assoc_long(&item, "rethrow_count", (zend_long)e.rethrow_count);
+        add_assoc_bool(&item, "uncaught", (e.flags & INSPECTOR_ERROR_FLAG_UNCAUGHT) != 0);
+        add_assoc_bool(&item, "suppressed", (e.flags & INSPECTOR_ERROR_FLAG_SUPPRESSED) != 0);
+        add_assoc_bool(&item, "in_vendor", (e.flags & INSPECTOR_ERROR_FLAG_IN_VENDOR) != 0);
+        add_next_index_zval(return_value, &item);
+    }
 }
 
 PHP_FUNCTION(inspector_http_requests)
@@ -3330,12 +3895,21 @@ PHP_MINIT_FUNCTION(inspector)
     }
 
     g_observer_registered = false;
+    g_exception_hook_installed = false;
+    g_error_cb_installed = false;
     if (INSPECTOR_G(enabled)) {
         const uint8_t mode = inspector_mode_from_str(INSPECTOR_G(mode));
         zend_observer_fcall_register(inspector_observer_init);
         if (mode != INSPECTOR_MODE_OBSERVER_ONLY) {
             zend_observer_fiber_switch_register(inspector_on_fiber_switch);
             zend_observer_fiber_destroy_register(inspector_on_fiber_destroy);
+            zend_observer_error_register(inspector_on_php_error);
+            g_orig_throw_exception_hook = zend_throw_exception_hook;
+            zend_throw_exception_hook = inspector_on_throw_exception;
+            g_exception_hook_installed = true;
+            g_orig_error_cb = zend_error_cb;
+            zend_error_cb = inspector_error_cb;
+            g_error_cb_installed = true;
         }
         g_observer_registered = true;
     }
@@ -3345,6 +3919,20 @@ PHP_MINIT_FUNCTION(inspector)
 
 PHP_MSHUTDOWN_FUNCTION(inspector)
 {
+    if (g_error_cb_installed) {
+        if (zend_error_cb == inspector_error_cb) {
+            zend_error_cb = g_orig_error_cb;
+        }
+        g_orig_error_cb = NULL;
+        g_error_cb_installed = false;
+    }
+    if (g_exception_hook_installed) {
+        if (zend_throw_exception_hook == inspector_on_throw_exception) {
+            zend_throw_exception_hook = g_orig_throw_exception_hook;
+        }
+        g_orig_throw_exception_hook = NULL;
+        g_exception_hook_installed = false;
+    }
     inspector_free_mysqli_frame_buffers();
     inspector_bridge_shutdown();
     g_observer_registered = false;
@@ -3367,6 +3955,8 @@ PHP_RINIT_FUNCTION(inspector)
     g_curl_cb_depth = 0;
     g_next_mh_id = 1;
     g_next_mysqli_batch_id = 1;
+    g_fatal_cand_count = 0;
+    g_formatted_exception_idx = -1;
     inspector_clear_seen_curl_handles();
     inspector_clear_multi_pending();
     inspector_clear_multi_handles();
@@ -3376,6 +3966,7 @@ PHP_RINIT_FUNCTION(inspector)
     inspector_clear_mysqli_next_res_stack();
     inspector_clear_mysqli_stmts();
     inspector_clear_mysqli_multi_batches();
+    inspector_clear_seen_exceptions();
     if (INSPECTOR_G(enabled)) {
         zend_hash_init(&g_seen_curl_handles, 16, NULL, NULL, 0);
         g_seen_curl_handles_init = true;
@@ -3389,6 +3980,8 @@ PHP_RINIT_FUNCTION(inspector)
         g_mysqli_stmts_init = true;
         zend_hash_init(&g_mysqli_multi_batches, 8, NULL, NULL, 0);
         g_mysqli_multi_batches_init = true;
+        zend_hash_init(&g_seen_exceptions, 16, NULL, NULL, 0);
+        g_seen_exceptions_init = true;
     }
     /* Reconcile effective memory capture per request so FPM pool php_admin_value
      * overrides and USE_ZEND_ALLOC=0 stay consistent across Runtime, Fiber, and fcall hooks. */
@@ -3403,6 +3996,17 @@ PHP_RINIT_FUNCTION(inspector)
 
 PHP_RSHUTDOWN_FUNCTION(inspector)
 {
+    if (EG(exception) != NULL && g_seen_exceptions_init &&
+        !zend_is_unwind_exit(EG(exception)) && !zend_is_graceful_exit(EG(exception))) {
+        const zend_ulong wkey = zend_object_to_weakref_key(EG(exception));
+        zval *existing = zend_hash_index_find(&g_seen_exceptions, wkey);
+        if (existing != NULL && Z_TYPE_P(existing) == IS_LONG && Z_LVAL_P(existing) >= 0) {
+            inspector_bridge_mark_error_uncaught((uint32_t)Z_LVAL_P(existing));
+        }
+    }
+    inspector_clear_seen_exceptions();
+    g_fatal_cand_count = 0;
+    g_formatted_exception_idx = -1;
     const bool req_mem = g_req_memory_enabled;
     g_req_memory_enabled = false;
     g_curl_exec_depth = 0;

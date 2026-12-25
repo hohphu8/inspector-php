@@ -109,6 +109,22 @@ const char *inspector_query_driver_to_str(uint8_t flags) {
     return inspector::query_driver_str(flags);
 }
 
+const char *inspector_error_kind_to_str(uint8_t kind) {
+    return inspector::error_kind_str(static_cast<inspector::ErrorKind>(kind));
+}
+
+const char *inspector_error_severity_to_str(uint8_t severity) {
+    return inspector::error_severity_str(static_cast<inspector::ErrorSeverity>(severity));
+}
+
+const char *inspector_php_error_type_name(int php_errno) {
+    return inspector::php_error_type_name(php_errno);
+}
+
+uint8_t inspector_php_error_type_severity(int php_errno) {
+    return static_cast<uint8_t>(inspector::php_error_type_severity(php_errno));
+}
+
 bool inspector_bridge_init(uint32_t buffer_capacity, bool memory_enabled) {
     return g_runtime.init(buffer_capacity, memory_enabled);
 }
@@ -149,6 +165,10 @@ void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
         cpp_meta.socket_timeout_ms = meta->socket_timeout_ms;
     }
     g_runtime.on_request_end(cpp_meta);
+}
+
+bool inspector_bridge_is_request_active(void) {
+    return g_runtime.is_request_active();
 }
 
 bool inspector_bridge_is_func_tracing_active(void) {
@@ -384,6 +404,8 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     out->dropped_queries = stats.dropped_queries;
     out->http_count = stats.http_count;
     out->dropped_http = stats.dropped_http;
+    out->error_count = stats.error_count;
+    out->dropped_errors = stats.dropped_errors;
     out->memory_sample_count = stats.memory_sample_count;
     out->buffer_capacity = stats.buffer_capacity;
     out->event_size = stats.event_size;
@@ -500,6 +522,98 @@ bool inspector_bridge_get_http(size_t index, inspector_http_view_t *out) {
     out->path = h.path.c_str();
     out->origin_file = h.origin_file.c_str();
     out->origin_func = h.origin_func.c_str();
+    return true;
+}
+
+int64_t inspector_bridge_record_error(uint8_t kind,
+                                      uint8_t severity,
+                                      uint8_t flags,
+                                      int64_t code,
+                                      const char *type_name,
+                                      size_t type_name_len,
+                                      const char *message,
+                                      size_t message_len,
+                                      const char *file,
+                                      size_t file_len,
+                                      uint32_t line,
+                                      const char *origin_file,
+                                      size_t origin_file_len,
+                                      uint32_t origin_line,
+                                      const char *origin_func,
+                                      size_t origin_func_len,
+                                      const char *stack_trace,
+                                      size_t stack_trace_len,
+                                      bool has_custom_to_string) {
+    return g_runtime.on_error(static_cast<inspector::ErrorKind>(kind),
+                              static_cast<inspector::ErrorSeverity>(severity),
+                              flags,
+                              code,
+                              make_sv(type_name, type_name_len),
+                              make_sv(message, message_len),
+                              make_sv(file, file_len),
+                              line,
+                              make_sv(origin_file, origin_file_len),
+                              origin_line,
+                              make_sv(origin_func, origin_func_len),
+                              make_sv(stack_trace, stack_trace_len),
+                              has_custom_to_string);
+}
+
+void inspector_bridge_error_rethrow(uint32_t error_idx) {
+    g_runtime.on_error_rethrow(error_idx);
+}
+
+void inspector_bridge_mark_error_uncaught(uint32_t error_idx) {
+    g_runtime.mark_error_uncaught(error_idx);
+}
+
+void inspector_bridge_mark_error_fatal(uint32_t error_idx) {
+    g_runtime.mark_error_fatal(error_idx);
+}
+
+bool inspector_bridge_try_mark_uncaught_exception(const char *file,
+                                                  size_t file_len,
+                                                  uint32_t line,
+                                                  const char *error_message,
+                                                  size_t error_message_len) {
+    return g_runtime.try_mark_uncaught_exception(
+        make_sv(file, file_len), line, make_sv(error_message, error_message_len));
+}
+
+size_t inspector_bridge_error_count(void) {
+    return g_runtime.errors().size();
+}
+
+bool inspector_bridge_get_error(size_t index, inspector_error_view_t *out) {
+    if (out == nullptr) {
+        return false;
+    }
+    const auto &errs = g_runtime.errors();
+    if (index >= errs.size()) {
+        return false;
+    }
+    const inspector::ErrorRecord &e = errs[index];
+    out->timestamp_ns = e.timestamp_ns;
+    out->code = e.code;
+    out->line = e.line;
+    out->origin_line = e.origin_line;
+    out->fiber_id = e.fiber_id;
+    out->rethrow_count = e.rethrow_count;
+    out->kind = static_cast<uint8_t>(e.kind);
+    out->severity = static_cast<uint8_t>(e.severity);
+    out->flags = e.flags;
+    out->type_name = e.type_name.c_str();
+    out->type_name_len = e.type_name.size();
+    out->message = e.message.c_str();
+    out->message_len = e.message.size();
+    out->file = e.file.c_str();
+    out->file_len = e.file.size();
+    out->origin_file = e.origin_file.c_str();
+    out->origin_file_len = e.origin_file.size();
+    out->origin_func = e.origin_func.c_str();
+    out->origin_func_len = e.origin_func.size();
+    out->stack_trace = e.stack_trace.c_str();
+    out->stack_trace_len = e.stack_trace.size();
     return true;
 }
 
