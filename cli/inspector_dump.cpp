@@ -12,6 +12,7 @@
 #include "inspector/event.hpp"
 #include "inspector/json.hpp"
 #include "inspector/trace_format.hpp"
+#include "inspector/trigger.hpp"
 
 namespace {
 
@@ -168,6 +169,10 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
             std::printf(", hit_rate=%.1f%%", ra.hit_rate_pct);
         }
         std::printf(")\n");
+    }
+    if (data.trigger_flags != 0) {
+        const std::string reasons = inspector::format_trigger_reasons(data.trigger_flags);
+        std::printf("Trigger:  %s\n", reasons.c_str());
     }
 }
 
@@ -1203,10 +1208,10 @@ void print_insights(const inspector::DiagnosisResult& diag, bool leading_newline
 }
 
 void print_redis(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
-    if (data.header.version > 0 && data.header.version < inspector::kTraceFormatVersion) {
+    if (data.header.version > 0 && data.header.version < inspector::kTraceFormatVersionV6) {
         std::printf("\nRedis: unavailable (trace v%u; Redis capture requires .itrace v%u+)\n",
                     static_cast<unsigned>(data.header.version),
-                    static_cast<unsigned>(inspector::kTraceFormatVersion));
+                    static_cast<unsigned>(inspector::kTraceFormatVersionV6));
         return;
     }
     const auto& ra = analysis.redis_analysis;

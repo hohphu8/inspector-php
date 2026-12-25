@@ -363,6 +363,7 @@ int main(int argc, char** argv) {
             summary.flags = trace.header.flags;
             summary.method = trace.method;
             summary.uri = trace.uri;
+            summary.endpoint = inspectord::normalize_trace_endpoint(trace.method, trace.uri);
             summary.wall_start_ns = trace.header.wall_start_ns;
             summary.duration_ns = trace.header.duration_ns;
             summary.peak_memory_bytes = trace.header.peak_memory_bytes;
@@ -389,6 +390,10 @@ int main(int argc, char** argv) {
             summary.http_repeated_count = analysis.http_analysis.repeated_groups;
             summary.error_count = static_cast<uint32_t>(analysis.error_analysis.total_errors);
             summary.uncaught_count = static_cast<uint32_t>(analysis.error_analysis.uncaught_count);
+            summary.redis_count = static_cast<uint32_t>(analysis.redis_analysis.total_commands);
+            summary.redis_time_ns = analysis.redis_analysis.total_redis_ns;
+            summary.redis_errors = static_cast<uint32_t>(analysis.redis_analysis.error_count);
+            summary.trigger_flags = trace.trigger_flags;
             summary.pinned = false;
             summary.created_at = static_cast<int64_t>(std::time(nullptr));
             http_server.notify_trace(summary);

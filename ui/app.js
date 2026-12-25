@@ -1096,6 +1096,9 @@
     if (state.quickFilter === "pinned") {
       return list.filter((t) => Boolean(t.pinned));
     }
+    if (state.quickFilter === "triggered") {
+      return list.filter((t) => (t.trigger_flags || 0) !== 0);
+    }
     if (state.quickFilter === "errors") {
       return list.filter((t) => (t.error_count || 0) > 0);
     }
@@ -1132,6 +1135,7 @@
     const counts = {
       all: list.length,
       pinned: Math.max(localPinned, serverPinned),
+      triggered: list.filter((t) => (t.trigger_flags || 0) !== 0).length,
       errors: list.filter((t) => (t.error_count || 0) > 0).length,
       n1: list.filter((t) => (t.n_plus_one_count || 0) > 0).length,
       sql: list.filter((t) => (t.query_count || 0) > 0).length,
@@ -1143,6 +1147,7 @@
     const labels = {
       all: "All",
       pinned: "Pinned",
+      triggered: "Triggered",
       errors: "Errors",
       n1: "N+1",
       sql: "SQL",
@@ -1280,6 +1285,7 @@
     const qs = new URLSearchParams({ limit: "100" });
     if (uri) qs.set("uri", uri);
     if (state.quickFilter === "pinned") qs.set("pinned", "1");
+    if (state.quickFilter === "triggered") qs.set("triggered", "1");
     if (state.quickFilter === "errors") qs.set("errors", "1");
     if (state.quickFilter === "redis") qs.set("redis", "1");
 
@@ -1305,6 +1311,38 @@
     } finally {
       if (state.listAbort === controller) state.listAbort = null;
     }
+  }
+
+  function renderTriggerBadgesHtml(reasons, compact = false) {
+    if (!Array.isArray(reasons) || reasons.length === 0) return "";
+    return reasons
+      .map((r) => {
+        if (r === "manual") {
+          return '<span class="badge badge-trig-manual" title="Triggered on-demand">manual</span>';
+        }
+        if (r === "slow") {
+          return '<span class="badge badge-warn" title="Triggered by slow threshold">slow</span>';
+        }
+        if (r === "memory") {
+          return '<span class="badge badge-warn" title="Triggered by memory threshold">mem</span>';
+        }
+        if (r === "error") {
+          return compact
+            ? ""
+            : '<span class="badge badge-err" title="Triggered by error">error</span>';
+        }
+        if (r === "n_plus_one") {
+          return compact
+            ? ""
+            : '<span class="badge badge-err" title="Triggered by SQL N+1">n+1</span>';
+        }
+        if (r === "sampled") {
+          return '<span class="badge badge-trig-sampled" title="Selected by head sampling">sampled</span>';
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join(" ");
   }
 
   function syncCompareBaselineDropdown() {
@@ -1358,6 +1396,8 @@
           state.baseline && state.baseline.id === t.id
             ? ' <span class="badge badge-accent">base</span>'
             : "";
+        const trigBadges = renderTriggerBadgesHtml(t.trigger_reasons, true);
+        const trigHtml = trigBadges ? ` ${trigBadges}` : "";
         const pctNum = clamp((t.duration_ns * 100) / maxDur, 2, 100);
         const barCls =
           t.n_plus_one_count > 0 ||
@@ -1381,7 +1421,7 @@
             <div class="trace-row-top">
               <span class="method-tag">${esc(t.method)}</span>
               <span class="uri-text" title="${esc(t.uri)}">${esc(t.uri)}</span>
-              ${baseBadge}
+              ${baseBadge}${trigHtml}
               <button class="${pinBtnCls}" data-pin-id="${t.id}" data-pinned="${t.pinned ? "1" : "0"}" title="${pinTitle}">${pinLabel}</button>
             </div>
             <div class="trace-row-sub">
@@ -1833,8 +1873,12 @@
     const a = d.analysis;
     els.dMethod.textContent = s.method;
     els.dUri.textContent = s.uri;
+    const trigSummary =
+      Array.isArray(s.trigger_reasons) && s.trigger_reasons.length > 0
+        ? ` · trigger=${s.trigger_reasons.join(",")}`
+        : "";
     els.dMeta.textContent =
-      `#${s.id} · pid=${s.pid} · mode=${s.mode} · events=${s.event_count} (dropped=${s.dropped_events}) · fiber_switches=${a.fiber_switches}`;
+      `#${s.id} · pid=${s.pid} · mode=${s.mode} · events=${s.event_count} (dropped=${s.dropped_events}) · fiber_switches=${a.fiber_switches}${trigSummary}`;
     els.btnPerfetto.href = `/api/traces/${s.id}/chrome-trace`;
 
     const statusBadge = a.incomplete
@@ -6257,6 +6301,9 @@
         if (filter && !t.uri.toLowerCase().includes(filter)) {
           return;
         }
+        if (state.quickFilter === "triggered" && !(t.trigger_flags || 0)) {
+          return;
+        }
         if (state.quickFilter === "pinned" && !t.pinned) {
           return;
         }
@@ -7166,6 +7213,7 @@
     renderTraceList();
     if (
       (prev === "pinned" || state.quickFilter === "pinned" ||
+       prev === "triggered" || state.quickFilter === "triggered" ||
        prev === "errors" || state.quickFilter === "errors" ||
        prev === "redis" || state.quickFilter === "redis") &&
       !state.livePaused

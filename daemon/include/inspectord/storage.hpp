@@ -48,6 +48,7 @@ struct StoredTraceSummary {
     uint64_t top_self_ns = 0;
     bool pinned = false;
     int64_t created_at = 0;
+    uint32_t trigger_flags = 0;
 };
 
 struct RetentionPolicy {
@@ -276,7 +277,8 @@ public:
                                                             int64_t after_id = 0,
                                                             bool pinned_only = false,
                                                             bool errors_only = false,
-                                                            bool redis_only = false) const;
+                                                            bool redis_only = false,
+                                                            bool triggered_only = false) const;
     [[nodiscard]] bool get_trace_summary(int64_t trace_id, StoredTraceSummary& out) const;
     [[nodiscard]] std::vector<StoredFunctionRow> list_functions(int64_t trace_id) const;
     [[nodiscard]] bool get_trace_blob(int64_t trace_id, std::vector<uint8_t>& out) const;

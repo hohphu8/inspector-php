@@ -25,6 +25,7 @@
 #include "inspector/event.hpp"
 #include "inspector/json.hpp"
 #include "inspector/trace_format.hpp"
+#include "inspector/trigger.hpp"
 
 namespace inspectord {
 
@@ -132,7 +133,17 @@ std::string summary_to_json(const StoredTraceSummary& t) {
     out.append(std::to_string(t.top_self_ns));
     out.append(",\"pinned\":");
     out.append(t.pinned ? "true" : "false");
-    out.append(",\"created_at\":");
+    out.append(",\"trigger_flags\":");
+    out.append(std::to_string(t.trigger_flags));
+    out.append(",\"trigger_reasons\":[");
+    {
+        const auto reasons = inspector::trigger_reasons_to_strings(t.trigger_flags);
+        for (size_t i = 0; i < reasons.size(); ++i) {
+            if (i > 0) out.push_back(',');
+            append_json_string(out, reasons[i]);
+        }
+    }
+    out.append("],\"created_at\":");
     out.append(std::to_string(t.created_at));
     out.push_back('}');
     return out;
@@ -363,7 +374,7 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         const bool has_err_cap =
             (trace.header.version == 0 || trace.header.version >= inspector::kTraceFormatVersionV5);
         const bool has_redis_cap =
-            (trace.header.version == 0 || trace.header.version >= inspector::kTraceFormatVersion);
+            (trace.header.version == 0 || trace.header.version >= inspector::kTraceFormatVersionV6);
         char buf[2048];
         std::snprintf(buf,
                       sizeof(buf),
@@ -2672,9 +2683,11 @@ void HttpServer::handle_http_client(int fd) {
         const bool errors_only = (errors_s == "1" || errors_s == "true");
         const std::string redis_s = get_query_param(query, "redis");
         const bool redis_only = (redis_s == "1" || redis_s == "true");
+        const std::string trig_s = get_query_param(query, "triggered");
+        const bool triggered_only = (trig_s == "1" || trig_s == "true");
 
-        const auto traces =
-            storage_.list_traces(limit, uri_filter, after_id, pinned_only, errors_only, redis_only);
+        const auto traces = storage_.list_traces(
+            limit, uri_filter, after_id, pinned_only, errors_only, redis_only, triggered_only);
         std::string body = "{\"traces\":[";
         for (size_t i = 0; i < traces.size(); ++i) {
             if (i > 0) {

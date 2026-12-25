@@ -22,6 +22,7 @@
 #include "inspector/runtime.hpp"
 #include "inspector/socket_transport.hpp"
 #include "inspector/trace_format.hpp"
+#include "inspector/trigger.hpp"
 #include "inspectord/http_server.hpp"
 #include "inspectord/server.hpp"
 #include "inspectord/storage.hpp"
@@ -1168,8 +1169,8 @@ void test_memory_v4_api_chrome_trace_and_compare() {
     int64_t id_v3_bit4 = 0;
     std::vector<uint8_t> raw_v3_bit4 = raw_nomem;
     {
-        CHECK(raw_v3_bit4.size() >= 8);
-        raw_v3_bit4.resize(raw_v3_bit4.size() - 8);  // drop v5 error_count=0 and v6 redis_count=0
+        CHECK(raw_v3_bit4.size() >= 12);
+        raw_v3_bit4.resize(raw_v3_bit4.size() - 12);  // drop v5 error_count=0, v6 redis_count=0, v7 trigger_flags=0
         inspector::TraceHeader h3{};
         std::memcpy(&h3, raw_v3_bit4.data(), sizeof(h3));
         h3.version = inspector::kTraceFormatVersionV3;
@@ -2017,7 +2018,7 @@ void test_retention_pin_vacuum_and_migration() {
         sqlite3_stmt* vs = nullptr;
         CHECK(sqlite3_prepare_v2(chk, "PRAGMA user_version;", -1, &vs, nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(vs) == SQLITE_ROW);
-        CHECK(sqlite3_column_int(vs, 0) == 8);
+        CHECK(sqlite3_column_int(vs, 0) == 9);
         sqlite3_finalize(vs);
         sqlite3_close(chk);
     }
@@ -2946,6 +2947,42 @@ void test_trends_v8_migration_percentiles_and_api() {
             port, "GET /api/traces?limit=5 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         CHECK(list_resp.find("200 OK") != std::string::npos);
         CHECK(list_resp.find("\"endpoint\":") != std::string::npos);
+
+        // CK23: verify trigger_flags / trigger_reasons and ?triggered=1 filter
+        {
+            const auto raw_trig =
+                build_rich_trace("GET", "/api/triggered", 250'000'000ULL, false, false, false);
+            inspector::TraceData td_trig;
+            CHECK(inspector::deserialize_trace(raw_trig, td_trig));
+            td_trig.trigger_flags =
+                static_cast<uint32_t>(inspector::TriggerReason::Manual) |
+                static_cast<uint32_t>(inspector::TriggerReason::Slow);
+            std::vector<uint8_t> raw_trig_v7;
+            inspector::SymbolTable sym_tbl;
+            CHECK(sym_tbl.reserve());
+            CHECK(inspector::serialize_trace(td_trig.header,
+                                             td_trig.method,
+                                             td_trig.uri,
+                                             sym_tbl,
+                                             td_trig.events,
+                                             raw_trig_v7,
+                                             td_trig.queries,
+                                             td_trig.http_requests,
+                                             td_trig.memory_samples,
+                                             td_trig.errors,
+                                             td_trig.redis_commands,
+                                             td_trig.trigger_flags));
+            inspector::TraceData dec_t;
+            CHECK(inspector::deserialize_trace(raw_trig_v7, dec_t));
+            CHECK(storage.insert_trace(dec_t, inspector::analyze_trace(dec_t), raw_trig_v7) > 0);
+
+            const std::string trig_list = http_request_local(
+                port, "GET /api/traces?triggered=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(trig_list.find("200 OK") != std::string::npos);
+            CHECK(trig_list.find("/api/triggered") != std::string::npos);
+            CHECK(trig_list.find("/api/checkout") == std::string::npos);
+            CHECK(trig_list.find("\"trigger_reasons\":[\"manual\",\"slow\"]") != std::string::npos);
+        }
 
         stop_flag.store(true, std::memory_order_relaxed);
         http.wakeup();
