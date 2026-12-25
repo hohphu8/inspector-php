@@ -136,7 +136,8 @@ Inspect offline `.itrace` files (v1-v7 compatible) or run CI/scripted diagnosis:
 | `GET /api/health` | Daemon health check and stored trace count |
 | `GET /api/storage` | Storage usage, retention policy, and auto-cleanup stats |
 | `POST /api/storage/cleanup` | Run retention cleanup, incremental vacuum, and WAL checkpoint |
-| `GET /api/traces?limit=50&uri=...&pinned=1&triggered=1&errors=1&redis=1` | List recent trace summaries (optional URI, pinned, triggered, error, and Redis filters) |
+| `GET /api/traces?limit=50&uri=...&pinned=1&triggered=1&errors=1&redis=1&trace_id=...` | List recent trace summaries (optional URI, pinned, triggered, error, Redis, and W3C trace ID filters) |
+| `GET /api/distributed/{trace_id}` | Cross-service W3C distributed trace waterfall and span linkage |
 | `GET /api/traces/{id}` | Full trace detail (symbols, nodes, hotspots, SQL, HTTP, Redis, errors) |
 | `POST /api/traces/{id}/pin` | Pin a trace so auto-cleanup and default Clear preserve it |
 | `DELETE /api/traces/{id}/pin` | Unpin a trace |
@@ -171,9 +172,14 @@ Starting with CK19, `inspectord` automatically cleans up unpinned traces using `
 | `inspector.trigger_memory_mb` | `0` | `SYSTEM \| PERDIR` | Tail-based peak memory threshold in MiB (`0` disables) |
 | `inspector.trigger_on_error` | `0` | `SYSTEM \| PERDIR` | Tail-based trigger on active PHP/SQL/HTTP/Redis errors |
 | `inspector.trigger_on_n_plus_one` | `0` | `SYSTEM \| PERDIR` | Tail-based trigger on detected SQL N+1 queries |
+| `inspector.trigger_on_traceparent` | `0` | `SYSTEM \| PERDIR` | Opt-in head trigger when incoming W3C `traceparent` has `sampled=1` |
 | `inspector.sample_rate` | `""` | `SYSTEM \| PERDIR` | Head sampling probability `0.0..1.0` (empty = auto) |
 | `inspector.include_uris` | `""` | `SYSTEM \| PERDIR` | Comma-separated URI path globs to include |
 | `inspector.exclude_uris` | `""` | `SYSTEM \| PERDIR` | Comma-separated URI path globs to skip |
+| `inspector.distributed_tracing` | `1` | `SYSTEM \| PERDIR` | Enable W3C `traceparent` parsing, ID generation, and `inspector_traceparent()` |
+| `inspector.service_name` | `""` | `SYSTEM \| PERDIR` | Logical service name attached to traces for distributed waterfall views |
+| `inspector.propagate_traceparent` | `0` | `SYSTEM \| PERDIR` | Opt-in automatic `traceparent` header injection on outbound cURL HTTP calls |
+| `inspector.propagate_hosts` | `""` | `SYSTEM \| PERDIR` | Comma-separated hostname globs allowed for automatic `traceparent` propagation |
 
 ## Makefile targets
 
@@ -197,13 +203,13 @@ make clean             # Remove build artifacts
 
 ## Layout
 
-- `core/`: Standalone C++20 runtime, trigger engine, call-tree/memory/SQL/HTTP/Redis/error analyzers, 24-rule diagnosis engine, diff engine, `.itrace` v7 codec (v1-v7 compatible), and Unix socket transport (no Zend dependency).
+- `core/`: Standalone C++20 runtime, W3C trace context & trigger engine, call-tree/memory/SQL/HTTP/Redis/error analyzers, 24-rule diagnosis engine, diff engine, `.itrace` v8 codec (v1-v8 compatible), and Unix socket transport (no Zend dependency).
 - `ext/`: Thin C Zend extension (`inspector.so`), `noexcept` `extern "C"` bridge (`ext/inspector_bridge.cpp`), and PHPT tests.
 - `daemon/`: C++20 `inspectord` epoll collector, decoupled SQLite WAL ingest worker, and embedded HTTP/SSE server.
 - `cli/`: C++20 `inspector-dump` CLI tool.
 - `ui/`: Zero-dependency HTML/CSS/JS DevTools frontend.
 - `benchmarks/`: Core microbenchmarks, PHP/FPM overhead suites, and Laravel/MySQLi verification harnesses.
-- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck23.md`).
+- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck24.md`).
 
 ## Documentation, contributing, and security
 
