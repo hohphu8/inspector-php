@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
+### Added
+
+- **CK22 (Request History & Performance Trends)**:
+  - SQLite v8 schema adding normalized `traces.endpoint` (`GET /api/posts/{id}`, `POST /api/orders/{uuid}/items`) and `ON DELETE CASCADE` domain summary tables (`trace_query_stats`, `trace_http_stats`, `trace_redis_stats`) populated inside `insert_traces_batch()`, with idempotent DDL and 128-row streaming transactional backfill (`PRAGMA user_version = 8`) and zero PHP request overhead.
+  - Snapshot-consistent `Storage::get_trends()` engine running inside a single `BEGIN DEFERRED` read transaction with a shared `LIMIT 50000` CTE so overview KPIs (`p50`/`p95`/`p99`/`avg`/`min`/`max`, error rate, N+1 requests, chronological `trend_p50_pct`), time-series buckets (`4..120`, capped to 1s minimum width for short windows), sortable endpoint rollups (exact error-rate sorting), and distinct-request top SQL/HTTP/Redis offenders always agree under concurrent WAL writes.
+  - Embedded `GET /api/trends` endpoint (`window`, `endpoint`, `sort`, `limit`, `buckets`, `truncated`, `scan_limit`) and normalized `endpoint` on `/api/traces` and SSE events.
+  - Zero-dependency Web UI `Performance Trends` dashboard (topbar toggle + shortcut `T`) with HiDPI `<canvas>` latency (`p50`/`p95`) + volume + error chart, hover tooltips with sub-minute second precision, endpoint drill-down and `Slowest`/`Latest`/`Diff` baseline hydration, Top Offenders (`SQL & N+1`, `HTTP Services`, `Redis Patterns`) with tab deep links, scope-safe error handling, and coalesced live SSE + Pause/Resume refresh (`docs/ck22.md`).
+- **CK21 (Redis Instrumentation - `phpredis` and `Predis`)**:
+  - `.itrace` v6 binary format (`RedisRecordHeader`, `TraceFlags::RedisTruncated`, full v1-v6 backward-compatible decode) keeping the 16-byte `Event` struct unchanged.
+  - Zero-config Zend Observer instrumentation for `Redis` / `RedisCluster` (`phpredis`) and `Predis\Client` / `Pipeline` / `Transaction` (even under `/vendor/`) using non-intrusive declared-property reads, privacy-safe key pattern normalization (`user:<id>`, `sess:<uuid>`, `tok:<hash>`), `AUTH`/`ACL`/`HELLO` redaction, cache hit/miss classification, pipeline batching, DB index tracking, and `inspector_redis_commands()`.
+  - Redis analyzer (`core/src/redis_analyzer.cpp`), 4 diagnosis rules (`redis.errors`, `redis.n_plus_one`, `redis.slow_command`, `redis.dangerous_command`), Compare Redis diff & Compare Insights, SQLite v7 summary columns + `?redis=1` filter, `inspector-dump --redis`, Chrome Trace `Redis` track, and Web UI `Redis` tab (shortcut `9`) + Timeline Redis track (`docs/ck21.md`).
+- **CK20 (Exception & PHP Error Instrumentation)**:
+  - `.itrace` v5 binary format (`ErrorRecordHeader`, `TraceFlags::ErrorsTruncated`, full v1-v5 backward-compatible decode) keeping the 16-byte `Event` struct unchanged.
+  - Zend `zend_throw_exception_hook` + `zend_error_cb` capture for caught/uncaught exceptions (with chained-exception, `finally`, rethrow, and PHP 8.4 `TypeError` accuracy), `E_ERROR`/`E_WARNING`/`E_DEPRECATED`/`E_NOTICE`, `@`-suppressed tracking, URL/query/credential message redaction, stack traces, and `inspector_errors()`.
+  - Error analyzer (`core/src/error_analyzer.cpp`), 3 diagnosis rules (`err.uncaught_exception`, `err.php_errors`, `err.repeated_caught_exception`), Compare Errors diff, SQLite v6 summary columns + `?errors=1` filter, `inspector-dump --errors`, Chrome Trace `Errors & Exceptions` track, and Web UI `Errors` tab (shortcut `8`) + Timeline error markers (`docs/ck20.md`).
+- **CK19 (Storage Retention & Auto Cleanup)**:
+  - Configurable retention policy on `inspectord` (`--max-traces 10000`, `--max-db-size 1G`, `--retention 24h`, `--cleanup-interval 30s`, `--cleanup-batch-size 200`, `--vacuum-pages 512`) with SQLite `auto_vacuum=INCREMENTAL`, safe WAL `SQLITE_BUSY` detection, byte-aware batched eviction, and background cleanup decoupled from the `epoll` loop.
+  - Trace pinning (`POST/DELETE /api/traces/{id}/pin`, SQLite v5 `pinned` column) protecting pinned traces from auto-cleanup and default `DELETE /api/traces` (`?include_pinned=1` clears all), plus `GET /api/storage`, `POST /api/storage/cleanup`, live SSE `event: storage`, and sidebar Storage usage widget (`docs/ck19.md`).
+
 ## [0.1.0] - 2026-12-24
 
 ### Added
@@ -68,5 +89,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - PHP 8.4 NTS extension (`inspector.so`) with `always_on`, `deep`, and `observer_only` modes.
   - `.itrace` codec, atomic file sink, `TraceAnalyzer` (`wall`, `active`, `suspended`, `observed_self`, `unobserved`), `inspector-dump` CLI, and overhead benchmarks.
 
-[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/hohphu8/inspectord/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hohphu8/inspectord/releases/tag/v0.1.0
