@@ -9,15 +9,15 @@
 
 Low-overhead, local-first PHP 8.4 runtime profiler, C++20 epoll/SQLite daemon, CLI analyzer, and zero-dependency DevTools Web UI.
 
-Built to stay enabled during daily local development without stalling PHP workers, while still giving full visibility into PHP execution, PDO/MySQLi SQL queries, sync/async outbound HTTP calls, opt-in per-span memory deltas, automated bottleneck diagnosis, and before/after request diffs.
+Built to stay enabled during daily local development without stalling PHP workers, while still giving full visibility into PHP execution, PDO/MySQLi SQL queries, Redis (`phpredis` + `Predis`) commands, sync/async outbound HTTP calls, opt-in per-span memory deltas, exceptions/PHP errors, automated bottleneck diagnosis, and before/after request diffs.
 
 ## Architecture
 
 ```text
 PHP CLI / PHP-FPM Worker (ext/modules/inspector.so)
-  |  Zend Observer hooks (userland calls, Fibers, PDO, MySQLi, cURL sync/async)
+  |  Zend Observer hooks (userland calls, Fibers, PDO, MySQLi, Redis, cURL, Errors)
   |  Pre-allocated 16B EventBuffer + optional int64 memory side buffer
-  |  Non-blocking fail-open AF_UNIX send (or .itrace v5 file dump)
+  |  Non-blocking fail-open AF_UNIX send (or .itrace v6 file dump)
   v
 inspectord (C++20 epoll collector + SQLite WAL + HTTP/SSE API)
   |  /api/traces, /api/traces/{id}, /api/traces/{id}/diagnosis, /api/compare, /api/events
@@ -29,11 +29,12 @@ DevTools Web UI (ui/, zero dependencies) + inspector-dump CLI
 
 - **Low-overhead selective tracing**: `always_on` skips internal functions and `/vendor/` files at Zend Observer registration time; switch to `deep` for full call-stack visibility. Fiber, generator, recursion, and exception-unwind aware.
 - **Zero-config SQL profiling (PDO + MySQLi)**: hooks PDO and MySQLi OOP/procedural APIs, resolves application call sites skipping `/vendor/`, fingerprints SQL, and flags duplicate, slow, failing, and N+1 queries.
+- **Zero-config Redis profiling (`phpredis` + `Predis`)**: hooks `Redis`/`RedisCluster` and `Predis\Client`/`Pipeline` (even under `/vendor/`) with privacy-safe key pattern normalization, `AUTH`/`ACL`/`HELLO` redaction, cache hit/miss rate, pipeline batching, and repeated/blocking command detection.
 - **Sync and async outbound HTTP (`curl_exec`, `curl_multi_*`)**: traces Guzzle `CurlHandler` / `CurlMultiHandler` and Laravel `Http::pool()` with privacy-first URL sanitization, `DNS / TCP / TLS / TTFB / Download` phase timings, merged union wall time, and peak concurrency.
 - **Opt-in memory delta profiling**: enable `inspector.memory_enabled=1` to record aligned `int64_t` Zend memory snapshots (introduced in `.itrace` v4) for Fiber-aware net/self memory hotspots and Memory Growth / Memory Released Flame Graphs.
-- **Automated bottleneck analysis and Compare Insights**: deterministic 20-rule C++20 diagnosis engine across PHP, Database, Network, Memory, Errors, and truncation, plus line-shift-resilient before/after request comparison (`fixed`, `new`, `regressed`, `improved`, `incomplete`).
+- **Automated bottleneck analysis and Compare Insights**: deterministic 24-rule C++20 diagnosis engine across PHP, Database, Network, Redis, Memory, Errors, and truncation, plus line-shift-resilient before/after request comparison (`fixed`, `new`, `regressed`, `improved`, `incomplete`).
 - **Fail-open multi-worker PHP-FPM support**: fork-safe PID tracking, bounded non-blocking Unix domain socket writes so a stopped or stalled daemon never hangs PHP workers, and decoupled batched SQLite ingest.
-- **Zero-dependency DevTools Web UI**: realtime SSE stream, Perfetto-style Timeline/Flame Graph (SQL and parallel HTTP tracks, minimap, wheel zoom, range measurement, search, Perfetto JSON export), Database, Hotspots, virtualized Call Tree, Compare, Network Waterfall, and Insights with deep linking.
+- **Zero-dependency DevTools Web UI**: realtime SSE stream, Perfetto-style Timeline/Flame Graph (SQL, HTTP, Redis, and Error tracks, minimap, wheel zoom, range measurement, search, Perfetto JSON export), Database, Hotspots, virtualized Call Tree, Compare, Network Waterfall, Insights, Errors, and Redis tabs with deep linking.
 
 ## Quick start
 
@@ -93,24 +94,25 @@ inspector.socket=/tmp/php-inspector.sock
 inspector.memory_enabled=1
 ```
 
-Open `http://127.0.0.1:9090` to explore all 8 DevTools tabs (keyboard shortcuts `1`-`8`, `?` for full shortcut list):
+Open `http://127.0.0.1:9090` to explore all 9 DevTools tabs (keyboard shortcuts `1`-`9`, `?` for full shortcut list):
 
-1. `Timeline / Flame Graph` (`1`): chronological Timeline, Left-Heavy Time / Memory Growth / Memory Released Flame Graphs, SQL, HTTP, and Error tracks, Perfetto JSON export.
+1. `Timeline / Flame Graph` (`1`): chronological Timeline, Left-Heavy Time / Memory Growth / Memory Released Flame Graphs, SQL, HTTP, Redis, and Error tracks, Perfetto JSON export.
 2. `Database` (`2`): PDO/MySQLi query timeline, N+1 and error alerts, SQL copy.
 3. `Hotspots` (`3`): sortable time and memory breakdown per function.
 4. `Call Tree` (`4`): virtualized expandable call hierarchy.
-5. `Compare` (`5`): pin a baseline to diff duration, memory, SQL, HTTP, errors, functions, and Insights.
+5. `Compare` (`5`): pin a baseline to diff duration, memory, SQL, HTTP, Redis, errors, functions, and Insights.
 6. `Network` (`6`): outbound HTTP waterfall, phase breakdown, host/endpoint groups, peak concurrency.
-7. `Insights` (`7`): ranked bottleneck diagnostics (20 rules), wall-clock breakdown, and one-click deep links into other tabs.
+7. `Insights` (`7`): ranked bottleneck diagnostics (24 rules), wall-clock breakdown, and one-click deep links into other tabs.
 8. `Errors` (`8`): caught/uncaught exceptions, PHP warnings/deprecations, `@`-suppressed visibility, stack traces, and Timeline jump.
+9. `Redis` (`9`): `phpredis` and `Predis` command timeline, normalized key groups, cache hit/miss rate, pipeline batches, and repeated/blocking alerts.
 
 ## CLI (`inspector-dump`)
 
-Inspect offline `.itrace` files (v1-v5 compatible) or run CI/scripted diagnosis:
+Inspect offline `.itrace` files (v1-v6 compatible) or run CI/scripted diagnosis:
 
 ```bash
-# Summary, hotspots, SQL queries, HTTP calls, errors, and automated insights
-./build/cli/inspector-dump request.itrace --summary --hotspots --queries --http --errors --insights
+# Summary, hotspots, SQL queries, HTTP calls, Redis commands, errors, and insights
+./build/cli/inspector-dump request.itrace --summary --hotspots --queries --http --redis --errors --insights
 
 # Machine-readable diagnosis JSON (matches GET /api/traces/{id}/diagnosis)
 ./build/cli/inspector-dump request.itrace --insights --json
@@ -118,10 +120,10 @@ Inspect offline `.itrace` files (v1-v5 compatible) or run CI/scripted diagnosis:
 # Memory-sorted hotspots and call tree
 ./build/cli/inspector-dump request.itrace --hotspots --sort-mem --tree
 
-# Before/after request diff (functions, SQL, HTTP, errors, and Compare Insights)
+# Before/after request diff (functions, SQL, HTTP, Redis, errors, and Compare Insights)
 ./build/cli/inspector-dump before.itrace --compare after.itrace
 
-# Export Chrome Trace / Perfetto JSON (PHP + SQL + HTTP + Errors tracks)
+# Export Chrome Trace / Perfetto JSON (PHP + SQL + HTTP + Redis + Errors tracks)
 ./build/cli/inspector-dump request.itrace --chrome-trace trace.json
 ```
 
@@ -132,13 +134,13 @@ Inspect offline `.itrace` files (v1-v5 compatible) or run CI/scripted diagnosis:
 | `GET /api/health` | Daemon health check and stored trace count |
 | `GET /api/storage` | Storage usage, retention policy, and auto-cleanup stats |
 | `POST /api/storage/cleanup` | Run retention cleanup, incremental vacuum, and WAL checkpoint |
-| `GET /api/traces?limit=50&uri=...&pinned=1&errors=1` | List recent trace summaries (optional URI, pinned, and error filters) |
-| `GET /api/traces/{id}` | Full trace detail (symbols, nodes, hotspots, SQL, HTTP, errors) |
+| `GET /api/traces?limit=50&uri=...&pinned=1&errors=1&redis=1` | List recent trace summaries (optional URI, pinned, error, and Redis filters) |
+| `GET /api/traces/{id}` | Full trace detail (symbols, nodes, hotspots, SQL, HTTP, Redis, errors) |
 | `POST /api/traces/{id}/pin` | Pin a trace so auto-cleanup and default Clear preserve it |
 | `DELETE /api/traces/{id}/pin` | Unpin a trace |
-| `GET /api/traces/{id}/diagnosis` | On-demand 20-rule bottleneck diagnosis JSON |
+| `GET /api/traces/{id}/diagnosis` | On-demand 24-rule bottleneck diagnosis JSON |
 | `GET /api/traces/{id}/chrome-trace` | Perfetto / Chrome Trace JSON export |
-| `GET /api/compare?base=A&target=B` | Structured diff of functions, SQL, HTTP, errors, and Insights |
+| `GET /api/compare?base=A&target=B` | Structured diff of functions, SQL, HTTP, Redis, errors, and Insights |
 | `GET /api/events` | Server-Sent Events stream for live trace and storage updates |
 | `DELETE /api/traces[?include_pinned=1]` | Clear unpinned traces by default (pass `?include_pinned=1` to delete pinned traces too) |
 
@@ -180,13 +182,13 @@ make clean             # Remove build artifacts
 
 ## Layout
 
-- `core/`: Standalone C++20 runtime, call-tree/memory/SQL/HTTP/error analyzers, 20-rule diagnosis engine, diff engine, `.itrace` v5 codec (v1-v5 compatible), and Unix socket transport (no Zend dependency).
+- `core/`: Standalone C++20 runtime, call-tree/memory/SQL/HTTP/Redis/error analyzers, 24-rule diagnosis engine, diff engine, `.itrace` v6 codec (v1-v6 compatible), and Unix socket transport (no Zend dependency).
 - `ext/`: Thin C Zend extension (`inspector.so`), `noexcept` `extern "C"` bridge (`ext/inspector_bridge.cpp`), and PHPT tests.
 - `daemon/`: C++20 `inspectord` epoll collector, decoupled SQLite WAL ingest worker, and embedded HTTP/SSE server.
 - `cli/`: C++20 `inspector-dump` CLI tool.
 - `ui/`: Zero-dependency HTML/CSS/JS DevTools frontend.
 - `benchmarks/`: Core microbenchmarks, PHP/FPM overhead suites, and Laravel/MySQLi verification harnesses.
-- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck20.md`).
+- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck21.md`).
 
 ## Documentation, contributing, and security
 

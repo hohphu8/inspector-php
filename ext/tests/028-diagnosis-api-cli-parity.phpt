@@ -237,7 +237,7 @@ try {
     echo 'rich_rules=' . (in_array('db.n_plus_one', $rules, true) &&
         in_array('db.sql_error', $rules, true) &&
         in_array('mem.hotspot', $rules, true) ? 'yes' : 'no') . "\n";
-    echo 'rich_text=' . (str_contains($cliRichTxt, 'Trace v5') &&
+    echo 'rich_text=' . (str_contains($cliRichTxt, 'Trace v6') &&
         str_contains($cliRichTxt, 'Insights:') &&
         str_contains($cliRichTxt, 'db.n_plus_one') &&
         str_contains($cliRichTxt, 'db.sql_error') &&

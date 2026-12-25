@@ -712,7 +712,7 @@ void test_trace_v2_queries_and_v1_compat() {
     // Verify backward compatibility with .itrace v2 payloads (version=2, queries, no http/error sections).
     std::vector<uint8_t> v2_bytes = bytes;
     CHECK(v2_bytes.size() >= 8);
-    v2_bytes.resize(v2_bytes.size() - 8);  // drop v3 http_count=0 and v5 error_count=0
+    v2_bytes.resize(v2_bytes.size() - 12);  // drop v3 http_count=0, v5 error_count=0, v6 redis_count=0
     v2_bytes[8] = 2;
     v2_bytes[9] = 0;
     inspector::TraceData v2_decoded;
@@ -725,7 +725,7 @@ void test_trace_v2_queries_and_v1_compat() {
     std::vector<uint8_t> v1_bytes;
     CHECK(inspector::serialize_trace(
         hdr, "GET", "/legacy", rt.symbols(), rt.buffer().view(), v1_bytes));
-    v1_bytes.resize(v1_bytes.size() - 8);  // drop v3 http_count=0 and v5 error_count=0
+    v1_bytes.resize(v1_bytes.size() - 12);  // drop v3 http_count=0, v5 error_count=0, v6 redis_count=0
     v1_bytes[8] = 1;                       // version = 1 (little-endian uint16)
     v1_bytes[9] = 0;
     inspector::TraceData v1_decoded;
@@ -1982,7 +1982,7 @@ void test_trace_v4_memory_codec_and_compat() {
         // 5. Backward-compatible v3 decode: patch version=3 (and set bit 4 to verify v3 ignores it).
         auto bytes_v3 = bytes_nomem;
         CHECK(bytes_v3.size() >= 4);
-        bytes_v3.resize(bytes_v3.size() - 4);  // drop v5 trailing uint32_t error_count=0
+        bytes_v3.resize(bytes_v3.size() - 8);  // drop v5 error_count=0 and v6 redis_count=0
         inspector::TraceHeader h3{};
         std::memcpy(&h3, bytes_v3.data(), sizeof(h3));
         h3.version = inspector::kTraceFormatVersionV3;
@@ -2472,7 +2472,7 @@ void test_diagnosis_engine_ck18_1() {
 
     // 1. Rule registry integrity
     const auto& rules = registered_diagnosis_rules();
-    CHECK(rules.size() == 20);
+    CHECK(rules.size() == 24);
     for (size_t i = 0; i < rules.size(); ++i) {
         CHECK(!rules[i].rule_id.empty());
         CHECK(!rules[i].name.empty());
@@ -4133,6 +4133,244 @@ void test_error_v5_codec_analyzer_diagnosis_and_compare() {
     }
 }
 
+void test_redis_v6_codec_analyzer_diagnosis_and_compare() {
+    using namespace inspector;
+
+    // 1. Privacy-safe key normalization & command classification.
+    CHECK(normalize_redis_command("get") == "GET");
+    CHECK(normalize_redis_command("  hGetAll ") == "HGETALL");
+    CHECK(normalize_redis_key("user:12345:profile") == "user:<id>:profile");
+    CHECK(normalize_redis_key("session:550e8400-e29b-41d4-a716-446655440000:cart") ==
+          "session:<uuid>:cart");
+    CHECK(normalize_redis_key("email:alice@example.com:prefs") == "email:<email>:prefs");
+    CHECK(normalize_redis_key("rate:192.168.1.42:minute") == "rate:<ip>:minute");
+    CHECK(normalize_redis_key("rate:2001:db8:abcd::beef") == "rate:<ip>");
+    CHECK(normalize_redis_key("rate:[2001:db8:abcd::beef]") == "rate:<ip>");
+    CHECK(normalize_redis_key("rate:2001:db8:abcd::beef:minute") == "rate:<ip>:minute");
+    CHECK(normalize_redis_key("rate:::1") == "rate:<ip>");
+    CHECK(normalize_redis_key("app:cafe:123") == "app:cafe:<id>");
+    CHECK(normalize_redis_key("hash:0123456789abcdef0123456789abcdef") == "hash:<hex>");
+    CHECK(normalize_redis_key("tok:eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.abc") ==
+          "tok:<token>");
+    CHECK(is_redis_auth_command("AUTH"));
+    CHECK(is_redis_auth_command("ACL"));
+    CHECK(is_redis_auth_command("HELLO"));
+    CHECK(!is_redis_auth_command("GET"));
+    CHECK(sanitize_redis_host("redis://user:pass@127.0.0.1:6379/2?timeout=1") == "127.0.0.1:6379");
+    CHECK(sanitize_redis_host("tls://cache.internal:6380") == "cache.internal:6380");
+    CHECK(sanitize_redis_host("/var/run/redis/redis.sock") == "/var/run/redis/redis.sock");
+    CHECK(is_redis_dangerous_command("KEYS"));
+    CHECK(is_redis_dangerous_command("FLUSHALL"));
+    CHECK(is_redis_dangerous_command("BGSAVE"));
+    CHECK(is_redis_dangerous_command("BGREWRITEAOF"));
+    CHECK(is_redis_dangerous_command("MIGRATE"));
+    CHECK(!is_redis_dangerous_command("GET"));
+    CHECK(is_redis_lookup_command("GET"));
+    CHECK(is_redis_lookup_command("HGET"));
+    CHECK(!is_redis_lookup_command("SET"));
+    CHECK((classify_redis_command_flags("GET") & static_cast<uint8_t>(RedisFlags::Read)) != 0);
+    CHECK((classify_redis_command_flags("SET") & static_cast<uint8_t>(RedisFlags::Write)) != 0);
+
+    // 2. Runtime capture -> .itrace v6 encode/decode roundtrip.
+    Runtime rt;
+    CHECK(rt.init(256));
+    rt.on_request_begin(true, Mode::AlwaysOn);
+    const uint32_t fn_id =
+        rt.intern_symbol(0xB001, "CacheService", "load", "/app/CacheService.php", 10, 0);
+    rt.on_func_begin(0xF100, fn_id, 0);
+
+    // 5 repeated GETs (1 hit, 4 misses = 20% hit rate) -> triggers redis.n_plus_one AND redis.low_hit_rate.
+    for (int i = 0; i < 5; ++i) {
+        const uintptr_t frame = 0xD000 + static_cast<uintptr_t>(i);
+        rt.on_redis_begin(frame,
+                          RedisClient::PhpRedis,
+                          "GET",
+                          "user:" + std::to_string(100 + i) + ":profile",
+                          1,
+                          1,
+                          0,
+                          "127.0.0.1:6379",
+                          "/app/CacheService.php",
+                          22,
+                          "CacheService::load");
+        const uint8_t hit_flag = static_cast<uint8_t>(i == 0 ? RedisFlags::Hit : RedisFlags::Miss);
+        CHECK(rt.on_redis_end(frame, hit_flag) == i);
+    }
+    // 1 AUTH command (must redact key) + 1 failing command + 1 blocking KEYS command.
+    {
+        rt.on_redis_begin(0xD100,
+                          RedisClient::Predis,
+                          "AUTH",
+                          "my-super-secret-password",
+                          1,
+                          1,
+                          0,
+                          "127.0.0.1:6379",
+                          "/app/CacheService.php",
+                          12,
+                          "CacheService::connect");
+        CHECK(rt.on_redis_end(0xD100, 0) == 5);
+
+        rt.on_redis_begin(0xD101,
+                          RedisClient::PhpRedis,
+                          "SET",
+                          "session:999",
+                          1,
+                          1,
+                          0,
+                          "127.0.0.1:6379",
+                          "/app/CacheService.php",
+                          30,
+                          "CacheService::save");
+        CHECK(rt.on_redis_end(0xD101, static_cast<uint8_t>(RedisFlags::Error)) == 6);
+
+        rt.on_redis_begin(0xD102,
+                          RedisClient::Predis,
+                          "KEYS",
+                          "user:*",
+                          1,
+                          1,
+                          0,
+                          "127.0.0.1:6379",
+                          "/app/CacheService.php",
+                          40,
+                          "CacheService::scan");
+        CHECK(rt.on_redis_end(0xD102, 0) == 7);
+    }
+    rt.on_func_end(0xF100, 0);
+    rt.on_request_end();
+
+    const RuntimeStats st = rt.stats();
+    CHECK(st.redis_count == 8);
+    CHECK(st.dropped_redis == 0);
+
+    TraceHeader hdr{};
+    hdr.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+    hdr.pid = 7301;
+    hdr.duration_ns = 120'000'000ULL;
+    std::vector<uint8_t> encoded;
+    CHECK(serialize_trace(hdr,
+                          "GET",
+                          "/redis-demo",
+                          rt.symbols(),
+                          rt.buffer().view(),
+                          encoded,
+                          {},
+                          {},
+                          {},
+                          {},
+                          rt.redis_commands()));
+    // Verify secret password never appears anywhere in raw .itrace bytes.
+    const std::string raw_str(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+    CHECK(raw_str.find("my-super-secret-password") == std::string::npos);
+
+    TraceData decoded;
+    CHECK(deserialize_trace(encoded, decoded));
+    CHECK(decoded.header.version == kTraceFormatVersion);
+    CHECK(decoded.redis_commands.size() == 8);
+    CHECK(decoded.redis_commands[0].key_pattern == "user:<id>:profile");
+    CHECK(decoded.redis_commands[5].command == "AUTH");
+    CHECK(decoded.redis_commands[5].key_pattern == "<redacted>");
+
+    // Make durations deterministic so slow/N+1 rules fire reliably.
+    decoded.header.duration_ns = 120'000'000ULL;
+    for (int i = 0; i < 5; ++i) {
+        decoded.redis_commands[static_cast<size_t>(i)].start_ns = static_cast<uint64_t>(i) * 4'000'000ULL;
+        decoded.redis_commands[static_cast<size_t>(i)].duration_ns = 3'000'000ULL;
+    }
+    decoded.redis_commands[6].duration_ns = 2'000'000ULL;
+    decoded.redis_commands[7].duration_ns = 45'000'000ULL;
+
+    // 3. Analyzer + Diagnosis (all 4 Redis rules).
+    const AnalysisResult an = analyze_trace(decoded);
+    CHECK(!an.redis_truncated);
+    CHECK(an.redis_analysis.total_commands == 8);
+    CHECK(an.redis_analysis.error_count == 1);
+    CHECK(an.redis_analysis.hit_count == 1);
+    CHECK(an.redis_analysis.miss_count == 4);
+    CHECK(an.redis_analysis.repeated_groups == 1);
+    CHECK(an.redis_analysis.slow_commands >= 1);
+    CHECK(an.redis_analysis.hit_rate_pct > 19.0 && an.redis_analysis.hit_rate_pct < 21.0);
+
+    const DiagnosisResult dg = diagnose_trace(decoded, an);
+    bool saw_err = false, saw_n1 = false, saw_slow = false, saw_low_hit = false;
+    for (const auto& d : dg.diagnostics) {
+        if (d.rule_id == "redis.errors") saw_err = !d.related_redis.empty();
+        if (d.rule_id == "redis.n_plus_one") saw_n1 = (d.related_redis.size() == 5);
+        if (d.rule_id == "redis.slow_command") saw_slow = !d.related_redis.empty();
+        if (d.rule_id == "redis.low_hit_rate") saw_low_hit = !d.related_redis.empty();
+    }
+    CHECK(saw_err);
+    CHECK(saw_n1);
+    CHECK(saw_slow);
+    CHECK(saw_low_hit);
+
+    // 4. Compare (v6 vs optimized v6, plus pre-v6 v5 compatibility).
+    TraceData target;
+    target.header.version = kTraceFormatVersion;
+    target.header.duration_ns = 20'000'000ULL;
+    {
+        RedisRecord mget;
+        mget.client = RedisClient::PhpRedis;
+        mget.command = "MGET";
+        mget.key_pattern = "user:<id>:profile";
+        mget.host = "127.0.0.1:6379";
+        mget.origin_file = "/app/CacheService.php";
+        mget.origin_line = 25;
+        mget.origin_func = "CacheService::load";
+        mget.key_count = 5;
+        mget.batch_size = 1;
+        mget.start_ns = 1'000'000ULL;
+        mget.duration_ns = 1'500'000ULL;
+        mget.flags = static_cast<uint8_t>(RedisFlags::Read) | static_cast<uint8_t>(RedisFlags::Hit);
+        target.redis_commands.push_back(mget);
+    }
+    const AnalysisResult an_target = analyze_trace(target);
+    const CompareResult cmp = compare_traces(decoded, an, target, an_target);
+    CHECK(cmp.redis_comparable);
+    CHECK(cmp.base_has_redis_capture && cmp.target_has_redis_capture);
+    CHECK(cmp.delta_total_redis == -7);
+    CHECK(cmp.delta_redis_errors == -1);
+    CHECK(cmp.fixed_repeated_redis == 1);
+    CHECK(cmp.new_repeated_redis == 0);
+
+    // Pre-v6 (v5) trace vs v6 trace must mark redis_comparable = false and rows Incomplete.
+    TraceData tr_v5;
+    tr_v5.header.version = kTraceFormatVersionV5;
+    tr_v5.header.duration_ns = 20'000'000ULL;
+    const CompareResult cmp_v5 = compare_traces(tr_v5, analyze_trace(tr_v5), decoded, an);
+    CHECK(!cmp_v5.base_has_redis_capture);
+    CHECK(cmp_v5.target_has_redis_capture);
+    CHECK(!cmp_v5.redis_comparable);
+    CHECK(cmp_v5.incomplete_redis == cmp_v5.redis_commands.size());
+
+    // Downgrade encoded v6 bytes -> v5 bytes (strip trailing 4B redis_count=0 on clean trace).
+    {
+        Runtime rt_clean;
+        CHECK(rt_clean.init(64));
+        rt_clean.on_request_begin(true, Mode::AlwaysOn);
+        rt_clean.on_request_end();
+        TraceHeader hc{};
+        hc.mode = static_cast<uint8_t>(Mode::AlwaysOn);
+        std::vector<uint8_t> v5_bytes;
+        CHECK(serialize_trace(hc, "GET", "/clean", rt_clean.symbols(), rt_clean.buffer().view(),
+                              v5_bytes));
+        CHECK(v5_bytes.size() >= sizeof(TraceHeader) + 4);
+        v5_bytes.resize(v5_bytes.size() - 4);
+        TraceHeader h5{};
+        std::memcpy(&h5, v5_bytes.data(), sizeof(h5));
+        h5.version = kTraceFormatVersionV5;
+        std::memcpy(v5_bytes.data(), &h5, sizeof(h5));
+        TraceData dec_v5;
+        CHECK(deserialize_trace(v5_bytes, dec_v5));
+        CHECK(dec_v5.header.version == kTraceFormatVersionV5);
+        CHECK(dec_v5.redis_commands.empty());
+        rt_clean.shutdown();
+    }
+
+    rt.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -4159,6 +4397,7 @@ int main() {
     test_diagnosis_json_serialization();
     test_compare_insights_ck18_4();
     test_error_v5_codec_analyzer_diagnosis_and_compare();
+    test_redis_v6_codec_analyzer_diagnosis_and_compare();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

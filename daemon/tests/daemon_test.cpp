@@ -1168,8 +1168,8 @@ void test_memory_v4_api_chrome_trace_and_compare() {
     int64_t id_v3_bit4 = 0;
     std::vector<uint8_t> raw_v3_bit4 = raw_nomem;
     {
-        CHECK(raw_v3_bit4.size() >= 4);
-        raw_v3_bit4.resize(raw_v3_bit4.size() - 4);  // drop v5 trailing uint32_t error_count=0
+        CHECK(raw_v3_bit4.size() >= 8);
+        raw_v3_bit4.resize(raw_v3_bit4.size() - 8);  // drop v5 error_count=0 and v6 redis_count=0
         inspector::TraceHeader h3{};
         std::memcpy(&h3, raw_v3_bit4.data(), sizeof(h3));
         h3.version = inspector::kTraceFormatVersionV3;
@@ -2016,7 +2016,7 @@ void test_retention_pin_vacuum_and_migration() {
         sqlite3_stmt* vs = nullptr;
         CHECK(sqlite3_prepare_v2(chk, "PRAGMA user_version;", -1, &vs, nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(vs) == SQLITE_ROW);
-        CHECK(sqlite3_column_int(vs, 0) == 6);
+        CHECK(sqlite3_column_int(vs, 0) == 7);
         sqlite3_finalize(vs);
         sqlite3_close(chk);
     }
@@ -2360,6 +2360,133 @@ void test_errors_v5_api_chrome_trace_and_compare() {
     remove_db_files(db_path);
 }
 
+void test_redis_v6_api_chrome_trace_and_compare() {
+    const std::string db_path =
+        "/tmp/inspectord_ck21_redis_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    inspectord::Storage writer;
+    CHECK(writer.open(db_path));
+
+    auto make_trace = [&](const char* uri, bool with_redis) {
+        inspector::Runtime rt;
+        CHECK(rt.init(256));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t fn = rt.intern_symbol(0x920, "App", "cache", "/app/App.php", 10, 0);
+        rt.on_func_begin(0xE2, fn, 0);
+        if (with_redis) {
+            for (int i = 0; i < 4; ++i) {
+                const uintptr_t frame = 0xE100 + static_cast<uintptr_t>(i);
+                rt.on_redis_begin(frame,
+                                  inspector::RedisClient::Predis,
+                                  "GET",
+                                  "item:" + std::to_string(i),
+                                  1,
+                                  1,
+                                  0,
+                                  "127.0.0.1:6379",
+                                  "/app/App.php",
+                                  15,
+                                  "App::cache");
+                rt.on_redis_end(frame, static_cast<uint8_t>(i == 0 ? inspector::RedisFlags::Hit
+                                                                   : inspector::RedisFlags::Miss));
+            }
+            rt.on_redis_begin(0xE110,
+                              inspector::RedisClient::PhpRedis,
+                              "SET",
+                              "item:99",
+                              1,
+                              1,
+                              0,
+                              "127.0.0.1:6379",
+                              "/app/App.php",
+                              20,
+                              "App::cache");
+            rt.on_redis_end(0xE110, static_cast<uint8_t>(inspector::RedisFlags::Error));
+        }
+        rt.on_func_end(0xE2, 0);
+        rt.on_request_end();
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.pid = 7202;
+        hdr.duration_ns = 15'000'000ULL;
+        std::vector<uint8_t> bytes;
+        CHECK(inspector::serialize_trace(hdr,
+                                         "GET",
+                                         uri,
+                                         rt.symbols(),
+                                         rt.buffer().view(),
+                                         bytes,
+                                         {},
+                                         {},
+                                         {},
+                                         {},
+                                         rt.redis_commands()));
+        rt.shutdown();
+        return bytes;
+    };
+
+    const auto raw_redis = make_trace("/with-redis", true);
+    const auto raw_clean = make_trace("/no-redis", false);
+    inspector::TraceData tr1, tr2;
+    CHECK(inspector::deserialize_trace(raw_redis, tr1));
+    CHECK(inspector::deserialize_trace(raw_clean, tr2));
+    CHECK(writer.insert_trace(tr1, inspector::analyze_trace(tr1), raw_redis) == 1);
+    CHECK(writer.insert_trace(tr2, inspector::analyze_trace(tr2), raw_clean) == 2);
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    const std::string list_redis = http_request_local(
+        port, "GET /api/traces?redis=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(list_redis.find("200 OK") != std::string::npos);
+    CHECK(list_redis.find("/with-redis") != std::string::npos);
+    CHECK(list_redis.find("/no-redis") == std::string::npos);
+    CHECK(list_redis.find("\"redis_count\":5") != std::string::npos);
+    CHECK(list_redis.find("\"redis_errors\":1") != std::string::npos);
+
+    const std::string detail = http_request_local(
+        port, "GET /api/traces/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(detail.find("200 OK") != std::string::npos);
+    CHECK(detail.find("\"has_redis_capture\":true") != std::string::npos);
+    CHECK(detail.find("\"total_redis_commands\":5") != std::string::npos);
+    CHECK(detail.find("\"redis_hits\":1") != std::string::npos);
+    CHECK(detail.find("\"redis_misses\":3") != std::string::npos);
+    CHECK(detail.find("\"key_pattern\":\"item:<id>\"") != std::string::npos);
+    CHECK(detail.find("\"redis_groups\":[") != std::string::npos);
+
+    const std::string diag = http_request_local(
+        port, "GET /api/traces/1/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(diag.find("200 OK") != std::string::npos);
+    CHECK(diag.find("\"rule_id\":\"redis.errors\"") != std::string::npos);
+    CHECK(diag.find("\"rule_id\":\"redis.n_plus_one\"") != std::string::npos);
+    CHECK(diag.find("\"related_redis\":[") != std::string::npos);
+
+    const std::string chrome = http_request_local(
+        port, "GET /api/traces/1/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(chrome.find("\"name\":\"Redis\"") != std::string::npos);
+    CHECK(chrome.find("\"cat\":\"redis\"") != std::string::npos);
+
+    const std::string cmp = http_request_local(
+        port, "GET /api/compare?base=1&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp.find("200 OK") != std::string::npos);
+    CHECK(cmp.find("\"redis_comparable\":true") != std::string::npos);
+    CHECK(cmp.find("\"total_redis\":-5") != std::string::npos);
+    CHECK(cmp.find("\"redis_errors\":-1") != std::string::npos);
+    CHECK(cmp.find("\"fixed_repeated_redis\":1") != std::string::npos);
+    CHECK(cmp.find("\"redis\":[") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    writer.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -2380,6 +2507,7 @@ int main() {
     test_retention_pin_vacuum_and_migration();
     test_concurrent_ingest_cleanup_compare_and_sse();
     test_errors_v5_api_chrome_trace_and_compare();
+    test_redis_v6_api_chrome_trace_and_compare();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }
