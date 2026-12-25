@@ -40,6 +40,9 @@ struct StoredTraceSummary {
     uint32_t http_repeated_count = 0;
     uint32_t error_count = 0;
     uint32_t uncaught_count = 0;
+    uint32_t redis_count = 0;
+    uint64_t redis_time_ns = 0;
+    uint32_t redis_errors = 0;
     std::string top_symbol;
     uint64_t top_self_ns = 0;
     bool pinned = false;
@@ -128,7 +131,8 @@ public:
                                                             std::string_view uri_filter = {},
                                                             int64_t after_id = 0,
                                                             bool pinned_only = false,
-                                                            bool errors_only = false) const;
+                                                            bool errors_only = false,
+                                                            bool redis_only = false) const;
     [[nodiscard]] bool get_trace_summary(int64_t trace_id, StoredTraceSummary& out) const;
     [[nodiscard]] std::vector<StoredFunctionRow> list_functions(int64_t trace_id) const;
     [[nodiscard]] bool get_trace_blob(int64_t trace_id, std::vector<uint8_t>& out) const;

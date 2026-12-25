@@ -118,6 +118,12 @@ std::string summary_to_json(const StoredTraceSummary& t) {
     out.append(std::to_string(t.error_count));
     out.append(",\"uncaught_count\":");
     out.append(std::to_string(t.uncaught_count));
+    out.append(",\"redis_count\":");
+    out.append(std::to_string(t.redis_count));
+    out.append(",\"redis_time_ns\":");
+    out.append(std::to_string(t.redis_time_ns));
+    out.append(",\"redis_errors\":");
+    out.append(std::to_string(t.redis_errors));
     out.append(",\"top_symbol\":");
     append_json_string(out, t.top_symbol);
     out.append(",\"top_self_ns\":");
@@ -353,13 +359,15 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
     out.append(",\"analysis\":{");
     {
         const bool has_err_cap =
+            (trace.header.version == 0 || trace.header.version >= inspector::kTraceFormatVersionV5);
+        const bool has_redis_cap =
             (trace.header.version == 0 || trace.header.version >= inspector::kTraceFormatVersion);
-        char buf[1536];
+        char buf[2048];
         std::snprintf(buf,
                       sizeof(buf),
-                      "\"trace_version\":%u,\"has_error_capture\":%s,"
+                      "\"trace_version\":%u,\"has_error_capture\":%s,\"has_redis_capture\":%s,"
                       "\"balanced\":%s,\"incomplete\":%s,\"queries_truncated\":%s"
-                      ",\"http_truncated\":%s,\"errors_truncated\":%s"
+                      ",\"http_truncated\":%s,\"errors_truncated\":%s,\"redis_truncated\":%s"
                       ",\"has_memory\":%s,\"has_total_net_memory\":%s"
                       ",\"unclosed_frames\":%" PRIu32 ",\"mismatched_ends\":%" PRIu32
                       ",\"fiber_switches\":%" PRIu32 ",\"total_calls\":%" PRIu64
@@ -377,14 +385,21 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       ",\"php_error_count\":%" PRIu64 ",\"fatal_error_count\":%" PRIu64
                       ",\"warning_count\":%" PRIu64 ",\"deprecation_count\":%" PRIu64
                       ",\"notice_count\":%" PRIu64 ",\"suppressed_error_count\":%" PRIu64
-                      ",\"repeated_error_groups\":%" PRIu32,
+                      ",\"repeated_error_groups\":%" PRIu32
+                      ",\"total_redis_commands\":%" PRIu64 ",\"total_redis_ns\":%" PRIu64
+                      ",\"redis_errors\":%" PRIu64 ",\"redis_hits\":%" PRIu64
+                      ",\"redis_misses\":%" PRIu64 ",\"redis_reads\":%" PRIu64
+                      ",\"redis_writes\":%" PRIu64 ",\"redis_pipelines\":%" PRIu64
+                      ",\"repeated_redis_groups\":%" PRIu32 ",\"slow_redis_commands\":%" PRIu32,
                       static_cast<unsigned>(trace.header.version),
                       has_err_cap ? "true" : "false",
+                      has_redis_cap ? "true" : "false",
                       analysis.balanced ? "true" : "false",
                       analysis.incomplete ? "true" : "false",
                       analysis.queries_truncated ? "true" : "false",
                       analysis.http_truncated ? "true" : "false",
                       analysis.errors_truncated ? "true" : "false",
+                      analysis.redis_truncated ? "true" : "false",
                       analysis.has_memory ? "true" : "false",
                       analysis.has_total_net_memory ? "true" : "false",
                       analysis.unclosed_frames,
@@ -416,8 +431,24 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       analysis.error_analysis.deprecation_count,
                       analysis.error_analysis.notice_count,
                       analysis.error_analysis.suppressed_count,
-                      analysis.error_analysis.repeated_groups);
+                      analysis.error_analysis.repeated_groups,
+                      analysis.redis_analysis.total_commands,
+                      analysis.redis_analysis.total_redis_ns,
+                      analysis.redis_analysis.error_count,
+                      analysis.redis_analysis.hit_count,
+                      analysis.redis_analysis.miss_count,
+                      analysis.redis_analysis.read_count,
+                      analysis.redis_analysis.write_count,
+                      analysis.redis_analysis.pipeline_count,
+                      analysis.redis_analysis.repeated_groups,
+                      analysis.redis_analysis.slow_commands);
         out.append(buf);
+        out.append(",\"redis_hit_rate_pct\":");
+        if (analysis.redis_analysis.hit_rate_pct >= 0.0) {
+            append_json_double(out, analysis.redis_analysis.hit_rate_pct);
+        } else {
+            out.append("null");
+        }
         out.append(",\"total_net_memory_bytes\":");
         append_json_i64_or_null(out, analysis.has_total_net_memory, analysis.total_net_memory_bytes);
     }
@@ -787,6 +818,101 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         out.append("]}");
     }
 
+    out.append("],\"redis_commands\":[");
+    for (size_t i = 0; i < trace.redis_commands.size(); ++i) {
+        const auto& r = trace.redis_commands[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"client\":");
+        append_json_string(out, inspector::redis_client_str(r.client));
+        out.append(",\"command\":");
+        append_json_string(out, r.command);
+        out.append(",\"key_pattern\":");
+        append_json_string(out, r.key_pattern);
+        out.append(",\"host\":");
+        append_json_string(out, r.host);
+        out.append(",\"db_index\":");
+        out.append(std::to_string(r.db_index));
+        out.append(",\"key_count\":");
+        out.append(std::to_string(r.key_count));
+        out.append(",\"batch_size\":");
+        out.append(std::to_string(r.batch_size));
+        out.append(",\"start_ns\":");
+        out.append(std::to_string(r.start_ns));
+        out.append(",\"duration_ns\":");
+        out.append(std::to_string(r.duration_ns));
+        out.append(",\"fiber_id\":");
+        out.append(std::to_string(r.fiber_id));
+        out.append(",\"origin_file\":");
+        append_json_string(out, r.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(r.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, r.origin_func);
+        out.append(",\"error\":");
+        out.append((r.flags & static_cast<uint8_t>(inspector::RedisFlags::Error)) != 0 ? "true" : "false");
+        out.append(",\"pipeline\":");
+        out.append((r.flags & static_cast<uint8_t>(inspector::RedisFlags::Pipeline)) != 0 ? "true" : "false");
+        out.append(",\"hit\":");
+        out.append((r.flags & static_cast<uint8_t>(inspector::RedisFlags::Hit)) != 0 ? "true" : "false");
+        out.append(",\"miss\":");
+        out.append((r.flags & static_cast<uint8_t>(inspector::RedisFlags::Miss)) != 0 ? "true" : "false");
+        out.append(",\"read\":");
+        out.append((r.flags & static_cast<uint8_t>(inspector::RedisFlags::Read)) != 0 ? "true" : "false");
+        out.append(",\"write\":");
+        out.append((r.flags & static_cast<uint8_t>(inspector::RedisFlags::Write)) != 0 ? "true" : "false");
+        out.push_back('}');
+    }
+
+    out.append("],\"redis_groups\":[");
+    for (size_t i = 0; i < analysis.redis_analysis.groups.size(); ++i) {
+        const auto& g = analysis.redis_analysis.groups[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"client\":");
+        append_json_string(out, inspector::redis_client_str(g.client));
+        out.append(",\"command\":");
+        append_json_string(out, g.command);
+        out.append(",\"key_pattern\":");
+        append_json_string(out, g.key_pattern);
+        out.append(",\"host\":");
+        append_json_string(out, g.host);
+        out.append(",\"origin_file\":");
+        append_json_string(out, g.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(g.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, g.origin_func);
+        out.append(",\"count\":");
+        out.append(std::to_string(g.count));
+        out.append(",\"total_ns\":");
+        out.append(std::to_string(g.total_ns));
+        out.append(",\"max_ns\":");
+        out.append(std::to_string(g.max_ns));
+        out.append(",\"error_count\":");
+        out.append(std::to_string(g.error_count));
+        out.append(",\"hit_count\":");
+        out.append(std::to_string(g.hit_count));
+        out.append(",\"miss_count\":");
+        out.append(std::to_string(g.miss_count));
+        out.append(",\"pipeline_count\":");
+        out.append(std::to_string(g.pipeline_count));
+        out.append(",\"is_repeated\":");
+        out.append(g.is_repeated ? "true" : "false");
+        out.append(",\"is_slow\":");
+        out.append(g.is_slow ? "true" : "false");
+        out.append(",\"is_dangerous\":");
+        out.append(g.is_dangerous ? "true" : "false");
+        out.append(",\"redis_indices\":[");
+        for (size_t k = 0; k < g.redis_indices.size(); ++k) {
+            if (k > 0) out.push_back(',');
+            out.append(std::to_string(g.redis_indices[k]));
+        }
+        out.append("]}");
+    }
+
     out.append("]}");
     return out;
 }
@@ -993,6 +1119,65 @@ std::string build_chrome_trace_json(const inspector::TraceData& trace,
         }
     }
 
+    if (!trace.redis_commands.empty()) {
+        constexpr uint32_t kRedisTid = 999996U;
+        emit_sep();
+        out.append("  {\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":");
+        out.append(std::to_string(trace.header.pid));
+        out.append(",\"tid\":");
+        out.append(std::to_string(kRedisTid));
+        out.append(",\"args\":{\"name\":\"Redis\"}}");
+
+        for (const auto& r : trace.redis_commands) {
+            emit_sep();
+            std::string label = r.command;
+            if (!r.key_pattern.empty()) {
+                label.push_back(' ');
+                label.append(r.key_pattern);
+            }
+            if (label.size() > 96) label.resize(96);
+            out.append("  {\"name\":");
+            append_json_string(out, label);
+            out.append(",\"cat\":\"redis\",\"ph\":\"X\",\"ts\":");
+            append_json_double(out, static_cast<double>(r.start_ns) / 1'000.0);
+            out.append(",\"dur\":");
+            append_json_double(out, static_cast<double>(r.duration_ns) / 1'000.0);
+            out.append(",\"pid\":");
+            out.append(std::to_string(trace.header.pid));
+            out.append(",\"tid\":");
+            out.append(std::to_string(kRedisTid));
+            out.append(",\"args\":{\"client\":");
+            append_json_string(out, inspector::redis_client_str(r.client));
+            out.append(",\"command\":");
+            append_json_string(out, r.command);
+            out.append(",\"key_pattern\":");
+            append_json_string(out, r.key_pattern);
+            out.append(",\"host\":");
+            append_json_string(out, r.host);
+            out.append(",\"db_index\":");
+            out.append(std::to_string(r.db_index));
+            out.append(",\"key_count\":");
+            out.append(std::to_string(r.key_count));
+            out.append(",\"batch_size\":");
+            out.append(std::to_string(r.batch_size));
+            out.append(",\"origin_file\":");
+            append_json_string(out, r.origin_file);
+            out.append(",\"origin_line\":");
+            out.append(std::to_string(r.origin_line));
+            out.append(",\"origin_func\":");
+            append_json_string(out, r.origin_func);
+            out.append(",\"error\":");
+            out.append((r.flags & static_cast<uint8_t>(inspector::RedisFlags::Error)) != 0 ? "true" : "false");
+            out.append(",\"hit\":");
+            out.append((r.flags & static_cast<uint8_t>(inspector::RedisFlags::Hit)) != 0 ? "true" : "false");
+            out.append(",\"miss\":");
+            out.append((r.flags & static_cast<uint8_t>(inspector::RedisFlags::Miss)) != 0 ? "true" : "false");
+            out.append(",\"pipeline\":");
+            out.append((r.flags & static_cast<uint8_t>(inspector::RedisFlags::Pipeline)) != 0 ? "true" : "false");
+            out.append("}}");
+        }
+    }
+
     if (need_comma) {
         out.push_back('\n');
     }
@@ -1033,6 +1218,16 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(cmp.target_has_error_capture ? "true" : "false");
     out.append(",\"errors_comparable\":");
     out.append(cmp.errors_comparable ? "true" : "false");
+    out.append(",\"base_redis_truncated\":");
+    out.append(cmp.base_redis_truncated ? "true" : "false");
+    out.append(",\"target_redis_truncated\":");
+    out.append(cmp.target_redis_truncated ? "true" : "false");
+    out.append(",\"base_has_redis_capture\":");
+    out.append(cmp.base_has_redis_capture ? "true" : "false");
+    out.append(",\"target_has_redis_capture\":");
+    out.append(cmp.target_has_redis_capture ? "true" : "false");
+    out.append(",\"redis_comparable\":");
+    out.append(cmp.redis_comparable ? "true" : "false");
     out.append(",\"base_has_memory\":");
     out.append(cmp.base_has_memory ? "true" : "false");
     out.append(",\"target_has_memory\":");
@@ -1058,6 +1253,8 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
 
     out.append("},\"errors_comparable\":");
     out.append(cmp.errors_comparable ? "true" : "false");
+    out.append(",\"redis_comparable\":");
+    out.append(cmp.redis_comparable ? "true" : "false");
     out.append(",\"deltas\":{\"duration_ns\":");
     out.append(std::to_string(cmp.delta_duration_ns));
     out.append(",\"peak_memory_bytes\":");
@@ -1092,6 +1289,14 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     append_json_i64_or_null(out, cmp.errors_comparable, cmp.delta_uncaught_errors);
     out.append(",\"warnings\":");
     append_json_i64_or_null(out, cmp.errors_comparable, cmp.delta_warnings);
+    out.append(",\"total_redis\":");
+    append_json_i64_or_null(out, cmp.redis_comparable, cmp.delta_total_redis);
+    out.append(",\"total_redis_ns\":");
+    append_json_i64_or_null(out, cmp.redis_comparable, cmp.delta_total_redis_ns);
+    out.append(",\"redis_errors\":");
+    append_json_i64_or_null(out, cmp.redis_comparable, cmp.delta_redis_errors);
+    out.append(",\"repeated_redis_groups\":");
+    append_json_i64_or_null(out, cmp.redis_comparable, cmp.delta_repeated_redis_groups);
 
     out.append("},\"counts\":{\"regressed_functions\":");
     out.append(std::to_string(cmp.regressed_functions));
@@ -1121,6 +1326,12 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(std::to_string(cmp.new_errors));
     out.append(",\"incomplete_errors\":");
     out.append(std::to_string(cmp.incomplete_errors));
+    out.append(",\"fixed_repeated_redis\":");
+    out.append(std::to_string(cmp.fixed_repeated_redis));
+    out.append(",\"new_repeated_redis\":");
+    out.append(std::to_string(cmp.new_repeated_redis));
+    out.append(",\"incomplete_redis\":");
+    out.append(std::to_string(cmp.incomplete_redis));
 
     out.append("},\"functions\":[");
     for (size_t i = 0; i < cmp.functions.size(); ++i) {
@@ -1320,6 +1531,63 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
         out.push_back('}');
     }
 
+    out.append("],\"redis\":[");
+    for (size_t i = 0; i < cmp.redis_commands.size(); ++i) {
+        const auto& r = cmp.redis_commands[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"command\":");
+        append_json_string(out, r.command);
+        out.append(",\"key_pattern\":");
+        append_json_string(out, r.key_pattern);
+        out.append(",\"host\":");
+        append_json_string(out, r.host);
+        out.append(",\"origin_file\":");
+        append_json_string(out, r.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(r.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, r.origin_func);
+        out.append(",\"base_count\":");
+        out.append(std::to_string(r.base_count));
+        out.append(",\"target_count\":");
+        out.append(std::to_string(r.target_count));
+        out.append(",\"delta_count\":");
+        out.append(std::to_string(r.delta_count));
+        out.append(",\"base_total_ns\":");
+        out.append(std::to_string(r.base_total_ns));
+        out.append(",\"target_total_ns\":");
+        out.append(std::to_string(r.target_total_ns));
+        out.append(",\"delta_total_ns\":");
+        out.append(std::to_string(r.delta_total_ns));
+        out.append(",\"base_errors\":");
+        out.append(std::to_string(r.base_errors));
+        out.append(",\"target_errors\":");
+        out.append(std::to_string(r.target_errors));
+        out.append(",\"delta_errors\":");
+        out.append(std::to_string(r.delta_errors));
+        out.append(",\"base_hits\":");
+        out.append(std::to_string(r.base_hits));
+        out.append(",\"target_hits\":");
+        out.append(std::to_string(r.target_hits));
+        out.append(",\"base_misses\":");
+        out.append(std::to_string(r.base_misses));
+        out.append(",\"target_misses\":");
+        out.append(std::to_string(r.target_misses));
+        out.append(",\"base_repeated\":");
+        out.append(r.base_repeated ? "true" : "false");
+        out.append(",\"target_repeated\":");
+        out.append(r.target_repeated ? "true" : "false");
+        out.append(",\"repeated_fixed\":");
+        out.append(r.repeated_fixed ? "true" : "false");
+        out.append(",\"repeated_new\":");
+        out.append(r.repeated_new ? "true" : "false");
+        out.append(",\"status\":");
+        append_json_string(out, inspector::diff_status_str(r.status));
+        out.push_back('}');
+    }
+
     auto append_u32_vec = [&](const std::vector<uint32_t>& vec) {
         out.push_back('[');
         for (size_t k = 0; k < vec.size(); ++k) {
@@ -1437,6 +1705,8 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
         append_u32_vec(item.target_related_symbols);
         out.append(",\"target_related_errors\":");
         append_u32_vec(item.target_related_errors);
+        out.append(",\"target_related_redis\":");
+        append_u32_vec(item.target_related_redis);
         out.push_back('}');
     }
 
@@ -1962,9 +2232,11 @@ void HttpServer::handle_http_client(int fd) {
         const bool pinned_only = (pinned_s == "1" || pinned_s == "true");
         const std::string errors_s = get_query_param(query, "errors");
         const bool errors_only = (errors_s == "1" || errors_s == "true");
+        const std::string redis_s = get_query_param(query, "redis");
+        const bool redis_only = (redis_s == "1" || redis_s == "true");
 
         const auto traces =
-            storage_.list_traces(limit, uri_filter, after_id, pinned_only, errors_only);
+            storage_.list_traces(limit, uri_filter, after_id, pinned_only, errors_only, redis_only);
         std::string body = "{\"traces\":[";
         for (size_t i = 0; i < traces.size(); ++i) {
             if (i > 0) {

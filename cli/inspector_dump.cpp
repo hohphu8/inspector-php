@@ -154,13 +154,28 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
                     ea.deprecation_count,
                     ea.suppressed_count);
     }
+    if (analysis.redis_analysis.total_commands > 0) {
+        const auto& ra = analysis.redis_analysis;
+        std::printf("Redis:    %" PRIu64 " cmds (%.3f ms, errors=%" PRIu64 ", repeated=%" PRIu32
+                    ", hits=%" PRIu64 ", misses=%" PRIu64,
+                    ra.total_commands,
+                    static_cast<double>(ra.total_redis_ns) / 1'000'000.0,
+                    ra.error_count,
+                    ra.repeated_groups,
+                    ra.hit_count,
+                    ra.miss_count);
+        if (ra.hit_rate_pct >= 0.0) {
+            std::printf(", hit_rate=%.1f%%", ra.hit_rate_pct);
+        }
+        std::printf(")\n");
+    }
 }
 
 void print_errors(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
-    if (data.header.version > 0 && data.header.version < inspector::kTraceFormatVersion) {
+    if (data.header.version > 0 && data.header.version < inspector::kTraceFormatVersionV5) {
         std::printf("\nErrors: unavailable (trace v%u; error capture requires .itrace v%u+)\n",
                     static_cast<unsigned>(data.header.version),
-                    static_cast<unsigned>(inspector::kTraceFormatVersion));
+                    static_cast<unsigned>(inspector::kTraceFormatVersionV5));
         return;
     }
     const auto& ea = analysis.error_analysis;
@@ -691,6 +706,57 @@ bool write_chrome_trace(const char* out_path,
         }
     }
 
+    if (!data.redis_commands.empty()) {
+        constexpr uint32_t kRedisTid = 999996U;
+        emit_sep();
+        std::fprintf(fp,
+                     "  {\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":%" PRIu32
+                     ",\"tid\":%" PRIu32 ",\"args\":{\"name\":\"Redis\"}}",
+                     data.header.pid,
+                     kRedisTid);
+        for (const auto& r : data.redis_commands) {
+            emit_sep();
+            std::string label = r.command;
+            if (!r.key_pattern.empty()) {
+                label.push_back(' ');
+                label.append(r.key_pattern);
+            }
+            if (label.size() > 96) label.resize(96);
+            const std::string rlabel = json_escape(label);
+            const std::string rcmd = json_escape(r.command);
+            const std::string rkey = json_escape(r.key_pattern);
+            const std::string rhost = json_escape(r.host);
+            const std::string rfile = json_escape(r.origin_file);
+            const std::string rfunc = json_escape(r.origin_func);
+            std::fprintf(fp,
+                         "  {\"name\":\"%s\",\"cat\":\"redis\",\"ph\":\"X\",\"ts\":%.3f,\"dur\":%.3f,"
+                         "\"pid\":%" PRIu32 ",\"tid\":%" PRIu32
+                         ",\"args\":{\"client\":\"%s\",\"command\":\"%s\",\"key_pattern\":\"%s\","
+                         "\"host\":\"%s\",\"db_index\":%u,\"key_count\":%u,\"batch_size\":%u,"
+                         "\"origin_file\":\"%s\",\"origin_line\":%" PRIu32 ",\"origin_func\":\"%s\","
+                         "\"error\":%s,\"hit\":%s,\"miss\":%s,\"pipeline\":%s}}",
+                         rlabel.c_str(),
+                         static_cast<double>(r.start_ns) / 1'000.0,
+                         static_cast<double>(r.duration_ns) / 1'000.0,
+                         data.header.pid,
+                         kRedisTid,
+                         inspector::redis_client_str(r.client),
+                         rcmd.c_str(),
+                         rkey.c_str(),
+                         rhost.c_str(),
+                         static_cast<unsigned>(r.db_index),
+                         static_cast<unsigned>(r.key_count),
+                         static_cast<unsigned>(r.batch_size),
+                         rfile.c_str(),
+                         r.origin_line,
+                         rfunc.c_str(),
+                         (r.flags & static_cast<uint8_t>(inspector::RedisFlags::Error)) != 0 ? "true" : "false",
+                         (r.flags & static_cast<uint8_t>(inspector::RedisFlags::Hit)) != 0 ? "true" : "false",
+                         (r.flags & static_cast<uint8_t>(inspector::RedisFlags::Miss)) != 0 ? "true" : "false",
+                         (r.flags & static_cast<uint8_t>(inspector::RedisFlags::Pipeline)) != 0 ? "true" : "false");
+        }
+    }
+
     if (need_comma) {
         std::fprintf(fp, "\n");
     }
@@ -774,6 +840,24 @@ void print_compare(const inspector::TraceData& base_data,
                         cmp.delta_warnings,
                         cmp.fixed_errors,
                         cmp.new_errors);
+        }
+    }
+    if (!cmp.redis_commands.empty() || !cmp.redis_comparable || cmp.delta_total_redis != 0 ||
+        cmp.delta_redis_errors != 0) {
+        if (!cmp.redis_comparable) {
+            std::printf("Redis:    N/A (%s)\n",
+                        (!cmp.base_has_redis_capture || !cmp.target_has_redis_capture)
+                            ? "pre-v6 trace without Redis capture"
+                            : "Redis capture truncated");
+        } else {
+            std::printf("Redis:    %+" PRId64 " cmds (%+.3f ms) | Errors: %+" PRId64
+                        " | Repeated: %+" PRId64 " (fixed=%" PRIu32 ", new=%" PRIu32 ")\n",
+                        cmp.delta_total_redis,
+                        static_cast<double>(cmp.delta_total_redis_ns) / 1'000'000.0,
+                        cmp.delta_redis_errors,
+                        cmp.delta_repeated_redis_groups,
+                        cmp.fixed_repeated_redis,
+                        cmp.new_repeated_redis);
         }
     }
     const auto& ins = cmp.insights;
@@ -923,6 +1007,32 @@ void print_compare(const inspector::TraceData& base_data,
                 std::printf(" @ %s:%" PRIu32, e.origin_file.c_str(), e.origin_line);
                 if (!e.origin_func.empty()) {
                     std::printf(" (%s)", e.origin_func.c_str());
+                }
+            }
+            std::printf("\n");
+        }
+    }
+
+    if (!cmp.redis_commands.empty()) {
+        std::printf("\nRedis Diff:\n");
+        for (const auto& r : cmp.redis_commands) {
+            std::printf("  [%-10s x%" PRIu64 "->x%" PRIu64 " %+.3fms err=%" PRIu64 "->%" PRIu64 "%s%s] %s",
+                        inspector::diff_status_str(r.status),
+                        r.base_count,
+                        r.target_count,
+                        static_cast<double>(r.delta_total_ns) / 1'000'000.0,
+                        r.base_errors,
+                        r.target_errors,
+                        r.repeated_fixed ? " N+1_FIXED" : "",
+                        r.repeated_new ? " NEW_N+1" : "",
+                        r.command.c_str());
+            if (!r.key_pattern.empty()) {
+                std::printf(" %s", r.key_pattern.c_str());
+            }
+            if (!r.origin_file.empty()) {
+                std::printf(" @ %s:%" PRIu32, r.origin_file.c_str(), r.origin_line);
+                if (!r.origin_func.empty()) {
+                    std::printf(" (%s)", r.origin_func.c_str());
                 }
             }
             std::printf("\n");
@@ -1086,7 +1196,79 @@ void print_insights(const inspector::DiagnosisResult& diag, bool leading_newline
             emit_rel("http", d.related_http.size());
             emit_rel("symbols", d.related_symbols.size());
             emit_rel("errors", d.related_errors.size());
+            emit_rel("redis", d.related_redis.size());
             std::printf("\n");
+        }
+    }
+}
+
+void print_redis(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
+    if (data.header.version > 0 && data.header.version < inspector::kTraceFormatVersion) {
+        std::printf("\nRedis: unavailable (trace v%u; Redis capture requires .itrace v%u+)\n",
+                    static_cast<unsigned>(data.header.version),
+                    static_cast<unsigned>(inspector::kTraceFormatVersion));
+        return;
+    }
+    const auto& ra = analysis.redis_analysis;
+    std::printf("\nRedis Commands (total=%" PRIu64 ", time=%.3fms, errors=%" PRIu64
+                ", repeated=%" PRIu32 ", hits=%" PRIu64 ", misses=%" PRIu64,
+                ra.total_commands,
+                static_cast<double>(ra.total_redis_ns) / 1'000'000.0,
+                ra.error_count,
+                ra.repeated_groups,
+                ra.hit_count,
+                ra.miss_count);
+    if (ra.hit_rate_pct >= 0.0) {
+        std::printf(", hit_rate=%.1f%%", ra.hit_rate_pct);
+    }
+    std::printf("):\n");
+    for (const auto& g : ra.groups) {
+        std::printf("  [x%" PRIu64 "  %.3fms  %-8s%s%s%s] %s",
+                    g.count,
+                    static_cast<double>(g.total_ns) / 1'000'000.0,
+                    inspector::redis_client_str(g.client),
+                    g.error_count > 0 ? "  ERROR" : "",
+                    g.is_repeated ? "  REPEATED" : "",
+                    g.is_dangerous ? "  BLOCKING" : "",
+                    g.command.c_str());
+        if (!g.key_pattern.empty()) {
+            std::printf(" %s", g.key_pattern.c_str());
+        }
+        std::printf("\n");
+        if (!g.origin_file.empty()) {
+            std::printf("    origin: %s:%" PRIu32, g.origin_file.c_str(), g.origin_line);
+            if (!g.origin_func.empty()) {
+                std::printf(" (%s)", g.origin_func.c_str());
+            }
+            std::printf("\n");
+        }
+    }
+    if (!data.redis_commands.empty()) {
+        std::printf("\nRedis Timeline:\n%-10s %-9s %-8s %-10s %-28s %s\n",
+                    "START(ms)",
+                    "DUR(ms)",
+                    "CLIENT",
+                    "COMMAND",
+                    "KEY PATTERN",
+                    "STATUS");
+        for (const auto& r : data.redis_commands) {
+            const char* st =
+                (r.flags & static_cast<uint8_t>(inspector::RedisFlags::Error)) != 0
+                    ? "ERR"
+                    : (r.flags & static_cast<uint8_t>(inspector::RedisFlags::Hit)) != 0
+                          ? "HIT"
+                          : (r.flags & static_cast<uint8_t>(inspector::RedisFlags::Miss)) != 0
+                                ? "MISS"
+                                : (r.flags & static_cast<uint8_t>(inspector::RedisFlags::Pipeline)) != 0
+                                      ? "PIPE"
+                                      : "OK";
+            std::printf("%-10.3f %-9.3f %-8s %-10s %-28s %s\n",
+                        static_cast<double>(r.start_ns) / 1'000'000.0,
+                        static_cast<double>(r.duration_ns) / 1'000'000.0,
+                        inspector::redis_client_str(r.client),
+                        r.command.c_str(),
+                        r.key_pattern.empty() ? "-" : r.key_pattern.c_str(),
+                        st);
         }
     }
 }
@@ -1094,15 +1276,15 @@ void print_insights(const inspector::DiagnosisResult& diag, bool leading_newline
 void print_usage(FILE* stream, const char* prog) {
     std::fprintf(
         stream,
-        "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--errors] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
+        "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
         prog);
 }
 
 bool is_known_option(std::string_view arg) noexcept {
     return arg == "--summary" || arg == "--tree" || arg == "--hotspots" || arg == "--sort-mem" ||
-           arg == "--queries" || arg == "--http" || arg == "--errors" || arg == "--insights" ||
-           arg == "--json" || arg == "--events" || arg == "--chrome-trace" || arg == "--compare" ||
-           arg == "--help" || arg == "-h";
+           arg == "--queries" || arg == "--http" || arg == "--errors" || arg == "--redis" ||
+           arg == "--insights" || arg == "--json" || arg == "--events" || arg == "--chrome-trace" ||
+           arg == "--compare" || arg == "--help" || arg == "-h";
 }
 
 }  // namespace
@@ -1126,6 +1308,7 @@ int main(int argc, char** argv) {
     bool show_queries = false;
     bool show_http = false;
     bool show_errors = false;
+    bool show_redis = false;
     bool show_insights = false;
     bool json_output = false;
     bool show_events = false;
@@ -1149,6 +1332,8 @@ int main(int argc, char** argv) {
             show_http = true;
         } else if (arg == "--errors") {
             show_errors = true;
+        } else if (arg == "--redis") {
+            show_redis = true;
         } else if (arg == "--insights") {
             show_insights = true;
         } else if (arg == "--json") {
@@ -1179,15 +1364,16 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (show_summary || show_tree || show_hotspots || sort_mem || show_queries || show_http ||
-            show_errors || show_events || chrome_trace_path != nullptr || compare_path != nullptr) {
+            show_errors || show_redis || show_events || chrome_trace_path != nullptr ||
+            compare_path != nullptr) {
             std::fprintf(stderr, "Error: --json cannot be combined with other output options\n");
             return 1;
         }
     }
 
     if (!show_summary && !show_tree && !show_hotspots && !show_queries && !show_http &&
-        !show_errors && !show_insights && !show_events && chrome_trace_path == nullptr &&
-        compare_path == nullptr) {
+        !show_errors && !show_redis && !show_insights && !show_events &&
+        chrome_trace_path == nullptr && compare_path == nullptr) {
         show_summary = true;
     }
 
@@ -1249,6 +1435,10 @@ int main(int argc, char** argv) {
     }
     if (show_errors) {
         print_errors(data, analysis);
+        printed_any = true;
+    }
+    if (show_redis) {
+        print_redis(data, analysis);
         printed_any = true;
     }
     if (show_insights) {
