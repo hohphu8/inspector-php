@@ -189,7 +189,7 @@ $runMode = function (string $mode) use ($php, $ext, $cli, $tmpDir, $appScript): 
     $cliTxt = implode("\n", $cliOut);
     $cliOk = (
         $cliRc === 0 &&
-        str_contains($cliTxt, 'Trace v6') &&
+        str_contains($cliTxt, 'Trace v7') &&
         str_contains($cliTxt, 'Redis:') &&
         str_contains($cliTxt, 'user:<id>:profile') &&
         str_contains($cliTxt, 'redis.errors') &&

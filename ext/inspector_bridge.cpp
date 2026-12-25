@@ -1,9 +1,12 @@
 #include "inspector_bridge.h"
 
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 
 #include "inspector/runtime.hpp"
+#include "inspector/trigger.hpp"
 
 namespace {
 
@@ -79,6 +82,101 @@ const char *inspector_mode_to_str(uint8_t mode) {
     return "always_on";
 }
 
+const char *inspector_trigger_mode_to_str(uint8_t mode) {
+    return inspector::trigger_mode_str(static_cast<inspector::TriggerMode>(mode));
+}
+
+size_t inspector_bridge_header_env_key(const char *header_name, char *out_buf, size_t out_cap) {
+    if (header_name == nullptr || out_buf == nullptr || out_cap == 0) {
+        return 0;
+    }
+    try {
+        const std::string key = inspector::header_name_to_env_key(header_name);
+        if (key.empty() || key.size() >= out_cap) {
+            out_buf[0] = '\0';
+            return 0;
+        }
+        std::memcpy(out_buf, key.data(), key.size());
+        out_buf[key.size()] = '\0';
+        return key.size();
+    } catch (...) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+}
+
+size_t inspector_bridge_extract_query_param_raw(const char *raw_query,
+                                                size_t query_len,
+                                                const char *key,
+                                                char *out_buf,
+                                                size_t out_cap) {
+    if (raw_query == nullptr || key == nullptr || out_buf == nullptr || out_cap == 0) {
+        return 0;
+    }
+    try {
+        const std::string val =
+            inspector::extract_query_param_from_raw(make_sv(raw_query, query_len), key);
+        if (val.empty() || val.size() >= out_cap) {
+            out_buf[0] = '\0';
+            return 0;
+        }
+        std::memcpy(out_buf, val.data(), val.size());
+        out_buf[val.size()] = '\0';
+        return val.size();
+    } catch (...) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+}
+
+size_t inspector_bridge_extract_query_param_uri(const char *uri,
+                                                size_t uri_len,
+                                                const char *key,
+                                                char *out_buf,
+                                                size_t out_cap) {
+    if (uri == nullptr || key == nullptr || out_buf == nullptr || out_cap == 0) {
+        return 0;
+    }
+    try {
+        const std::string val =
+            inspector::extract_query_param_from_uri(make_sv(uri, uri_len), key);
+        if (val.empty() || val.size() >= out_cap) {
+            out_buf[0] = '\0';
+            return 0;
+        }
+        std::memcpy(out_buf, val.data(), val.size());
+        out_buf[val.size()] = '\0';
+        return val.size();
+    } catch (...) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+}
+
+size_t inspector_bridge_extract_cookie_value(const char *cookie_hdr,
+                                             size_t cookie_len,
+                                             const char *key,
+                                             char *out_buf,
+                                             size_t out_cap) {
+    if (cookie_hdr == nullptr || key == nullptr || out_buf == nullptr || out_cap == 0) {
+        return 0;
+    }
+    try {
+        const std::string val =
+            inspector::extract_cookie_value(make_sv(cookie_hdr, cookie_len), key);
+        if (val.empty() || val.size() >= out_cap) {
+            out_buf[0] = '\0';
+            return 0;
+        }
+        std::memcpy(out_buf, val.data(), val.size());
+        out_buf[val.size()] = '\0';
+        return val.size();
+    } catch (...) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+}
+
 const char *inspector_event_type_to_str(uint8_t type) {
     switch (static_cast<inspector::EventType>(type)) {
         case inspector::EventType::RequestBegin:
@@ -143,6 +241,68 @@ bool inspector_bridge_is_memory_enabled(void) {
 
 void inspector_bridge_request_begin(bool enabled, uint8_t mode, int64_t start_memory_bytes) {
     g_runtime.on_request_begin(enabled, to_cpp_mode(mode), start_memory_bytes);
+}
+
+bool inspector_bridge_request_begin_triggered(bool enabled,
+                                              uint8_t mode,
+                                              int64_t start_memory_bytes,
+                                              const inspector_trigger_config_t *cfg,
+                                              const char *uri,
+                                              size_t uri_len,
+                                              const char *header_val,
+                                              size_t header_val_len,
+                                              const char *query_val,
+                                              size_t query_val_len,
+                                              const char *cookie_val,
+                                              size_t cookie_val_len) {
+    inspector::TriggerConfig cpp_cfg{};
+    if (cfg != nullptr) {
+        if (cfg->mode != nullptr && cfg->mode[0] != '\0') {
+            cpp_cfg.mode = inspector::trigger_mode_from_str(cfg->mode);
+        }
+        if (cfg->header_name != nullptr) {
+            cpp_cfg.header_name = cfg->header_name;
+        }
+        if (cfg->query_param != nullptr) {
+            cpp_cfg.query_param = cfg->query_param;
+        }
+        if (cfg->cookie_name != nullptr) {
+            cpp_cfg.cookie_name = cfg->cookie_name;
+        }
+        if (cfg->token != nullptr) {
+            cpp_cfg.token = cfg->token;
+        }
+        cpp_cfg.slow_ms = cfg->slow_ms;
+        cpp_cfg.memory_mb = cfg->memory_mb;
+        cpp_cfg.on_error = cfg->on_error;
+        cpp_cfg.on_n_plus_one = cfg->on_n_plus_one;
+        if (cfg->sample_rate != nullptr && cfg->sample_rate[0] != '\0') {
+            char *endp = nullptr;
+            const double parsed = std::strtod(cfg->sample_rate, &endp);
+            if (endp != cfg->sample_rate && std::isfinite(parsed)) {
+                cpp_cfg.sample_rate_set = true;
+                cpp_cfg.sample_rate = parsed;
+            }
+        }
+        if (cfg->include_uris != nullptr) {
+            cpp_cfg.include_uris = cfg->include_uris;
+        }
+        if (cfg->exclude_uris != nullptr) {
+            cpp_cfg.exclude_uris = cfg->exclude_uris;
+        }
+    }
+    return g_runtime.on_request_begin_triggered(enabled,
+                                                to_cpp_mode(mode),
+                                                start_memory_bytes,
+                                                cpp_cfg,
+                                                make_sv(uri, uri_len),
+                                                make_sv(header_val, header_val_len),
+                                                make_sv(query_val, query_val_len),
+                                                make_sv(cookie_val, cookie_val_len));
+}
+
+bool inspector_bridge_trigger_manual(void) {
+    return g_runtime.trigger_manual();
 }
 
 void inspector_bridge_request_end(const inspector_request_meta_t *meta) {
@@ -409,12 +569,17 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     out->redis_count = stats.redis_count;
     out->dropped_redis = stats.dropped_redis;
     out->memory_sample_count = stats.memory_sample_count;
+    out->suppressed_count = stats.suppressed_count;
     out->buffer_capacity = stats.buffer_capacity;
     out->event_size = stats.event_size;
     out->pid = stats.pid;
+    out->trigger_reasons = stats.trigger_reasons;
     out->active = stats.active;
     out->incomplete = stats.incomplete;
     out->memory_enabled = stats.memory_enabled;
+    out->head_triggered = stats.head_triggered;
+    out->sampled = stats.sampled;
+    out->excluded_by_uri = stats.excluded_by_uri;
     if (stats.mode == inspector::Mode::Deep) {
         out->mode = INSPECTOR_MODE_DEEP;
     } else if (stats.mode == inspector::Mode::ObserverOnly) {
@@ -422,6 +587,7 @@ void inspector_bridge_get_stats(inspector_stats_t *out) {
     } else {
         out->mode = INSPECTOR_MODE_ALWAYS_ON;
     }
+    out->trigger_mode = static_cast<uint8_t>(stats.trigger_mode);
 }
 
 size_t inspector_bridge_event_count(void) {

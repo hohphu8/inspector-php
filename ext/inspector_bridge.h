@@ -76,6 +76,38 @@ enum {
     INSPECTOR_REDIS_FLAG_BATCH = 1U << 6,
 };
 
+enum {
+    INSPECTOR_TRIGGER_MODE_AUTO = 0,
+    INSPECTOR_TRIGGER_MODE_ALWAYS = 1,
+    INSPECTOR_TRIGGER_MODE_CONDITIONAL = 2,
+    INSPECTOR_TRIGGER_MODE_ON_DEMAND = 3,
+};
+
+enum {
+    INSPECTOR_TRIGGER_REASON_NONE = 0,
+    INSPECTOR_TRIGGER_REASON_MANUAL = 1U << 0,
+    INSPECTOR_TRIGGER_REASON_SLOW = 1U << 1,
+    INSPECTOR_TRIGGER_REASON_ERROR = 1U << 2,
+    INSPECTOR_TRIGGER_REASON_MEMORY = 1U << 3,
+    INSPECTOR_TRIGGER_REASON_N_PLUS_ONE = 1U << 4,
+    INSPECTOR_TRIGGER_REASON_SAMPLED = 1U << 5,
+};
+
+typedef struct inspector_trigger_config_t {
+    const char *mode;
+    const char *header_name;
+    const char *query_param;
+    const char *cookie_name;
+    const char *token;
+    uint64_t slow_ms;
+    uint64_t memory_mb;
+    bool on_error;
+    bool on_n_plus_one;
+    const char *sample_rate;
+    const char *include_uris;
+    const char *exclude_uris;
+} inspector_trigger_config_t;
+
 typedef struct inspector_stats_t {
     uint64_t request_count;
     uint64_t last_request_duration_ns;
@@ -91,13 +123,19 @@ typedef struct inspector_stats_t {
     uint64_t redis_count;
     uint64_t dropped_redis;
     uint64_t memory_sample_count;
+    uint64_t suppressed_count;
     uint32_t buffer_capacity;
     uint32_t event_size;
     uint32_t pid;
+    uint32_t trigger_reasons;
     bool active;
     bool incomplete;
     bool memory_enabled;
+    bool head_triggered;
+    bool sampled;
+    bool excluded_by_uri;
     uint8_t mode;
+    uint8_t trigger_mode;
 } inspector_stats_t;
 
 typedef struct inspector_http_exec_result_t {
@@ -228,6 +266,23 @@ typedef struct inspector_request_meta_t {
 
 uint8_t inspector_mode_from_str(const char *mode);
 const char *inspector_mode_to_str(uint8_t mode);
+const char *inspector_trigger_mode_to_str(uint8_t mode);
+size_t inspector_bridge_header_env_key(const char *header_name, char *out_buf, size_t out_cap);
+size_t inspector_bridge_extract_query_param_raw(const char *raw_query,
+                                                size_t query_len,
+                                                const char *key,
+                                                char *out_buf,
+                                                size_t out_cap);
+size_t inspector_bridge_extract_query_param_uri(const char *uri,
+                                                size_t uri_len,
+                                                const char *key,
+                                                char *out_buf,
+                                                size_t out_cap);
+size_t inspector_bridge_extract_cookie_value(const char *cookie_hdr,
+                                             size_t cookie_len,
+                                             const char *key,
+                                             char *out_buf,
+                                             size_t out_cap);
 const char *inspector_event_type_to_str(uint8_t type);
 const char *inspector_query_op_to_str(uint8_t op);
 const char *inspector_query_driver_to_str(uint8_t flags);
@@ -241,6 +296,19 @@ void inspector_bridge_shutdown(void);
 bool inspector_bridge_set_memory_enabled(bool memory_enabled);
 bool inspector_bridge_is_memory_enabled(void);
 void inspector_bridge_request_begin(bool enabled, uint8_t mode, int64_t start_memory_bytes);
+bool inspector_bridge_request_begin_triggered(bool enabled,
+                                              uint8_t mode,
+                                              int64_t start_memory_bytes,
+                                              const inspector_trigger_config_t *cfg,
+                                              const char *uri,
+                                              size_t uri_len,
+                                              const char *header_val,
+                                              size_t header_val_len,
+                                              const char *query_val,
+                                              size_t query_val_len,
+                                              const char *cookie_val,
+                                              size_t cookie_val_len);
+bool inspector_bridge_trigger_manual(void);
 void inspector_bridge_request_end(const inspector_request_meta_t *meta);
 bool inspector_bridge_is_request_active(void);
 

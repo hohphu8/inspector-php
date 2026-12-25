@@ -13,3 +13,5 @@ function inspector_http_requests(): array {}
 function inspector_errors(): array {}
 
 function inspector_redis_commands(): array {}
+
+function inspector_trigger(): bool {}

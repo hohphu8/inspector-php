@@ -18,6 +18,18 @@ ZEND_BEGIN_MODULE_GLOBALS(inspector)
     char *trace_dir;
     zend_long buffer_capacity;
     zend_long socket_timeout_ms;
+    char *trigger_mode;
+    char *trigger_header;
+    char *trigger_query;
+    char *trigger_cookie;
+    char *trigger_token;
+    zend_long trigger_slow_ms;
+    zend_long trigger_memory_mb;
+    bool trigger_on_error;
+    bool trigger_on_n_plus_one;
+    char *sample_rate;
+    char *include_uris;
+    char *exclude_uris;
 ZEND_END_MODULE_GLOBALS(inspector)
 
 ZEND_EXTERN_MODULE_GLOBALS(inspector)
