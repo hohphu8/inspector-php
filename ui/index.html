@@ -39,6 +39,7 @@
         <div id="quick-filters" class="quick-filters">
           <button class="chip active" data-qfilter="all">All</button>
           <button class="chip" data-qfilter="pinned">Pinned</button>
+          <button class="chip" data-qfilter="errors">Errors</button>
           <button class="chip" data-qfilter="n1">N+1</button>
           <button class="chip" data-qfilter="sql">SQL</button>
           <button class="chip" data-qfilter="http">HTTP</button>
@@ -95,6 +96,7 @@
           <button class="tab" data-tab="compare">Compare <span id="tab-compare-badge" class="badge badge-muted hidden"></span> <kbd class="tab-kbd">5</kbd></button>
           <button class="tab" data-tab="network">Network <span id="tab-net-badge" class="badge badge-muted">0</span> <kbd class="tab-kbd">6</kbd></button>
           <button class="tab" data-tab="insights">Insights <span id="tab-insights-badge" class="badge badge-muted hidden"></span> <kbd class="tab-kbd">7</kbd></button>
+          <button class="tab" data-tab="errors">Errors <span id="tab-err-badge" class="badge badge-muted">0</span> <kbd class="tab-kbd">8</kbd></button>
         </nav>
 
         <div id="tab-flame" class="tab-panel active">
@@ -263,6 +265,27 @@
         <div id="tab-insights" class="tab-panel">
           <div id="insights-root" class="insights-root"></div>
         </div>
+
+        <div id="tab-errors" class="tab-panel">
+          <div id="err-summary" class="net-summary"></div>
+          <div id="err-alerts" class="db-alerts"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="num">#</th>
+                  <th class="num">Time (ms)</th>
+                  <th>Severity</th>
+                  <th>Type</th>
+                  <th>Origin</th>
+                  <th>Message &amp; Stack</th>
+                  <th class="sticky-action">Action</th>
+                </tr>
+              </thead>
+              <tbody id="err-list-body"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </section>
   </main>
@@ -289,7 +312,7 @@
         <div class="shortcut-group">
           <h4>Navigation & Global</h4>
           <div class="shortcut-row"><span>Toggle Requests sidebar</span><span><kbd>B</kbd> or <kbd>Ctrl</kbd>+<kbd>B</kbd></span></div>
-          <div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd> <kbd>7</kbd></span></div>
+          <div class="shortcut-row"><span>Switch tabs</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd> <kbd>7</kbd> <kbd>8</kbd></span></div>
           <div class="shortcut-row"><span>Previous / next request</span><span><kbd>K</kbd> / <kbd>J</kbd> or <kbd>Up</kbd> / <kbd>Down</kbd></span></div>
           <div class="shortcut-row"><span>Focus search</span><span><kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></span></div>
           <div class="shortcut-row"><span>Pause / resume live SSE</span><span><kbd>P</kbd></span></div>

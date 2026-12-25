@@ -65,6 +65,7 @@
       compare: false,
       network: false,
       insights: false,
+      errors: false,
     },
     activeAbort: null,
     requestSeq: 0,
@@ -82,6 +83,7 @@
     highlightedQueryIndices: new Set(),
     highlightedHttpIndices: new Set(),
     highlightedHotspotSymbolIds: new Set(),
+    highlightedErrorIndices: new Set(),
     baselineAbort: null,
     baselineSeq: 0,
     compareData: null,
@@ -212,8 +214,12 @@
     tabCompareBadge: document.getElementById("tab-compare-badge"),
     tabNetBadge: document.getElementById("tab-net-badge"),
     tabInsightsBadge: document.getElementById("tab-insights-badge"),
+    tabErrBadge: document.getElementById("tab-err-badge"),
     compareRoot: document.getElementById("compare-root"),
     insightsRoot: document.getElementById("insights-root"),
+    errSummary: document.getElementById("err-summary"),
+    errAlerts: document.getElementById("err-alerts"),
+    errListBody: document.getElementById("err-list-body"),
     dbAlerts: document.getElementById("db-alerts"),
     dbQueriesBody: document.getElementById("db-queries-body"),
     netSummary: document.getElementById("net-summary"),
@@ -662,6 +668,11 @@
       total_http_ns: detail.analysis.total_http_ns || 0,
       http_errors: detail.analysis.http_errors || 0,
       repeated_http_groups: detail.analysis.repeated_http_groups || 0,
+      total_errors: detail.analysis.total_errors || 0,
+      uncaught_count: detail.analysis.uncaught_count || 0,
+      has_error_capture: detail.analysis.has_error_capture !== false,
+      errors_truncated: Boolean(detail.analysis.errors_truncated),
+      err_loaded: true,
     };
   }
 
@@ -685,6 +696,11 @@
       total_http_ns: s.http_time_ns || 0,
       http_errors: s.http_errors || 0,
       repeated_http_groups: s.http_repeated_count || 0,
+      total_errors: s.error_count || 0,
+      uncaught_count: s.uncaught_count || 0,
+      has_error_capture: false,
+      errors_truncated: false,
+      err_loaded: false,
     };
   }
 
@@ -697,7 +713,13 @@
   }
 
   async function hydrateBaselineMemory(baseId) {
-    if (!state.baseline || state.baseline.id !== baseId || state.baseline.mem_loaded) return;
+    if (
+      !state.baseline ||
+      state.baseline.id !== baseId ||
+      (state.baseline.mem_loaded && state.baseline.err_loaded)
+    ) {
+      return;
+    }
     cancelBaselineHydration();
     const controller = new AbortController();
     state.baselineAbort = controller;
@@ -716,6 +738,9 @@
         ? a.total_net_memory_bytes
         : null;
       state.baseline.mem_loaded = true;
+      state.baseline.has_error_capture = a.has_error_capture !== false;
+      state.baseline.errors_truncated = Boolean(a.errors_truncated);
+      state.baseline.err_loaded = true;
       if (state.detail) {
         renderDetail();
       }
@@ -971,6 +996,9 @@
     if (state.quickFilter === "pinned") {
       return list.filter((t) => Boolean(t.pinned));
     }
+    if (state.quickFilter === "errors") {
+      return list.filter((t) => (t.error_count || 0) > 0);
+    }
     if (state.quickFilter === "n1") {
       return list.filter((t) => (t.n_plus_one_count || 0) > 0);
     }
@@ -1001,6 +1029,7 @@
     const counts = {
       all: list.length,
       pinned: Math.max(localPinned, serverPinned),
+      errors: list.filter((t) => (t.error_count || 0) > 0).length,
       n1: list.filter((t) => (t.n_plus_one_count || 0) > 0).length,
       sql: list.filter((t) => (t.query_count || 0) > 0).length,
       http: list.filter((t) => (t.http_count || 0) > 0).length,
@@ -1010,6 +1039,7 @@
     const labels = {
       all: "All",
       pinned: "Pinned",
+      errors: "Errors",
       n1: "N+1",
       sql: "SQL",
       http: "HTTP",
@@ -1145,6 +1175,7 @@
     const qs = new URLSearchParams({ limit: "100" });
     if (uri) qs.set("uri", uri);
     if (state.quickFilter === "pinned") qs.set("pinned", "1");
+    if (state.quickFilter === "errors") qs.set("errors", "1");
 
     try {
       const resp = await fetch(`/api/traces?${qs.toString()}`, { signal: controller.signal });
@@ -1209,15 +1240,21 @@
         const httpTag = t.http_count > 0 ? ` · ${t.http_count} HTTP` : "";
         const n1Badge = t.n_plus_one_count > 0 ? ' <span class="badge badge-err">N+1</span>' : "";
         const httpErrBadge = t.http_errors > 0 ? ' <span class="badge badge-err">HTTP err</span>' : "";
+        const phpErrBadge =
+          (t.uncaught_count || 0) > 0
+            ? ' <span class="badge badge-err">UNCAUGHT</span>'
+            : (t.error_count || 0) > 0
+              ? ` <span class="badge badge-warn">${t.error_count} err</span>`
+              : "";
         const baseBadge =
           state.baseline && state.baseline.id === t.id
             ? ' <span class="badge badge-accent">base</span>'
             : "";
         const pctNum = clamp((t.duration_ns * 100) / maxDur, 2, 100);
         const barCls =
-          t.n_plus_one_count > 0 || t.http_errors > 0 || pctNum >= 85
+          t.n_plus_one_count > 0 || t.http_errors > 0 || (t.uncaught_count || 0) > 0 || pctNum >= 85
             ? "trace-dur-bar err"
-            : pctNum >= 55
+            : (t.error_count || 0) > 0 || pctNum >= 55
               ? "trace-dur-bar warn"
               : "trace-dur-bar";
 
@@ -1237,7 +1274,7 @@
             </div>
             <div class="trace-row-sub">
               <span>${fmtMs(t.duration_ns)} ms · ${fmtMem(t.peak_memory_bytes)}${sqlTag}${httpTag}</span>
-              <span>${t.total_calls} calls${n1Badge}${httpErrBadge}${warn}</span>
+              <span>${t.total_calls} calls${phpErrBadge}${n1Badge}${httpErrBadge}${warn}</span>
             </div>
             <div class="${barCls}" style="width:${pctNum.toFixed(1)}%"></div>
           </div>`;
@@ -1507,6 +1544,7 @@
     state.highlightedQueryIndices.clear();
     state.highlightedHttpIndices.clear();
     state.highlightedHotspotSymbolIds.clear();
+    state.highlightedErrorIndices.clear();
     updateInsightsBadge();
     els.btnPerfetto.removeAttribute("href");
     els.btnPerfetto.classList.add("disabled");
@@ -1563,6 +1601,7 @@
         compare: true,
         network: true,
         insights: true,
+        errors: true,
       };
 
       recomputeFlameSearch();
@@ -1621,6 +1660,11 @@
       if (state.dirtyTabs.insights) {
         renderInsights();
         state.dirtyTabs.insights = false;
+      }
+    } else if (state.activeTab === "errors") {
+      if (state.dirtyTabs.errors) {
+        renderErrors();
+        state.dirtyTabs.errors = false;
       }
     }
   }
@@ -1686,6 +1730,24 @@
           : httpCount > 0
             ? "badge badge-ok"
             : "badge badge-muted";
+
+    const hasErrCapture = a.has_error_capture !== false;
+    const errList = d.errors || [];
+    const errTotal = a.total_errors || errList.length || 0;
+    const errUncaught = a.uncaught_count || 0;
+    const errFatal = a.fatal_error_count || 0;
+    const errSupp = a.suppressed_error_count || 0;
+    const errActive = Math.max(0, errTotal - errSupp);
+    if (els.tabErrBadge) {
+      els.tabErrBadge.textContent = hasErrCapture ? String(errTotal) : "N/A";
+      els.tabErrBadge.className = !hasErrCapture
+        ? "badge badge-muted"
+        : errUncaught > 0 || errFatal > 0
+          ? "badge badge-err"
+          : errActive > 0
+            ? "badge badge-warn"
+            : "badge badge-muted";
+    }
 
     const sqlKpi =
       a.total_queries > 0
@@ -1768,6 +1830,42 @@
           )
         : "";
 
+    const errKpiBadges = [];
+    if (!hasErrCapture) {
+      errKpiBadges.push(
+        `<span class="badge badge-muted" title="Error capture requires .itrace v5+">N/A (v${a.trace_version || "?"})</span>`
+      );
+    } else {
+      if (errUncaught > 0) errKpiBadges.push(`<span class="badge badge-err">${errUncaught} uncaught</span>`);
+      if (errFatal > errUncaught) {
+        errKpiBadges.push(`<span class="badge badge-err">${errFatal - errUncaught} fatal</span>`);
+      }
+      if (errActive > errFatal) {
+        errKpiBadges.push(`<span class="badge badge-warn">${errActive - errFatal} warn/exc</span>`);
+      }
+      if (errSupp > 0 && errKpiBadges.length === 0) {
+        errKpiBadges.push(`<span class="badge badge-muted">${errSupp} supp</span>`);
+      }
+    }
+    const errKpi =
+      errKpiBadges.length > 0
+        ? `<span class="kpi-badges">${errKpiBadges.join(" ")}</span>`
+        : '<span class="badge badge-ok">0</span>';
+    const errComparable =
+      Boolean(base) &&
+      hasErrCapture &&
+      !a.errors_truncated &&
+      Boolean(base.err_loaded) &&
+      base.has_error_capture === true &&
+      !base.errors_truncated;
+    const errDelta = errComparable
+      ? formatDeltaHtml(
+          errTotal - (base.total_errors || 0),
+          (v) => `${v} err`,
+          base.total_errors || 0
+        )
+      : "";
+
     els.kpiStrip.innerHTML = [
       ["Duration", `${fmtMs(s.duration_ns)} ms`, durDelta],
       ["Peak Memory", fmtMem(s.peak_memory_bytes), memDelta],
@@ -1776,6 +1874,7 @@
       ["SQL Queries", sqlKpi, sqlDelta],
       ["SQL Health", sqlHealthKpi, healthDelta],
       ["HTTP Outbound", httpKpi, httpDelta],
+      ["Errors", errKpi, errDelta],
       ["Status", statusBadge, ""],
     ]
       .map(
@@ -2095,6 +2194,9 @@
     } else if (state.selectedSpan.type === "http") {
       const r = state.rects.find((x) => x.httpIdx === state.selectedSpan.httpIdx);
       if (r) y = r.y;
+    } else if (state.selectedSpan.type === "err") {
+      const r = state.rects.find((x) => x.errIdx === state.selectedSpan.errIdx);
+      if (r) y = r.y;
     }
     if (y === null) return;
 
@@ -2136,6 +2238,11 @@
       const dur = Math.max(1, h.duration_ns);
       const pad = Math.max(dur * 0.5, 20_000);
       zoomToSelectedSpan(Math.max(0, h.start_ns - pad), Math.min(total, h.start_ns + dur + pad));
+    } else if (state.selectedSpan.type === "err") {
+      const er = (state.detail.errors || [])[state.selectedSpan.errIdx];
+      if (!er) return;
+      const pad = Math.max(total * 0.06, 50_000);
+      zoomToSelectedSpan(Math.max(0, er.timestamp_ns - pad), Math.min(total, er.timestamp_ns + pad));
     } else if (state.selectedSpan.type === "agg") {
       const a = activeAggLayout().byId.get(state.selectedSpan.aggId);
       if (!a) return;
@@ -2413,10 +2520,13 @@
     let totalRows = 1;
     const queries = d.queries || [];
     const httpReqs = d.http_requests || [];
+    const errEvents = d.errors || [];
     const sqlPlaced = [];
     const httpPlaced = [];
+    const errPlaced = [];
     const sqlRow = state.baseTotalRows;
     let httpRow = state.baseTotalRows;
+    let errRow = state.baseTotalRows;
 
     const effMetric = effectiveFlameMetric();
     const aggLayout = activeAggLayout();
@@ -2493,6 +2603,38 @@
           }
           laneEnds[lane] = x0 + w;
           httpPlaced.push({ idx, hr, x0, w, lane });
+        }
+        totalRows += 1 + Math.max(1, laneEnds.length);
+      }
+      errRow = totalRows;
+      if (errEvents.length > 0) {
+        const laneEnds = [];
+        const maxErrLanes = 4;
+        for (let idx = 0; idx < errEvents.length; idx++) {
+          const er = errEvents[idx];
+          if (er.timestamp_ns < viewStart || er.timestamp_ns > viewEnd) continue;
+          const x0 = padX + clamp((er.timestamp_ns - viewStart) / viewSpan, 0, 1) * plotW;
+          const w = 10;
+          let lane = -1;
+          for (let l = 0; l < laneEnds.length; l++) {
+            if (laneEnds[l] <= x0 - 2) {
+              lane = l;
+              break;
+            }
+          }
+          if (lane === -1) {
+            if (laneEnds.length < maxErrLanes) {
+              lane = laneEnds.length;
+              laneEnds.push(0);
+            } else {
+              lane = 0;
+              for (let l = 1; l < laneEnds.length; l++) {
+                if (laneEnds[l] < laneEnds[lane]) lane = l;
+              }
+            }
+          }
+          laneEnds[lane] = x0 + w;
+          errPlaced.push({ idx, er, x0, w, lane });
         }
         totalRows += 1 + Math.max(1, laneEnds.length);
       }
@@ -2830,6 +2972,40 @@
         }
 
         state.rects.push({ x: x0, y: yHttp, w, h, http: hr, httpIdx: idx });
+      }
+      ctx.globalAlpha = 1.0;
+    }
+
+    if (errEvents.length > 0) {
+      const selectedErrIdx =
+        state.selectedSpan && state.selectedSpan.type === "err" ? state.selectedSpan.errIdx : -1;
+      const yErrHdr = padTop + errRow * rowH + 10;
+      ctx.fillStyle = "#f87171";
+      ctx.font = "11px ui-monospace, monospace";
+      ctx.fillText(`Errors & Exceptions (${errEvents.length})`, padX, yErrHdr);
+
+      ctx.font = "11.5px ui-monospace, monospace";
+      for (const item of errPlaced) {
+        const { idx, er, x0, w, lane } = item;
+        const yErr = padTop + (errRow + 1 + lane) * rowH;
+        const isSelected = selectedErrIdx === idx;
+        const dim = !hasSearch && state.selectedSpan && !isSelected;
+
+        ctx.globalAlpha = dim ? 0.36 : er.suppressed ? 0.65 : 1.0;
+        ctx.fillStyle =
+          er.uncaught || er.severity === "fatal"
+            ? "#dc2626"
+            : er.severity === "error" || er.severity === "warning"
+              ? "#ea580c"
+              : er.severity === "deprecation"
+                ? "#9333ea"
+                : "#64748b";
+        ctx.fillRect(x0, yErr, w, h);
+        ctx.strokeStyle = isSelected ? "#f8fafc" : "rgba(15, 17, 23, 0.85)";
+        ctx.lineWidth = isSelected ? 2 : 1;
+        ctx.strokeRect(x0 + 0.5, yErr + 0.5, w - 1, h - 1);
+
+        state.rects.push({ x: x0, y: yErr, w, h, err: er, errIdx: idx });
       }
       ctx.globalAlpha = 1.0;
     }
@@ -3245,7 +3421,147 @@
           <span>Transfer: <strong>&uarr; ${fmtBytes(h.upload_bytes)} / &darr; ${fmtBytes(h.download_bytes)}</strong></span>
           <span>Origin: <strong>${esc(loc)}</strong></span>
         </div>`;
+      return;
     }
+
+    if (state.selectedSpan.type === "err") {
+      const er = (d.errors || [])[state.selectedSpan.errIdx];
+      if (!er) {
+        el.classList.add("hidden");
+        return;
+      }
+      const loc = er.origin_file
+        ? `${er.origin_file}:${er.origin_line}` + (er.origin_func ? ` (${er.origin_func})` : "")
+        : er.file
+          ? `${er.file}:${er.line}`
+          : "(unknown origin)";
+      const badges = [errorSeverityBadgeHtml(er)];
+      if (er.uncaught) badges.push('<span class="badge badge-err">UNCAUGHT</span>');
+      if (er.suppressed) badges.push('<span class="badge badge-muted">suppressed</span>');
+      if ((er.rethrow_count || 0) > 0) {
+        badges.push(`<span class="badge badge-warn">rethrown ×${er.rethrow_count}</span>`);
+      }
+
+      el.className = `span-inspector ${er.uncaught || er.severity === "fatal" ? "is-error" : ""}`;
+      el.innerHTML = `
+        <div class="inspector-top">
+          <div class="inspector-title">
+            <strong>${esc(er.type)}</strong>
+            ${badges.join(" ")}
+          </div>
+          <div class="inspector-actions">
+            <button class="btn btn-sm" data-insp-act="jump-errors">Errors Tab</button>
+            ${er.stack_trace ? '<button class="btn btn-sm" data-insp-act="copy-err-stack">Copy Stack</button>' : ""}
+            <button class="btn btn-sm" data-insp-act="close">Close</button>
+          </div>
+        </div>
+        <div class="inspector-meta">
+          <span>Time: <strong>${fmtMs(er.timestamp_ns)} ms</strong></span>
+          <span>Origin: <strong>${esc(loc)}</strong></span>
+          ${er.file && er.file !== er.origin_file ? `<span>Thrown at: <strong>${esc(er.file)}:${er.line}</strong></span>` : ""}
+        </div>
+        ${er.message ? `<div class="err-msg">${esc(er.message)}</div>` : ""}
+        ${er.stack_trace ? `<pre class="err-stack-pre">${esc(er.stack_trace.trim())}</pre>` : ""}`;
+    }
+  }
+
+  // ---- Errors & Exceptions Tab (CK20) ----
+
+  function errorSeverityBadgeHtml(er) {
+    const sev = er.severity || "error";
+    if (sev === "fatal") return '<span class="badge badge-err">FATAL</span>';
+    if (sev === "error") return '<span class="badge badge-err">ERROR</span>';
+    if (sev === "warning") return '<span class="badge badge-warn">WARNING</span>';
+    if (sev === "deprecation") return '<span class="badge badge-dep">DEPRECATED</span>';
+    return '<span class="badge badge-muted">NOTICE</span>';
+  }
+
+  function renderErrors() {
+    const d = state.detail;
+    if (!d || !els.errListBody) return;
+    const errors = d.errors || [];
+    const groups = d.error_groups || [];
+    const a = d.analysis || {};
+
+    if (a.has_error_capture === false) {
+      els.errSummary.innerHTML = "";
+      els.errAlerts.innerHTML = `<div class="alert-card alert-dup"><strong>Error capture unavailable:</strong> this trace uses <code>.itrace v${esc(String(a.trace_version || "?"))}</code>; exception and PHP error instrumentation requires <code>.itrace v5+</code>.</div>`;
+      els.errListBody.innerHTML =
+        '<tr><td colspan="7" class="muted">Error capture not supported in pre-v5 traces.</td></tr>';
+      return;
+    }
+
+    if (errors.length === 0) {
+      els.errSummary.innerHTML = "";
+      els.errAlerts.innerHTML = "";
+      els.errListBody.innerHTML =
+        '<tr><td colspan="7" class="muted">No exceptions or PHP errors captured in this request.</td></tr>';
+      return;
+    }
+
+    els.errSummary.innerHTML = `
+      <div class="kpi"><div class="kpi-label">Total</div><div class="kpi-value">${a.total_errors || errors.length}</div></div>
+      <div class="kpi"><div class="kpi-label">Uncaught</div><div class="kpi-value ${(a.uncaught_count || 0) > 0 ? "delta-worse" : ""}">${a.uncaught_count || 0}</div></div>
+      <div class="kpi"><div class="kpi-label">Caught Exceptions</div><div class="kpi-value">${a.caught_count || 0}</div></div>
+      <div class="kpi"><div class="kpi-label">Warnings</div><div class="kpi-value ${(a.warning_count || 0) > 0 ? "delta-worse" : ""}">${a.warning_count || 0}</div></div>
+      <div class="kpi"><div class="kpi-label">Deprecations</div><div class="kpi-value">${a.deprecation_count || 0}</div></div>
+      <div class="kpi"><div class="kpi-label">Suppressed (@)</div><div class="kpi-value muted">${a.suppressed_count || 0}</div></div>`;
+
+    const alertGroups = groups.filter(
+      (g) => g.uncaught_count > 0 || g.severity === "fatal" || g.is_repeated
+    );
+    els.errAlerts.innerHTML = alertGroups
+      .map((g) => {
+        const effFile = g.origin_file || g.file || "";
+        const effLine = g.origin_file ? g.origin_line : g.line;
+        const loc = effFile ? `${effFile}:${effLine}${g.origin_func ? ` (${g.origin_func})` : ""}` : "";
+        const cls = g.uncaught_count > 0 || g.severity === "fatal" ? "alert-card alert-n1" : "alert-card alert-dup";
+        const tag =
+          g.uncaught_count > 0
+            ? '<span class="badge badge-err">UNCAUGHT</span>'
+            : g.severity === "fatal"
+              ? '<span class="badge badge-err">FATAL</span>'
+              : `<span class="badge badge-warn">REPEATED ×${g.count}</span>`;
+        return `
+          <div class="${cls}">
+            <div class="alert-head">
+              ${tag}
+              <strong>${esc(g.type)}</strong>
+              <span class="muted">${g.count}× · ${esc(loc)}</span>
+            </div>
+            ${g.sample_message ? `<div class="err-msg">${esc(g.sample_message)}</div>` : ""}
+          </div>`;
+      })
+      .join("");
+
+    els.errListBody.innerHTML = errors
+      .map((er, idx) => {
+        const effFile = er.origin_file || er.file || "";
+        const effLine = er.origin_file ? er.origin_line : er.line;
+        const loc = effFile ? `${effFile}:${effLine}` : "-";
+        const hi = state.highlightedErrorIndices.has(idx) ? " row-highlight" : "";
+        const suppCls = er.suppressed ? " err-row-suppressed" : "";
+        const extraTags = [];
+        if (er.uncaught) extraTags.push('<span class="badge badge-err">uncaught</span>');
+        if (er.suppressed) extraTags.push('<span class="badge badge-muted">@suppressed</span>');
+        if ((er.rethrow_count || 0) > 0) {
+          extraTags.push(`<span class="badge badge-warn">rethrow ×${er.rethrow_count}</span>`);
+        }
+        const stackHtml = er.stack_trace
+          ? `<details class="err-stack-details"><summary>Stack trace</summary><pre class="err-stack-pre">${esc(er.stack_trace.trim())}</pre></details>`
+          : "";
+        return `
+          <tr class="clickable-row${hi}${suppCls}" data-err-idx="${idx}" title="Click to jump to timestamp on Timeline">
+            <td class="num">${idx + 1}</td>
+            <td class="num">${fmtMs(er.timestamp_ns)}</td>
+            <td>${errorSeverityBadgeHtml(er)} ${extraTags.join(" ")}</td>
+            <td class="mono">${esc(er.type)}</td>
+            <td title="${esc(er.origin_func || "")}">${esc(loc)}${er.origin_func ? `<span class="sym-file">${esc(er.origin_func)}</span>` : ""}</td>
+            <td><div class="err-msg">${esc(er.message || "(no message)")}</div>${stackHtml}</td>
+            <td class="sticky-action">${er.stack_trace ? `<button class="btn btn-xs" data-copy-err="${idx}">Copy</button>` : ""}</td>
+          </tr>`;
+      })
+      .join("");
   }
 
   // ---- Network Tab ----
@@ -3784,11 +4100,20 @@
         state.baseline.total_net_memory_bytes = data.meta.base_has_total_net_memory
           ? data.meta.base_net_memory_bytes
           : null;
+        const prevErrCap = state.baseline.has_error_capture;
+        const prevErrTrunc = state.baseline.errors_truncated;
+        const prevErrLoaded = state.baseline.err_loaded;
+        state.baseline.has_error_capture = data.meta.base_has_error_capture !== false;
+        state.baseline.errors_truncated = Boolean(data.meta.base_errors_truncated);
+        state.baseline.err_loaded = true;
         state.baseline.mem_loaded = true;
         cancelBaselineHydration();
         if (
           prevHas !== state.baseline.has_total_net_memory ||
-          prevTot !== state.baseline.total_net_memory_bytes
+          prevTot !== state.baseline.total_net_memory_bytes ||
+          prevErrCap !== state.baseline.has_error_capture ||
+          prevErrTrunc !== state.baseline.errors_truncated ||
+          prevErrLoaded !== state.baseline.err_loaded
         ) {
           renderDetail();
         }
@@ -4126,15 +4451,93 @@
       )
       .join("");
 
+    const cmpErrs = cmp.errors || [];
+    const errorsComparable =
+      meta.errors_comparable !== undefined
+        ? Boolean(meta.errors_comparable)
+        : cmp.errors_comparable !== undefined
+          ? Boolean(cmp.errors_comparable)
+          : !meta.base_errors_truncated && !meta.target_errors_truncated;
+
+    const errSection =
+      cmpErrs.length > 0
+        ? `
+          <div class="compare-section-head">
+            <h3>Exceptions &amp; PHP Error Diff (${cmpErrs.length})</h3>
+            <span class="muted">${
+              errorsComparable
+                ? `fixed=${cnt.fixed_errors || 0} · new=${cnt.new_errors || 0}`
+                : `incomplete=${cnt.incomplete_errors || cmpErrs.length} (${
+                    meta.base_has_error_capture === false || meta.target_has_error_capture === false
+                      ? "pre-v5 trace"
+                      : "error capture truncated"
+                  })`
+            }</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th>Severity</th>
+                  <th>Type</th>
+                  <th class="num">Base</th>
+                  <th class="num">Target</th>
+                  <th class="num">Δ Count</th>
+                  <th>Origin</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${cmpErrs
+                  .map((e) => {
+                    const origin = e.origin_file
+                      ? `${e.origin_file}:${e.origin_line}` +
+                        (e.origin_func ? ` (${e.origin_func})` : "")
+                      : "-";
+                    const isInc = !errorsComparable || e.status === "incomplete";
+                    const uncTag = isInc
+                      ? ""
+                      : e.target_uncaught > 0
+                        ? ` <span class="badge badge-err">${e.target_uncaught} uncaught</span>`
+                        : e.base_uncaught > 0 && e.target_uncaught === 0
+                          ? ' <span class="badge badge-ok">UNCAUGHT FIXED</span>'
+                          : "";
+                    const baseCell =
+                      meta.base_has_error_capture === false ? '<span class="muted">N/A</span>' : String(e.base_count);
+                    const targetCell =
+                      meta.target_has_error_capture === false ? '<span class="muted">N/A</span>' : String(e.target_count);
+                    const deltaCell = isInc
+                      ? '<td class="num muted">N/A</td>'
+                      : `<td class="num ${deltaClass(e.delta_count)}">${fmtSignedInt(e.delta_count)}</td>`;
+                    return `
+                      <tr>
+                        <td>${diffStatusBadge(e.status)}${uncTag}</td>
+                        <td><span class="badge badge-muted">${esc(e.severity)}</span></td>
+                        <td class="mono">${esc(e.type)}</td>
+                        <td class="num">${baseCell}</td>
+                        <td class="num">${targetCell}</td>
+                        ${deltaCell}
+                        <td>${esc(origin)}</td>
+                      </tr>`;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>`
+        : "";
+
     const canInspectCmpInsight = (item) => {
       if (!item.in_target) return false;
       const queries = (state.detail && state.detail.queries) || [];
       const httpReqs = (state.detail && state.detail.http_requests) || [];
+      const errors = (state.detail && state.detail.errors) || [];
       const symbols = (state.detail && state.detail.symbols) || {};
       const hasNodes = (item.target_related_nodes || []).some((id) => state.nodesById.has(id));
       const hasQueries = (item.target_related_queries || []).some((q) => q >= 0 && q < queries.length);
       const hasHttp = (item.target_related_http || []).some((h) => h >= 0 && h < httpReqs.length);
+      const hasErrors = (item.target_related_errors || []).some((e) => e >= 0 && e < errors.length);
       const hasSyms = (item.target_related_symbols || []).some((id) => Boolean(symbols[String(id)]));
+      if (item.category === "errors") return hasErrors || errors.length > 0;
       if (item.category === "database") return hasQueries || queries.length > 0;
       if (item.category === "network") return hasHttp || httpReqs.length > 0;
       if (item.category === "memory") return detailHasMemory() || hasNodes || hasSyms;
@@ -4287,6 +4690,20 @@
           <div class="kpi-delta neutral">${cmp.base.http_count || 0} &rarr; ${cmp.target.http_count || 0} req · sum ${fmtSignedDur(del.total_http_ns || 0)} · err ${fmtSignedInt(del.http_errors || 0)}</div>
         </div>
         <div class="kpi">
+          <div class="kpi-label">Errors Diff</div>
+          ${
+            errorsComparable && del.total_errors !== null && del.total_errors !== undefined
+              ? `<div class="kpi-value ${deltaClass(del.total_errors)}">${fmtSignedInt(del.total_errors)}</div>
+                 <div class="kpi-delta neutral">${cmp.base.error_count || 0} &rarr; ${cmp.target.error_count || 0} · uncaught ${fmtSignedInt(del.uncaught_errors || 0)}</div>`
+              : `<div class="kpi-value muted">N/A</div>
+                 <div class="kpi-delta neutral">${
+                   meta.base_has_error_capture === false || meta.target_has_error_capture === false
+                     ? "unavailable (pre-v5 trace)"
+                     : "incomplete (error capture truncated)"
+                 }</div>`
+          }
+        </div>
+        <div class="kpi">
           <div class="kpi-label">Insights Diff</div>
           <div class="kpi-value ${insKpiCls}">${insKpiVal}</div>
           <div class="kpi-delta neutral">${insKpiSub}</div>
@@ -4296,6 +4713,7 @@
       ${insightsSection}
       ${sqlSection}
       ${httpSection}
+      ${errSection}
 
       <div class="compare-section-head">
         <h3>Function Diff (${fnRows.length})</h3>
@@ -4529,6 +4947,7 @@
       network: "Network",
       php: "PHP Execution",
       memory: "Memory",
+      errors: "Errors & Exceptions",
       mixed: "Mixed",
       none: "Healthy",
     };
@@ -4539,20 +4958,29 @@
     const detail = state.detail;
     const queries = (detail && detail.queries) || [];
     const httpReqs = (detail && detail.http_requests) || [];
+    const errors = (detail && detail.errors) || [];
     const symbols = (detail && detail.symbols) || {};
     const relNodes = (d.related_nodes || []).filter((id) => state.nodesById.has(id));
     const relQueries = (d.related_queries || []).filter((i) => i >= 0 && i < queries.length);
     const relHttp = (d.related_http || []).filter((i) => i >= 0 && i < httpReqs.length);
     const relSymbols = (d.related_symbols || []).filter((id) => Boolean(symbols[String(id)]));
-    return { relNodes, relQueries, relHttp, relSymbols };
+    const relErrors = (d.related_errors || []).filter((i) => i >= 0 && i < errors.length);
+    return { relNodes, relQueries, relHttp, relSymbols, relErrors };
   }
 
   function buildInsightActionsHtml(d, idx) {
-    const { relNodes, relQueries, relHttp, relSymbols } = validRelatedForDiagnostic(d);
+    const { relNodes, relQueries, relHttp, relSymbols, relErrors } = validRelatedForDiagnostic(d);
     const hasMem = detailHasMemory();
     const btns = [];
 
-    if (d.category === "database") {
+    if (d.category === "errors") {
+      if (relErrors.length > 0 || ((state.detail && state.detail.errors) || []).length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="errors" data-ins-idx="${idx}">View Errors</button>`);
+      }
+      if (relErrors.length > 0) {
+        btns.push(`<button class="btn btn-sm" data-ins-action="timeline-errors" data-ins-idx="${idx}">Jump to Timeline</button>`);
+      }
+    } else if (d.category === "database") {
       if (relQueries.length > 0 || ((state.detail && state.detail.queries) || []).length > 0) {
         btns.push(`<button class="btn btn-sm" data-ins-action="database" data-ins-idx="${idx}">View Queries</button>`);
       }
@@ -4694,7 +5122,7 @@
         : "";
 
     // Build category and severity counts; auto-reset filter if active filter has 0 items.
-    const catCounts = { all: allDiags.length, database: 0, network: 0, php: 0, memory: 0, request: 0 };
+    const catCounts = { all: allDiags.length, errors: 0, database: 0, network: 0, php: 0, memory: 0, request: 0 };
     const sevCounts = { all: allDiags.length, critical: 0, warning: 0, info: 0 };
     for (const item of allDiags) {
       if (catCounts[item.category] !== undefined) catCounts[item.category]++;
@@ -4709,6 +5137,7 @@
 
     const catDefs = [
       ["all", "All"],
+      ["errors", "Errors"],
       ["database", "Database"],
       ["network", "Network"],
       ["php", "PHP"],
@@ -4883,7 +5312,35 @@
     if (!state.detail || !state.diagnosisData) return;
     const d = (state.diagnosisData.diagnostics || [])[diagIdx];
     if (!d) return;
-    const { relNodes, relQueries, relHttp, relSymbols } = validRelatedForDiagnostic(d);
+    const { relNodes, relQueries, relHttp, relSymbols, relErrors } = validRelatedForDiagnostic(d);
+
+    if (action === "errors") {
+      state.highlightedErrorIndices = new Set(relErrors);
+      state.dirtyTabs.errors = true;
+      activateTab("errors");
+      const firstRow = els.errListBody && els.errListBody.querySelector("tr.row-highlight");
+      if (firstRow) firstRow.scrollIntoView({ block: "center" });
+      return;
+    }
+
+    if (action === "timeline-errors" && relErrors.length > 0) {
+      const errs = state.detail.errors || [];
+      const firstErr = errs[relErrors[0]];
+      if (!firstErr) return;
+      if (state.viewMode !== "timeline") setViewMode("timeline");
+      const totalDur = activeTotalDurNs();
+      const pad = Math.max(totalDur * 0.06, 50_000);
+      state.selectedSpan = { type: "err", errIdx: relErrors[0] };
+      state.rangeSelect = null;
+      state.dirtyTabs.flame = true;
+      activateTab("flame");
+      renderSpanInspector();
+      zoomToSelectedSpan(
+        Math.max(0, firstErr.timestamp_ns - pad),
+        Math.min(totalDur, firstErr.timestamp_ns + pad)
+      );
+      return;
+    }
 
     if (action === "database") {
       state.highlightedQueryIndices = new Set(relQueries);
@@ -5058,7 +5515,11 @@
     const prev = state.quickFilter;
     state.quickFilter = btn.dataset.qfilter;
     renderTraceList();
-    if ((prev === "pinned" || state.quickFilter === "pinned") && !state.livePaused) {
+    if (
+      (prev === "pinned" || state.quickFilter === "pinned" ||
+       prev === "errors" || state.quickFilter === "errors") &&
+      !state.livePaused
+    ) {
       fetchTraces(false, false);
     }
   });
@@ -5104,7 +5565,7 @@
       state.dirtyTabs.compare = true;
       renderTraceList();
       renderDetail();
-      if (!state.baseline.mem_loaded) {
+      if (!state.baseline.mem_loaded || !state.baseline.err_loaded) {
         hydrateBaselineMemory(baseId);
       }
     }
@@ -5166,9 +5627,17 @@
           related_queries: item.target_related_queries || [],
           related_http: item.target_related_http || [],
           related_symbols: item.target_related_symbols || [],
+          related_errors: item.target_related_errors || [],
         };
-        const { relNodes, relQueries, relHttp, relSymbols } = validRelatedForDiagnostic(syntheticDiag);
-        if (item.category === "database") {
+        const { relNodes, relQueries, relHttp, relSymbols, relErrors } =
+          validRelatedForDiagnostic(syntheticDiag);
+        if (item.category === "errors") {
+          state.highlightedErrorIndices = new Set(relErrors);
+          state.dirtyTabs.errors = true;
+          activateTab("errors");
+          const r = els.errListBody && els.errListBody.querySelector("tr.row-highlight");
+          if (r) r.scrollIntoView({ block: "center" });
+        } else if (item.category === "database") {
           if (relQueries.length > 0) {
             state.highlightedQueryIndices = new Set(relQueries);
             state.dirtyTabs.database = true;
@@ -5400,6 +5869,7 @@
     state.highlightedQueryIndices.clear();
     state.highlightedHttpIndices.clear();
     state.highlightedHotspotSymbolIds.clear();
+    state.highlightedErrorIndices.clear();
     updatePauseButton();
     state.selectedId = null;
     state.detail = null;
@@ -5529,6 +5999,13 @@
       activateTab("database");
     } else if (act === "jump-net") {
       activateTab("network");
+    } else if (act === "jump-errors") {
+      activateTab("errors");
+    } else if (act === "copy-err-stack" && state.selectedSpan && state.selectedSpan.type === "err") {
+      const er = (state.detail.errors || [])[state.selectedSpan.errIdx];
+      if (er) {
+        copyText(`${er.type}: ${er.message}\n${er.stack_trace || ""}`, "Copied stack trace");
+      }
     } else if (act === "find-in-timeline" && state.selectedSpan && state.selectedSpan.type === "agg") {
       const a = activeAggLayout().byId.get(state.selectedSpan.aggId);
       const sym = a && state.detail.symbols[String(a.symbol_id)];
@@ -5670,6 +6147,38 @@
     renderSpanInspector();
     zoomToSelectedSpan(Math.max(0, h.start_ns - pad), Math.min(totalDur, hEnd + pad));
   });
+
+  if (els.errListBody) {
+    els.errListBody.addEventListener("click", (e) => {
+      const copyBtn = e.target.closest("[data-copy-err]");
+      if (copyBtn && state.detail && state.detail.errors) {
+        e.stopPropagation();
+        const er = state.detail.errors[Number(copyBtn.dataset.copyErr)];
+        if (er) {
+          copyText(`${er.type}: ${er.message}\n${er.stack_trace || ""}`, "Copied stack trace");
+        }
+        return;
+      }
+      if (e.target.closest("details") || e.target.closest("summary")) return;
+      const row = e.target.closest("tr[data-err-idx]");
+      if (!row || !state.detail || !state.detail.errors) return;
+      const idx = Number(row.dataset.errIdx);
+      const er = state.detail.errors[idx];
+      if (!er) return;
+      if (state.viewMode !== "timeline") setViewMode("timeline");
+      const totalDur = activeTotalDurNs();
+      const pad = Math.max(totalDur * 0.06, 50_000);
+      state.selectedSpan = { type: "err", errIdx: idx };
+      state.rangeSelect = null;
+      state.dirtyTabs.flame = true;
+      activateTab("flame");
+      renderSpanInspector();
+      zoomToSelectedSpan(
+        Math.max(0, er.timestamp_ns - pad),
+        Math.min(totalDur, er.timestamp_ns + pad)
+      );
+    });
+  }
 
   // Hotspots tab interactions
   document.querySelectorAll(".data-table th[data-sort]").forEach((th) => {
@@ -5872,6 +6381,14 @@
         `<span class="muted">${esc(loc)}</span><br>` +
         `DNS ${fmtDur(h.dns_ns)} · TCP ${fmtDur(h.connect_ns)} · TLS ${fmtDur(h.tls_ns)} · TTFB ${fmtDur(h.ttfb_ns)} · DL ${fmtDur(h.download_ns)}<br>` +
         `total: <strong>${fmtDur(h.duration_ns)}</strong> · &uarr;${fmtBytes(h.upload_bytes)} / &darr;${fmtBytes(h.download_bytes)}`;
+    } else if (hit.err) {
+      const er = hit.err;
+      const loc = er.origin_file ? `${er.origin_file}:${er.origin_line}` : er.file ? `${er.file}:${er.line}` : "";
+      els.tooltip.innerHTML =
+        `<strong>${esc(er.type)}</strong> ${errorSeverityBadgeHtml(er)}${er.uncaught ? ' <span class="badge badge-err">UNCAUGHT</span>' : ""}<br>` +
+        (loc ? `<span class="muted">${esc(loc)}</span><br>` : "") +
+        `time: ${fmtMs(er.timestamp_ns)} ms<br>` +
+        `${esc((er.message || "").slice(0, 220))}`;
     } else {
       const n = hit.node;
       const s = hit.sym;
@@ -5915,6 +6432,8 @@
       state.selectedSpan = { type: "sql", queryIdx: hit.queryIdx };
     } else if (hit.http) {
       state.selectedSpan = { type: "http", httpIdx: hit.httpIdx };
+    } else if (hit.err) {
+      state.selectedSpan = { type: "err", errIdx: hit.errIdx };
     } else {
       state.selectedSpan = { type: "php", nodeId: hit.node.id };
     }
@@ -6237,6 +6756,10 @@
     }
     if (key === "7") {
       activateTab("insights");
+      return;
+    }
+    if (key === "8") {
+      activateTab("errors");
       return;
     }
 
