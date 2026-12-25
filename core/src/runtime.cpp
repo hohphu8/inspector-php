@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "inspector/clock.hpp"
+#include "inspector/query.hpp"
 #include "inspector/socket_transport.hpp"
 #include "inspector/trace_format.hpp"
 
@@ -58,13 +59,42 @@ bool Runtime::init(uint32_t buffer_capacity, bool memory_enabled) noexcept {
     errors_.clear();
     socket_sent_count_ = 0;
     socket_failed_count_ = 0;
+    suppressed_count_ = 0;
     pid_ = static_cast<uint32_t>(::getpid());
+    seed_prng();
     current_mode_ = Mode::AlwaysOn;
+    trigger_cfg_ = TriggerConfig{};
+    head_decision_ = HeadTriggerDecision{};
+    last_trigger_reasons_ = 0;
+    trigger_policy_active_ = false;
+    manual_triggered_ = false;
     request_active_ = false;
     trace_incomplete_ = false;
     memory_enabled_ = memory_enabled;
     initialized_ = true;
     return true;
+}
+
+void Runtime::seed_prng() noexcept {
+    uint64_t s = (static_cast<uint64_t>(pid_) << 32) ^ monotonic_now_ns() ^ wall_now_ns();
+    // SplitMix64 avalanche to ensure non-zero well-mixed state even on low-entropy clocks.
+    s += 0x9e3779b97f4a7c15ULL;
+    s = (s ^ (s >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    s = (s ^ (s >> 27)) * 0x94d049bb133111ebULL;
+    s = s ^ (s >> 31);
+    prng_state_ = (s != 0) ? s : 0x2545f4914f6cdd1dULL;
+}
+
+uint64_t Runtime::next_random_u64() noexcept {
+    if (prng_state_ == 0) {
+        seed_prng();
+    }
+    uint64_t x = prng_state_;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    prng_state_ = x;
+    return x * 0x2545f4914f6cdd1dULL;
 }
 
 void Runtime::shutdown() noexcept {
@@ -128,13 +158,15 @@ void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_byt
     }
 
     // PHP-FPM forks workers after MINIT; refresh PID per request so workers
-    // never collide on trace filenames or request counters.
+    // never collide on trace filenames, request counters, or PRNG streams.
     const auto current_pid = static_cast<uint32_t>(::getpid());
     if (pid_ != current_pid) {
         pid_ = current_pid;
         request_count_ = 0;
         socket_sent_count_ = 0;
         socket_failed_count_ = 0;
+        suppressed_count_ = 0;
+        seed_prng();
     }
 
     buffer_.reset();
@@ -168,6 +200,13 @@ void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_byt
     next_fiber_id_ = 1;
     last_trace_path_.clear();
     current_mode_ = mode;
+    trigger_policy_active_ = false;
+    manual_triggered_ = false;
+    has_active_error_ = false;
+    head_decision_ = HeadTriggerDecision{};
+    head_decision_.should_record = enabled;
+    head_decision_.force_emit = enabled;
+    last_trigger_reasons_ = 0;
     request_active_ = enabled;
     trace_incomplete_ = false;
     request_start_ns_ = 0;
@@ -193,6 +232,64 @@ void Runtime::on_request_begin(bool enabled, Mode mode, int64_t start_memory_byt
     } else {
         buffer_.push(begin_ev);
     }
+}
+
+bool Runtime::on_request_begin_triggered(bool enabled,
+                                         Mode mode,
+                                         int64_t start_memory_bytes,
+                                         const TriggerConfig& cfg,
+                                         std::string_view uri,
+                                         std::string_view header_value,
+                                         std::string_view query_value,
+                                         std::string_view cookie_value) noexcept {
+    if (!initialized_) {
+        return false;
+    }
+
+    // Refresh PID and PRNG before head sampling so forked PHP-FPM workers
+    // always produce independent random sampling sequences.
+    const auto current_pid = static_cast<uint32_t>(::getpid());
+    if (pid_ != current_pid) {
+        pid_ = current_pid;
+        request_count_ = 0;
+        socket_sent_count_ = 0;
+        socket_failed_count_ = 0;
+        suppressed_count_ = 0;
+        seed_prng();
+    }
+
+    if (!enabled) {
+        on_request_begin(false, mode, start_memory_bytes);
+        trigger_cfg_ = cfg;
+        trigger_policy_active_ = true;
+        head_decision_ = HeadTriggerDecision{};
+        head_decision_.effective_mode = resolve_effective_trigger_mode(cfg);
+        head_decision_.should_record = false;
+        head_decision_.force_emit = false;
+        return false;
+    }
+
+    const HeadTriggerDecision decision = evaluate_head_trigger(
+        cfg, uri, header_value, query_value, cookie_value, next_random_u64());
+    on_request_begin(decision.should_record, mode, start_memory_bytes);
+    trigger_cfg_ = cfg;
+    head_decision_ = decision;
+    trigger_policy_active_ = true;
+    manual_triggered_ = false;
+    last_trigger_reasons_ = decision.head_reasons;
+    if (!decision.should_record) {
+        ++suppressed_count_;
+    }
+    return decision.should_record;
+}
+
+bool Runtime::trigger_manual() noexcept {
+    if (!initialized_ || !request_active_) {
+        return false;
+    }
+    manual_triggered_ = true;
+    last_trigger_reasons_ |= static_cast<uint32_t>(TriggerReason::Manual);
+    return true;
 }
 
 void Runtime::on_request_end(const RequestMeta& meta) noexcept {
@@ -222,11 +319,53 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
         buffer_.push(end_ev);
     }
 
+    uint32_t trigger_flags = manual_triggered_ ? static_cast<uint32_t>(TriggerReason::Manual) : 0U;
+    if (trigger_policy_active_) {
+        bool has_n_plus_one = false;
+        if (trigger_cfg_.on_n_plus_one && !queries_.empty()) {
+            try {
+                const QueryAnalysis qa = analyze_queries(queries_);
+                has_n_plus_one = (qa.n_plus_one_groups > 0);
+            } catch (...) {
+                has_n_plus_one = false;
+            }
+        }
+
+        const TailTriggerDecision tail = evaluate_tail_trigger(trigger_cfg_,
+                                                               head_decision_,
+                                                               manual_triggered_,
+                                                               elapsed,
+                                                               meta.peak_memory_bytes,
+                                                               has_active_error_,
+                                                               has_n_plus_one);
+        trigger_flags = tail.trigger_reasons;
+        last_trigger_reasons_ = trigger_flags;
+        if (!tail.should_emit) {
+            ++suppressed_count_;
+            request_active_ = false;
+            return;
+        }
+    } else {
+        last_trigger_reasons_ = trigger_flags;
+    }
+
     const bool truncated = buffer_.truncated();
     const bool has_file_sink = !meta.trace_dir.empty();
     const bool has_socket_sink = !meta.socket_path.empty();
 
     if (has_file_sink || has_socket_sink) {
+        std::string sanitized_uri;
+        std::string_view emit_uri = meta.uri;
+        if (trigger_policy_active_ && !trigger_cfg_.query_param.empty() && !meta.uri.empty()) {
+            try {
+                sanitized_uri = redact_uri_query_param(meta.uri, trigger_cfg_.query_param);
+                emit_uri = sanitized_uri;
+            } catch (...) {
+                // Retain only the path if rewriting query parameters fails.
+                emit_uri = meta.uri.substr(0, meta.uri.find_first_of("?#"));
+            }
+        }
+
         uint8_t hdr_flags = static_cast<uint8_t>(TraceFlags::None);
         if (truncated) {
             hdr_flags |= static_cast<uint8_t>(TraceFlags::Truncated);
@@ -275,14 +414,15 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                 if (write_trace_file(path,
                                      header,
                                      meta.method,
-                                     meta.uri,
+                                     emit_uri,
                                      symbols_,
                                      buffer_.view(),
                                      queries_,
                                      http_requests_,
                                      mem_view,
                                      errors_,
-                                     redis_commands_)) {
+                                     redis_commands_,
+                                     trigger_flags)) {
                     last_trace_path_ = std::move(path);
                 }
             } catch (...) {
@@ -294,7 +434,7 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
             if (send_trace_unix_socket(meta.socket_path,
                                        header,
                                        meta.method,
-                                       meta.uri,
+                                       emit_uri,
                                        symbols_,
                                        buffer_.view(),
                                        meta.socket_timeout_ms,
@@ -302,7 +442,8 @@ void Runtime::on_request_end(const RequestMeta& meta) noexcept {
                                        http_requests_,
                                        mem_view,
                                        errors_,
-                                       redis_commands_)) {
+                                       redis_commands_,
+                                       trigger_flags)) {
                 ++socket_sent_count_;
             } else {
                 ++socket_failed_count_;
@@ -383,6 +524,11 @@ int64_t Runtime::on_error(ErrorKind kind,
     if (!request_active_) {
         return -1;
     }
+    const bool suppressed = (flags & static_cast<uint8_t>(ErrorFlags::Suppressed)) != 0;
+    const bool uncaught = (flags & static_cast<uint8_t>(ErrorFlags::Uncaught)) != 0;
+    if (!suppressed || uncaught) {
+        has_active_error_ = true;
+    }
     if (errors_.size() >= kMaxErrorsPerRequest) {
         ++dropped_errors_;
         if (kind == ErrorKind::Exception) {
@@ -452,6 +598,7 @@ void Runtime::mark_error_uncaught(uint32_t error_idx) noexcept {
     auto& rec = errors_[error_idx];
     rec.flags = static_cast<uint8_t>(rec.flags | static_cast<uint8_t>(ErrorFlags::Uncaught));
     rec.severity = ErrorSeverity::Fatal;
+    has_active_error_ = true;
 }
 
 void Runtime::mark_error_fatal(uint32_t error_idx) noexcept {
@@ -459,6 +606,7 @@ void Runtime::mark_error_fatal(uint32_t error_idx) noexcept {
         return;
     }
     errors_[error_idx].severity = ErrorSeverity::Fatal;
+    has_active_error_ = true;
 }
 
 bool Runtime::try_mark_uncaught_exception(std::string_view file,
@@ -571,6 +719,8 @@ bool Runtime::try_mark_uncaught_exception(std::string_view file,
         if (chosen->error_idx >= 0 &&
             static_cast<size_t>(chosen->error_idx) < errors_.size()) {
             mark_error_uncaught(static_cast<uint32_t>(chosen->error_idx));
+        } else {
+            has_active_error_ = true;
         }
         // Even when chosen->error_idx == -1 (dropped at cap), return true so we do not
         // duplicate the wrapper E_ERROR or falsely promote an earlier caught exception.
@@ -657,6 +807,12 @@ int64_t Runtime::on_redis_end(uintptr_t frame_ptr,
     if (cancel) {
         return -1;
     }
+    uint8_t flags = static_cast<uint8_t>(pending.flags | result_flags);
+    if ((flags & static_cast<uint8_t>(RedisFlags::Error)) != 0) {
+        has_active_error_ = true;
+        flags = static_cast<uint8_t>(flags & ~static_cast<uint8_t>(RedisFlags::Hit) &
+                                     ~static_cast<uint8_t>(RedisFlags::Miss));
+    }
     if (redis_commands_.size() >= kMaxRedisCommandsPerRequest) {
         ++dropped_redis_;
         return -1;
@@ -670,11 +826,6 @@ int64_t Runtime::on_redis_end(uintptr_t frame_ptr,
     const uint64_t now = monotonic_now_ns();
     const uint64_t end_ns = (now >= request_start_ns_) ? (now - request_start_ns_) : 0;
     const uint64_t dur_ns = (end_ns >= pending.start_ns) ? (end_ns - pending.start_ns) : 0;
-    uint8_t flags = static_cast<uint8_t>(pending.flags | result_flags);
-    if ((flags & static_cast<uint8_t>(RedisFlags::Error)) != 0) {
-        flags = static_cast<uint8_t>(flags & ~static_cast<uint8_t>(RedisFlags::Hit) &
-                                     ~static_cast<uint8_t>(RedisFlags::Miss));
-    }
     try {
         const int64_t out_idx = static_cast<int64_t>(redis_commands_.size());
         redis_commands_.push_back(RedisRecord{
@@ -753,6 +904,7 @@ void Runtime::on_pdo_prepare_end(uintptr_t frame_ptr,
             }
             if (is_error) {
                 if (!it->sql.empty()) {
+                    has_active_error_ = true;
                     if (queries_.size() >= kMaxQueriesPerRequest) {
                         ++dropped_queries_;
                     } else {
@@ -870,28 +1022,33 @@ int64_t Runtime::on_pdo_query_end(uintptr_t frame_ptr,
                     if (!is_error) {
                         ++dropped_queries_;
                     }
-                } else if (queries_.size() >= kMaxQueriesPerRequest) {
-                    ++dropped_queries_;
                 } else {
-                    try {
-                        QueryRecord rec;
-                        rec.start_ns = it->start_ns;
-                        rec.duration_ns =
-                            (end_ns >= it->start_ns) ? (end_ns - it->start_ns) : 0;
-                        rec.origin_line = it->origin_line;
-                        rec.op = it->op;
-                        rec.flags = static_cast<uint8_t>(
-                            (is_error ? static_cast<uint8_t>(QueryFlags::Error)
-                                      : static_cast<uint8_t>(QueryFlags::None)) |
-                            it->driver_flags);
-                        rec.sql = std::move(it->sql);
-                        rec.origin_file = std::move(it->origin_file);
-                        rec.origin_func = std::move(it->origin_func);
-                        recorded_idx = static_cast<int64_t>(queries_.size());
-                        queries_.push_back(std::move(rec));
-                    } catch (...) {
-                        recorded_idx = -1;
+                    if (is_error) {
+                        has_active_error_ = true;
+                    }
+                    if (queries_.size() >= kMaxQueriesPerRequest) {
                         ++dropped_queries_;
+                    } else {
+                        try {
+                            QueryRecord rec;
+                            rec.start_ns = it->start_ns;
+                            rec.duration_ns =
+                                (end_ns >= it->start_ns) ? (end_ns - it->start_ns) : 0;
+                            rec.origin_line = it->origin_line;
+                            rec.op = it->op;
+                            rec.flags = static_cast<uint8_t>(
+                                (is_error ? static_cast<uint8_t>(QueryFlags::Error)
+                                          : static_cast<uint8_t>(QueryFlags::None)) |
+                                it->driver_flags);
+                            rec.sql = std::move(it->sql);
+                            rec.origin_file = std::move(it->origin_file);
+                            rec.origin_func = std::move(it->origin_func);
+                            recorded_idx = static_cast<int64_t>(queries_.size());
+                            queries_.push_back(std::move(rec));
+                        } catch (...) {
+                            recorded_idx = -1;
+                            ++dropped_queries_;
+                        }
                     }
                 }
             }
@@ -903,10 +1060,17 @@ int64_t Runtime::on_pdo_query_end(uintptr_t frame_ptr,
 }
 
 void Runtime::mark_query_error(uint32_t query_idx) noexcept {
-    if (!request_active_ || query_idx >= queries_.size()) {
+    if (!request_active_) {
         return;
     }
-    queries_[query_idx].flags |= static_cast<uint8_t>(QueryFlags::Error);
+    // UINT32_MAX denotes a successful multi_query with no stored record.
+    if (query_idx != UINT32_MAX) {
+        if (query_idx >= queries_.size()) {
+            return;
+        }
+        queries_[query_idx].flags |= static_cast<uint8_t>(QueryFlags::Error);
+    }
+    has_active_error_ = true;
 }
 
 void Runtime::record_dropped_query() noexcept {
@@ -1001,6 +1165,12 @@ void Runtime::record_http_completion(uint64_t start_ns,
     // or recording handle reuse.
     if (!is_http_transfer(res.scheme, res.raw_url)) {
         return;
+    }
+
+    const bool is_http_error = res.is_error || extra_error || res.curl_errno != 0 ||
+                               res.status_code == 0 || res.status_code >= 400;
+    if (is_http_error) {
+        has_active_error_ = true;
     }
 
     bool handle_reused = res.handle_reused;
@@ -1396,14 +1566,20 @@ RuntimeStats Runtime::stats() const noexcept {
         .memory_sample_count = static_cast<uint64_t>(buffer_.memory_view().size()),
         .socket_sent_count = socket_sent_count_,
         .socket_failed_count = socket_failed_count_,
+        .suppressed_count = suppressed_count_,
         .buffer_capacity = static_cast<uint32_t>(buffer_.capacity()),
         .event_size = static_cast<uint32_t>(sizeof(Event)),
         .pid = pid_,
+        .trigger_reasons = last_trigger_reasons_,
         .active = request_active_,
         .incomplete = trace_incomplete_ || (buffer_.dropped() > 0) || (dropped_queries_ > 0) ||
                       (dropped_http_ > 0) || (dropped_errors_ > 0) || (dropped_redis_ > 0),
         .memory_enabled = memory_enabled_,
+        .head_triggered = head_decision_.head_triggered,
+        .sampled = head_decision_.sampled,
+        .excluded_by_uri = head_decision_.excluded_by_uri,
         .mode = current_mode_,
+        .trigger_mode = head_decision_.effective_mode,
     };
 }
 

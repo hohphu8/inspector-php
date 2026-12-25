@@ -50,7 +50,8 @@ bool serialize_trace(const TraceHeader& header_in,
                      std::span<const HttpRecord> http_requests,
                      std::span<const int64_t> memory_samples,
                      std::span<const ErrorRecord> errors,
-                     std::span<const RedisRecord> redis_commands) noexcept {
+                     std::span<const RedisRecord> redis_commands,
+                     uint32_t trigger_flags) noexcept {
     try {
         const size_t method_len = std::min(method.size(), kMaxStringLen);
         const size_t uri_len = std::min(uri.size(), kMaxStringLen);
@@ -130,6 +131,7 @@ bool serialize_trace(const TraceHeader& header_in,
             total_size += std::min(r.origin_file.size(), kMaxStringLen);
             total_size += std::min(r.origin_func.size(), kMaxStringLen);
         }
+        total_size += sizeof(uint32_t);  // v7 trigger_flags
 
         out.clear();
         out.reserve(total_size);
@@ -292,6 +294,8 @@ bool serialize_trace(const TraceHeader& header_in,
             append_bytes(out, r.origin_func.data(), ofunc_len);
         }
 
+        append_bytes(out, &trigger_flags, sizeof(trigger_flags));
+
         return true;
     } catch (...) {
         out.clear();
@@ -316,6 +320,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
             header.version != kTraceFormatVersionV3 &&
             header.version != kTraceFormatVersionV4 &&
             header.version != kTraceFormatVersionV5 &&
+            header.version != kTraceFormatVersionV6 &&
             header.version != kTraceFormatVersion) {
             return false;
         }
@@ -561,7 +566,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         }
 
         std::vector<RedisRecord> redis_commands;
-        if (header.version >= kTraceFormatVersion) {
+        if (header.version >= kTraceFormatVersionV6) {
             if (bytes.size() - pos < sizeof(uint32_t)) {
                 return false;
             }
@@ -618,6 +623,15 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
             }
         }
 
+        uint32_t trigger_flags = 0;
+        if (header.version >= kTraceFormatVersion) {
+            if (bytes.size() - pos < sizeof(trigger_flags)) {
+                return false;
+            }
+            std::memcpy(&trigger_flags, bytes.data() + pos, sizeof(trigger_flags));
+            pos += sizeof(trigger_flags);
+        }
+
         if (pos != bytes.size()) {
             return false;
         }
@@ -632,6 +646,7 @@ bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept 
         out.memory_samples = std::move(memory_samples);
         out.errors = std::move(errors);
         out.redis_commands = std::move(redis_commands);
+        out.trigger_flags = trigger_flags;
         return true;
     } catch (...) {
         return false;
@@ -648,7 +663,8 @@ bool write_trace_file(std::string_view path,
                       std::span<const HttpRecord> http_requests,
                       std::span<const int64_t> memory_samples,
                       std::span<const ErrorRecord> errors,
-                      std::span<const RedisRecord> redis_commands) noexcept {
+                      std::span<const RedisRecord> redis_commands,
+                      uint32_t trigger_flags) noexcept {
     if (path.empty()) {
         return false;
     }
@@ -664,7 +680,8 @@ bool write_trace_file(std::string_view path,
                          http_requests,
                          memory_samples,
                          errors,
-                         redis_commands)) {
+                         redis_commands,
+                         trigger_flags)) {
         return false;
     }
 

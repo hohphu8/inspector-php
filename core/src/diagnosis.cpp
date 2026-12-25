@@ -694,7 +694,7 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
          (trace.header.flags & static_cast<uint8_t>(TraceFlags::ErrorsTruncated)) != 0);
     const bool redis_truncated =
         analysis.redis_truncated ||
-        ((trace.header.version == 0 || trace.header.version >= kTraceFormatVersion) &&
+        ((trace.header.version == 0 || trace.header.version >= kTraceFormatVersionV6) &&
          (trace.header.flags & static_cast<uint8_t>(TraceFlags::RedisTruncated)) != 0);
     const bool any_truncated =
         events_truncated || db_truncated || http_truncated || errors_truncated || redis_truncated;

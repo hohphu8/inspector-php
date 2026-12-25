@@ -52,7 +52,7 @@ AnalysisResult analyze_trace(const TraceData& trace) {
         (trace.header.version == 0 || trace.header.version >= kTraceFormatVersionV5) &&
         (trace.header.flags & static_cast<uint8_t>(TraceFlags::ErrorsTruncated)) != 0;
     const bool redis_truncated =
-        (trace.header.version == 0 || trace.header.version >= kTraceFormatVersion) &&
+        (trace.header.version == 0 || trace.header.version >= kTraceFormatVersionV6) &&
         (trace.header.flags & static_cast<uint8_t>(TraceFlags::RedisTruncated)) != 0;
     const bool has_memory =
         !trace.memory_samples.empty() && trace.memory_samples.size() == trace.events.size();

@@ -208,9 +208,9 @@ InsightCompareSummary compare_diagnoses(const TraceData& base_trace,
     const bool target_has_err_capture =
         (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV5);
     const bool base_has_redis_capture =
-        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersion);
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersionV6);
     const bool target_has_redis_capture =
-        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersion);
+        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV6);
     const bool mode_mismatch = base_trace.header.mode != target_trace.header.mode;
     const bool mem_comparable = base_analysis.has_memory && target_analysis.has_memory;
     const DiagnosisConfig default_cfg{};
@@ -657,9 +657,9 @@ CompareResult compare_traces(const TraceData& base_trace,
                                          base_analysis.error_analysis.warning_count);
     }
     res.base_has_redis_capture =
-        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersion);
+        (base_trace.header.version == 0 || base_trace.header.version >= kTraceFormatVersionV6);
     res.target_has_redis_capture =
-        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersion);
+        (target_trace.header.version == 0 || target_trace.header.version >= kTraceFormatVersionV6);
     res.redis_comparable = res.base_has_redis_capture && res.target_has_redis_capture &&
                            !res.base_redis_truncated && !res.target_redis_truncated;
     if (res.redis_comparable) {

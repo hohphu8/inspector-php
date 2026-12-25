@@ -1,5 +1,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include "inspector/runtime.hpp"
 #include "inspector/symbol_table.hpp"
 #include "inspector/trace_format.hpp"
+#include "inspector/trigger.hpp"
 
 #define CHECK(cond)                                                                        \
     do {                                                                                   \
@@ -711,8 +713,8 @@ void test_trace_v2_queries_and_v1_compat() {
 
     // Verify backward compatibility with .itrace v2 payloads (version=2, queries, no http/error sections).
     std::vector<uint8_t> v2_bytes = bytes;
-    CHECK(v2_bytes.size() >= 8);
-    v2_bytes.resize(v2_bytes.size() - 12);  // drop v3 http_count=0, v5 error_count=0, v6 redis_count=0
+    CHECK(v2_bytes.size() >= 16);
+    v2_bytes.resize(v2_bytes.size() - 16);  // drop v3 http_count=0, v5 error_count=0, v6 redis_count=0, v7 trigger_flags=0
     v2_bytes[8] = 2;
     v2_bytes[9] = 0;
     inspector::TraceData v2_decoded;
@@ -725,7 +727,7 @@ void test_trace_v2_queries_and_v1_compat() {
     std::vector<uint8_t> v1_bytes;
     CHECK(inspector::serialize_trace(
         hdr, "GET", "/legacy", rt.symbols(), rt.buffer().view(), v1_bytes));
-    v1_bytes.resize(v1_bytes.size() - 12);  // drop v3 http_count=0, v5 error_count=0, v6 redis_count=0
+    v1_bytes.resize(v1_bytes.size() - 16);  // drop v3 http_count=0, v5 error_count=0, v6 redis_count=0, v7 trigger_flags=0
     v1_bytes[8] = 1;                       // version = 1 (little-endian uint16)
     v1_bytes[9] = 0;
     inspector::TraceData v1_decoded;
@@ -1981,8 +1983,8 @@ void test_trace_v4_memory_codec_and_compat() {
 
         // 5. Backward-compatible v3 decode: patch version=3 (and set bit 4 to verify v3 ignores it).
         auto bytes_v3 = bytes_nomem;
-        CHECK(bytes_v3.size() >= 4);
-        bytes_v3.resize(bytes_v3.size() - 8);  // drop v5 error_count=0 and v6 redis_count=0
+        CHECK(bytes_v3.size() >= 12);
+        bytes_v3.resize(bytes_v3.size() - 12);  // drop v5 error_count=0, v6 redis_count=0, v7 trigger_flags=0
         inspector::TraceHeader h3{};
         std::memcpy(&h3, bytes_v3.data(), sizeof(h3));
         h3.version = inspector::kTraceFormatVersionV3;
@@ -4355,8 +4357,8 @@ void test_redis_v6_codec_analyzer_diagnosis_and_compare() {
         std::vector<uint8_t> v5_bytes;
         CHECK(serialize_trace(hc, "GET", "/clean", rt_clean.symbols(), rt_clean.buffer().view(),
                               v5_bytes));
-        CHECK(v5_bytes.size() >= sizeof(TraceHeader) + 4);
-        v5_bytes.resize(v5_bytes.size() - 4);
+        CHECK(v5_bytes.size() >= sizeof(TraceHeader) + 8);
+        v5_bytes.resize(v5_bytes.size() - 8);
         TraceHeader h5{};
         std::memcpy(&h5, v5_bytes.data(), sizeof(h5));
         h5.version = kTraceFormatVersionV5;
@@ -4369,6 +4371,323 @@ void test_redis_v6_codec_analyzer_diagnosis_and_compare() {
     }
 
     rt.shutdown();
+}
+
+void test_trigger_policy_and_v7_codec() {
+    using namespace inspector;
+
+    // 1. Constant-time token comparison and trigger value checks
+    CHECK(constant_time_equal("secret-123", "secret-123"));
+    CHECK(!constant_time_equal("secret-123", "secret-124"));
+    CHECK(!constant_time_equal("secret", "secret-123"));
+    CHECK(!constant_time_equal("", ""));
+    CHECK(matches_trigger_value("1", ""));
+    CHECK(matches_trigger_value("true", ""));
+    CHECK(matches_trigger_value(" YES ", ""));
+    CHECK(!matches_trigger_value("0", ""));
+    CHECK(!matches_trigger_value("false", ""));
+    CHECK(matches_trigger_value("tok_abc", "tok_abc"));
+    CHECK(!matches_trigger_value("1", "tok_abc"));
+    CHECK(!matches_trigger_value("tok_ab", "tok_abc"));
+
+    // 2. Glob / URI list matching (strips ?query and #fragment, handles multiple '*' safely)
+    CHECK(match_uri_glob("/api/v1/orders/42", "/api/*"));
+    CHECK(match_uri_glob("/api/v1/orders/42", "/api/*/orders/*"));
+    CHECK(!match_uri_glob("/health", "/api/*"));
+    CHECK(match_uri_glob("/a/b/c/d/e/f", "*a*b*c*d*e*f*"));
+    CHECK(match_uri_list("/health?probe=1", "/metrics, /health , /_debugbar/*"));
+    CHECK(match_uri_list("/_debugbar/open#top", "/metrics, /_debugbar/*"));
+    CHECK(!match_uri_list("/api/posts", "/metrics, /health"));
+
+    // 3. Header env key, query param, and cookie extraction
+    CHECK(header_name_to_env_key("X-Inspector-Profile") == "HTTP_X_INSPECTOR_PROFILE");
+    CHECK(header_name_to_env_key("HTTP_X_CUSTOM") == "HTTP_X_CUSTOM");
+    CHECK(extract_query_param("/api/orders?a=1&_inspector=tok%2B1&b=2#frag", "_inspector") ==
+          "tok+1");
+    CHECK(extract_query_param("foo=1&_prof", "_prof") == "1");
+    CHECK(extract_cookie_value("sid=abc; insp_key=\"sec=123\"; theme=dark", "insp_key") ==
+          "sec=123");
+    CHECK(extract_cookie_value("sid=abc", "insp_key").empty());
+
+    // 4. Auto mode resolution & head/tail trigger evaluation
+    {
+        TriggerConfig cfg{};
+        CHECK(resolve_effective_trigger_mode(cfg) == TriggerMode::Always);
+        const auto h = evaluate_head_trigger(cfg, "/api/home", "", "", "", 0);
+        CHECK(h.should_record && h.force_emit && h.head_reasons == 0);
+        const auto t = evaluate_tail_trigger(cfg, h, false, 1'000'000, 1024, false, false);
+        CHECK(t.should_emit && t.trigger_reasons == 0);
+    }
+    {
+        // Token-only auto -> OnDemand (skips normal traffic, captures authorized header/query/cookie)
+        TriggerConfig cfg{};
+        cfg.token = "topsecret";
+        cfg.query_param = "_prof";
+        cfg.cookie_name = "prof_ck";
+        cfg.exclude_uris = "/health";
+        CHECK(resolve_effective_trigger_mode(cfg) == TriggerMode::OnDemand);
+
+        const auto h_miss = evaluate_head_trigger(cfg, "/api/posts", "", "", "", 0);
+        CHECK(!h_miss.should_record && !h_miss.force_emit);
+
+        const auto h_bad = evaluate_head_trigger(cfg, "/api/posts", "wrong", "", "", 0);
+        CHECK(!h_bad.should_record);
+
+        const auto h_hdr = evaluate_head_trigger(cfg, "/health", "topsecret", "", "", 0);
+        CHECK(h_hdr.should_record && h_hdr.force_emit && h_hdr.head_triggered);
+        CHECK(h_hdr.head_reasons == static_cast<uint32_t>(TriggerReason::Manual));
+
+        const auto h_qry = evaluate_head_trigger(cfg, "/api/posts", "", "topsecret", "", 0);
+        CHECK(h_qry.should_record && h_qry.head_triggered);
+
+        const auto h_ck = evaluate_head_trigger(cfg, "/api/posts", "", "", "topsecret", 0);
+        CHECK(h_ck.should_record && h_ck.head_triggered);
+    }
+    {
+        // Tail rules auto -> Conditional (records non-excluded, emits only on threshold/error/N+1/manual)
+        TriggerConfig cfg{};
+        cfg.slow_ms = 200;
+        cfg.memory_mb = 64;
+        cfg.on_error = true;
+        cfg.on_n_plus_one = true;
+        cfg.exclude_uris = "/health,/metrics";
+        CHECK(resolve_effective_trigger_mode(cfg) == TriggerMode::Conditional);
+
+        const auto h_excl = evaluate_head_trigger(cfg, "/health", "", "", "", 0);
+        CHECK(!h_excl.should_record && h_excl.excluded_by_uri);
+
+        const auto h_ok = evaluate_head_trigger(cfg, "/api/orders", "", "", "", 0);
+        CHECK(h_ok.should_record && !h_ok.force_emit);
+
+        // Fast clean request -> suppressed!
+        const auto t_fast =
+            evaluate_tail_trigger(cfg, h_ok, false, 10'000'000ULL, 4ULL * 1024 * 1024, false, false);
+        CHECK(!t_fast.should_emit && t_fast.trigger_reasons == 0);
+
+        // Slow + error + N+1 + memory -> emits with all 4 reasons combined!
+        const auto t_all = evaluate_tail_trigger(
+            cfg, h_ok, false, 250'000'000ULL, 70ULL * 1024 * 1024, true, true);
+        CHECK(t_all.should_emit);
+        CHECK((t_all.trigger_reasons & static_cast<uint32_t>(TriggerReason::Slow)) != 0);
+        CHECK((t_all.trigger_reasons & static_cast<uint32_t>(TriggerReason::Memory)) != 0);
+        CHECK((t_all.trigger_reasons & static_cast<uint32_t>(TriggerReason::Error)) != 0);
+        CHECK((t_all.trigger_reasons & static_cast<uint32_t>(TriggerReason::NPlusOne)) != 0);
+        CHECK(format_trigger_reasons(t_all.trigger_reasons) == "slow, error, memory, n_plus_one");
+
+        // Programmatic inspector_trigger() -> forces emit with Manual
+        const auto t_man =
+            evaluate_tail_trigger(cfg, h_ok, true, 5'000'000ULL, 1024, false, false);
+        CHECK(t_man.should_emit);
+        CHECK(t_man.trigger_reasons == static_cast<uint32_t>(TriggerReason::Manual));
+    }
+    {
+        // Head sampling rate check
+        TriggerConfig cfg{};
+        cfg.sample_rate_set = true;
+        cfg.sample_rate = 0.25;
+        int hits = 0;
+        for (uint64_t i = 0; i < 1000; ++i) {
+            const uint64_t r = i * (UINT64_MAX / 1000ULL);
+            const auto h = evaluate_head_trigger(cfg, "/api/x", "", "", "", r);
+            if (h.should_record) {
+                CHECK(h.sampled);
+                CHECK(h.head_reasons == static_cast<uint32_t>(TriggerReason::Sampled));
+                ++hits;
+            }
+        }
+        CHECK(hits >= 245 && hits <= 255);
+    }
+
+    // 5. Runtime integration (suppress fast trace, emit N+1/manual trace) + .itrace v7 codec & v6 compat
+    {
+        const std::string dir = "/tmp/inspector_ck23_core_" + std::to_string(::getpid());
+        ::mkdir(dir.c_str(), 0755);
+
+        Runtime rt;
+        CHECK(rt.init(128));
+
+        TriggerConfig cfg{};
+        cfg.on_n_plus_one = true;
+        cfg.on_error = true;
+
+        // Request 1: clean -> suppressed (no .itrace file written)
+        CHECK(rt.on_request_begin_triggered(true, Mode::AlwaysOn, 0, cfg, "/clean", "", "", ""));
+        RequestMeta meta1{};
+        meta1.method = "GET";
+        meta1.uri = "/clean";
+        meta1.trace_dir = dir;
+        rt.on_request_end(meta1);
+        CHECK(rt.last_trace_path().empty());
+        CHECK(rt.stats().suppressed_count == 1);
+
+        // Request 2: N+1 SQL + manual trigger -> written as .itrace v7 with trigger_flags
+        CHECK(rt.on_request_begin_triggered(true, Mode::AlwaysOn, 0, cfg, "/n1", "", "", ""));
+        CHECK(rt.trigger_manual());
+        for (int i = 0; i < 4; ++i) {
+            const uintptr_t qf = 0x500 + static_cast<uintptr_t>(i);
+            rt.on_pdo_query_begin(qf, QueryOp::Execute, "SELECT * FROM t WHERE id = ?", 0, "/a.php", 10, "f");
+            rt.on_pdo_query_end(qf, false);
+        }
+        RequestMeta meta2{};
+        meta2.method = "GET";
+        meta2.uri = "/n1";
+        meta2.trace_dir = dir;
+        rt.on_request_end(meta2);
+        CHECK(!rt.last_trace_path().empty());
+
+        TraceData dec;
+        CHECK(read_trace_file(rt.last_trace_path(), dec));
+        CHECK(dec.header.version == kTraceFormatVersion);
+        CHECK((dec.trigger_flags & static_cast<uint32_t>(TriggerReason::Manual)) != 0);
+        CHECK((dec.trigger_flags & static_cast<uint32_t>(TriggerReason::NPlusOne)) != 0);
+
+        // Downgrade v7 -> v6 (strip trailing 4B trigger_flags) must decode cleanly with trigger_flags == 0
+        std::vector<uint8_t> v6_bytes;
+        CHECK(serialize_trace(dec.header, dec.method, dec.uri, rt.symbols(), rt.buffer().view(),
+                              v6_bytes, dec.queries, dec.http_requests, dec.memory_samples,
+                              dec.errors, dec.redis_commands, dec.trigger_flags));
+        CHECK(v6_bytes.size() >= sizeof(TraceHeader) + 4);
+        v6_bytes.resize(v6_bytes.size() - 4);
+        TraceHeader h6{};
+        std::memcpy(&h6, v6_bytes.data(), sizeof(h6));
+        h6.version = kTraceFormatVersionV6;
+        std::memcpy(v6_bytes.data(), &h6, sizeof(h6));
+        TraceData dec_v6;
+        CHECK(deserialize_trace(v6_bytes, dec_v6));
+        CHECK(dec_v6.header.version == kTraceFormatVersionV6);
+        CHECK(dec_v6.trigger_flags == 0);
+
+        ::unlink(rt.last_trace_path().c_str());
+
+        // 6. Regression A: URI trigger_query redaction (start/middle/end, repeated, percent-encoded,
+        //    fragment, and '?' inside other param values) + end-to-end Runtime URI redaction
+        CHECK(redact_uri_query_param("/api?_prof=sec", "_prof") == "/api");
+        CHECK(redact_uri_query_param("/api?_prof=sec&a=1", "_prof") == "/api?a=1");
+        CHECK(redact_uri_query_param("/api?a=1&_prof=sec&b=2", "_prof") == "/api?a=1&b=2");
+        CHECK(redact_uri_query_param("/api?a=1&_prof=sec", "_prof") == "/api?a=1");
+        CHECK(redact_uri_query_param("/api?a=1&%5Fprof=s1&_prof=s2&b=2#top", "_prof") ==
+              "/api?a=1&b=2#top");
+        CHECK(redact_uri_query_param("/return?_prof=sec&next=/home?tab=1", "_prof") ==
+              "/return?next=/home?tab=1");
+        CHECK(redact_uri_query_param("/api?_prof#frag", "_prof") == "/api#frag");
+        CHECK(redact_uri_query_param("/api?a=1&b=2", "_prof") == "/api?a=1&b=2");
+
+        // Regression E: raw query extraction preserves '?' inside other param values + encoded keys
+        CHECK(extract_query_param_from_raw("prof=1&next=/home?tab=1", "prof") == "1");
+        CHECK(extract_query_param_from_raw("%5Fprof=tok&next=/a?b=2", "_prof") == "tok");
+        CHECK(extract_query_param_from_uri("/return?prof=1&next=/home?tab=1", "prof") == "1");
+        CHECK(extract_query_param_from_uri("/prof", "prof").empty());
+
+        // Regression F: URI glob handles literal '*' inside path
+        CHECK(match_uri_glob("/assets/*all", "/assets/*"));
+        CHECK(match_uri_glob("/assets/*a*b", "/assets/*b"));
+        CHECK(match_uri_list("/assets/*all?v=1", "/assets/*"));
+
+        // Regression B: explicit Conditional with no tail rules records so inspector_trigger() works
+        {
+            TriggerConfig cond_cfg{};
+            cond_cfg.mode = TriggerMode::Conditional;
+            cond_cfg.query_param = "_prof";
+            cond_cfg.token = "tok123";
+            const auto h_cond = evaluate_head_trigger(cond_cfg, "/cond", "", "", "", 0);
+            CHECK(h_cond.should_record && !h_cond.force_emit);
+
+            // Without calling inspector_trigger(), clean conditional request is suppressed.
+            CHECK(rt.on_request_begin_triggered(true, Mode::AlwaysOn, 0, cond_cfg, "/cond", "", "", ""));
+            RequestMeta mc1{};
+            mc1.method = "GET";
+            mc1.uri = "/cond?_prof=tok123&keep=1";
+            mc1.trace_dir = dir;
+            rt.on_request_end(mc1);
+            CHECK(rt.last_trace_path().empty());
+
+            // Calling inspector_trigger() emits trace AND redacts _prof from stored URI.
+            CHECK(rt.on_request_begin_triggered(true, Mode::AlwaysOn, 0, cond_cfg, "/cond", "", "", ""));
+            CHECK(rt.trigger_manual());
+            rt.on_request_end(mc1);
+            CHECK(!rt.last_trace_path().empty());
+            TraceData dec_cond;
+            CHECK(read_trace_file(rt.last_trace_path(), dec_cond));
+            CHECK(dec_cond.uri == "/cond?keep=1");
+            CHECK(dec_cond.trigger_flags == static_cast<uint32_t>(TriggerReason::Manual));
+            ::unlink(rt.last_trace_path().c_str());
+        }
+
+        // Regression C: trigger_on_error accuracy beyond buffer caps (no false positive on >1024
+        // suppressed warnings; no false negative on 4097th SQL/HTTP/Redis error).
+        {
+            TriggerConfig err_cfg{};
+            err_cfg.on_error = true;
+
+            // C1: 1025 suppressed PHP warnings must NOT trigger error
+            CHECK(rt.on_request_begin_triggered(true, Mode::AlwaysOn, 0, err_cfg, "/supp", "", "", ""));
+            for (size_t i = 0; i < Runtime::kMaxErrorsPerRequest + 1; ++i) {
+                (void)rt.on_error(ErrorKind::PhpError, ErrorSeverity::Warning,
+                                  static_cast<uint8_t>(ErrorFlags::Suppressed), 2, "E_WARNING",
+                                  "suppressed", "/a.php", 1, "/a.php", 1, "f", "");
+            }
+            RequestMeta me{};
+            me.method = "GET";
+            me.uri = "/supp";
+            me.trace_dir = dir;
+            rt.on_request_end(me);
+            CHECK(rt.last_trace_path().empty());
+            CHECK(rt.stats().trigger_reasons == 0);
+
+            // C2: 4097th SQL error (dropped at cap) MUST trigger error
+            CHECK(rt.on_request_begin_triggered(true, Mode::AlwaysOn, 0, err_cfg, "/sqlcap", "", "", ""));
+            for (size_t i = 0; i < Runtime::kMaxQueriesPerRequest; ++i) {
+                const uintptr_t qf = 0x1000 + i;
+                rt.on_pdo_query_begin(qf, QueryOp::Query, "SELECT 1", 0, "/a.php", 1, "f");
+                rt.on_pdo_query_end(qf, false);
+            }
+            rt.on_pdo_query_begin(0x9999, QueryOp::Query, "SELECT bad", 0, "/a.php", 2, "f");
+            rt.on_pdo_query_end(0x9999, true);
+            rt.on_request_end(me);
+            CHECK(!rt.last_trace_path().empty());
+            CHECK((rt.stats().trigger_reasons & static_cast<uint32_t>(TriggerReason::Error)) != 0);
+            ::unlink(rt.last_trace_path().c_str());
+
+            // C3: 4097th HTTP 500 (dropped at cap) MUST trigger error
+            CHECK(rt.on_request_begin_triggered(true, Mode::AlwaysOn, 0, err_cfg, "/httpcap", "", "", ""));
+            HttpExecResult ok_http{};
+            ok_http.method = "GET";
+            ok_http.raw_url = "https://api.test/ok";
+            ok_http.status_code = 200;
+            for (size_t i = 0; i < Runtime::kMaxHttpRequestsPerRequest; ++i) {
+                const uintptr_t hf = 0x2000 + i;
+                rt.on_curl_exec_begin(hf, 1, "/a.php", 1, "f");
+                rt.on_curl_exec_end(hf, ok_http);
+            }
+            HttpExecResult err_http = ok_http;
+            err_http.status_code = 500;
+            rt.on_curl_exec_begin(0x8888, 1, "/a.php", 2, "f");
+            rt.on_curl_exec_end(0x8888, err_http);
+            rt.on_request_end(me);
+            CHECK(!rt.last_trace_path().empty());
+            CHECK((rt.stats().trigger_reasons & static_cast<uint32_t>(TriggerReason::Error)) != 0);
+            ::unlink(rt.last_trace_path().c_str());
+
+            // C4: 4097th Redis error (dropped at cap) MUST trigger error
+            CHECK(rt.on_request_begin_triggered(true, Mode::AlwaysOn, 0, err_cfg, "/rediscap", "", "", ""));
+            for (size_t i = 0; i < Runtime::kMaxRedisCommandsPerRequest; ++i) {
+                const uintptr_t rf = 0x3000 + i;
+                rt.on_redis_begin(rf, RedisClient::PhpRedis, "GET", "k:1", 1, 1, 0, "127.0.0.1:6379",
+                                  "/a.php", 1, "f");
+                rt.on_redis_end(rf, static_cast<uint8_t>(RedisFlags::Hit));
+            }
+            rt.on_redis_begin(0x7777, RedisClient::PhpRedis, "GET", "k:err", 1, 1, 0, "127.0.0.1:6379",
+                              "/a.php", 2, "f");
+            rt.on_redis_end(0x7777, static_cast<uint8_t>(RedisFlags::Error));
+            rt.on_request_end(me);
+            CHECK(!rt.last_trace_path().empty());
+            CHECK((rt.stats().trigger_reasons & static_cast<uint32_t>(TriggerReason::Error)) != 0);
+            ::unlink(rt.last_trace_path().c_str());
+        }
+
+        ::rmdir(dir.c_str());
+        rt.shutdown();
+    }
 }
 
 }  // namespace
@@ -4398,6 +4717,7 @@ int main() {
     test_compare_insights_ck18_4();
     test_error_v5_codec_analyzer_diagnosis_and_compare();
     test_redis_v6_codec_analyzer_diagnosis_and_compare();
+    test_trigger_policy_and_v7_codec();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }

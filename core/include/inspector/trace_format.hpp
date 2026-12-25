@@ -23,7 +23,8 @@ inline constexpr uint16_t kTraceFormatVersionV2 = 2;
 inline constexpr uint16_t kTraceFormatVersionV3 = 3;
 inline constexpr uint16_t kTraceFormatVersionV4 = 4;
 inline constexpr uint16_t kTraceFormatVersionV5 = 5;
-inline constexpr uint16_t kTraceFormatVersion = 6;
+inline constexpr uint16_t kTraceFormatVersionV6 = 6;
+inline constexpr uint16_t kTraceFormatVersion = 7;
 
 enum class TraceFlags : uint8_t {
     None = 0,
@@ -189,6 +190,7 @@ struct TraceData {
     std::vector<int64_t> memory_samples;
     std::vector<ErrorRecord> errors;
     std::vector<RedisRecord> redis_commands;
+    uint32_t trigger_flags = 0;
 };
 
 bool serialize_trace(const TraceHeader& header,
@@ -201,7 +203,8 @@ bool serialize_trace(const TraceHeader& header,
                      std::span<const HttpRecord> http_requests = {},
                      std::span<const int64_t> memory_samples = {},
                      std::span<const ErrorRecord> errors = {},
-                     std::span<const RedisRecord> redis_commands = {}) noexcept;
+                     std::span<const RedisRecord> redis_commands = {},
+                     uint32_t trigger_flags = 0) noexcept;
 
 bool deserialize_trace(std::span<const uint8_t> bytes, TraceData& out) noexcept;
 
@@ -215,7 +218,8 @@ bool write_trace_file(std::string_view path,
                       std::span<const HttpRecord> http_requests = {},
                       std::span<const int64_t> memory_samples = {},
                       std::span<const ErrorRecord> errors = {},
-                      std::span<const RedisRecord> redis_commands = {}) noexcept;
+                      std::span<const RedisRecord> redis_commands = {},
+                      uint32_t trigger_flags = 0) noexcept;
 
 bool read_trace_file(std::string_view path, TraceData& out) noexcept;
 

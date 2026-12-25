@@ -14,6 +14,7 @@
 #include "inspector/query.hpp"
 #include "inspector/redis.hpp"
 #include "inspector/symbol_table.hpp"
+#include "inspector/trigger.hpp"
 
 namespace inspector {
 
@@ -50,13 +51,19 @@ struct RuntimeStats {
     uint64_t memory_sample_count = 0;
     uint64_t socket_sent_count = 0;
     uint64_t socket_failed_count = 0;
+    uint64_t suppressed_count = 0;
     uint32_t buffer_capacity = 0;
     uint32_t event_size = sizeof(Event);
     uint32_t pid = 0;
+    uint32_t trigger_reasons = 0;
     bool active = false;
     bool incomplete = false;
     bool memory_enabled = false;
+    bool head_triggered = false;
+    bool sampled = false;
+    bool excluded_by_uri = false;
     Mode mode = Mode::AlwaysOn;
+    TriggerMode trigger_mode = TriggerMode::Always;
 };
 
 struct HttpExecResult {
@@ -100,6 +107,15 @@ public:
 
     bool set_memory_enabled(bool enabled) noexcept;
     void on_request_begin(bool enabled, Mode mode, int64_t start_memory_bytes = 0) noexcept;
+    bool on_request_begin_triggered(bool enabled,
+                                    Mode mode,
+                                    int64_t start_memory_bytes,
+                                    const TriggerConfig& cfg,
+                                    std::string_view uri,
+                                    std::string_view header_value,
+                                    std::string_view query_value,
+                                    std::string_view cookie_value) noexcept;
+    bool trigger_manual() noexcept;
     void on_request_end(const RequestMeta& meta = {}) noexcept;
 
     [[nodiscard]] uint32_t lookup_symbol(uintptr_t key) const noexcept {
@@ -333,6 +349,9 @@ private:
                                 bool force_async,
                                 bool extra_error) noexcept;
 
+    uint64_t next_random_u64() noexcept;
+    void seed_prng() noexcept;
+
     EventBuffer buffer_;
     SymbolTable symbols_;
     std::vector<FiberStack> fiber_stacks_;
@@ -364,8 +383,16 @@ private:
     uint64_t dropped_redis_ = 0;
     uint64_t socket_sent_count_ = 0;
     uint64_t socket_failed_count_ = 0;
+    uint64_t suppressed_count_ = 0;
+    uint64_t prng_state_ = 0;
     uint32_t pid_ = 0;
     Mode current_mode_ = Mode::AlwaysOn;
+    TriggerConfig trigger_cfg_{};
+    HeadTriggerDecision head_decision_{};
+    uint32_t last_trigger_reasons_ = 0;
+    bool trigger_policy_active_ = false;
+    bool manual_triggered_ = false;
+    bool has_active_error_ = false;
     bool initialized_ = false;
     bool memory_enabled_ = false;
     bool request_active_ = false;
