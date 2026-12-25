@@ -114,6 +114,10 @@ std::string summary_to_json(const StoredTraceSummary& t) {
     out.append(std::to_string(t.http_errors));
     out.append(",\"http_repeated_count\":");
     out.append(std::to_string(t.http_repeated_count));
+    out.append(",\"error_count\":");
+    out.append(std::to_string(t.error_count));
+    out.append(",\"uncaught_count\":");
+    out.append(std::to_string(t.uncaught_count));
     out.append(",\"top_symbol\":");
     append_json_string(out, t.top_symbol);
     out.append(",\"top_self_ns\":");
@@ -348,11 +352,15 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
 
     out.append(",\"analysis\":{");
     {
-        char buf[1024];
+        const bool has_err_cap =
+            (trace.header.version == 0 || trace.header.version >= inspector::kTraceFormatVersion);
+        char buf[1536];
         std::snprintf(buf,
                       sizeof(buf),
+                      "\"trace_version\":%u,\"has_error_capture\":%s,"
                       "\"balanced\":%s,\"incomplete\":%s,\"queries_truncated\":%s"
-                      ",\"http_truncated\":%s,\"has_memory\":%s,\"has_total_net_memory\":%s"
+                      ",\"http_truncated\":%s,\"errors_truncated\":%s"
+                      ",\"has_memory\":%s,\"has_total_net_memory\":%s"
                       ",\"unclosed_frames\":%" PRIu32 ",\"mismatched_ends\":%" PRIu32
                       ",\"fiber_switches\":%" PRIu32 ",\"total_calls\":%" PRIu64
                       ",\"last_observed_ns\":%" PRIu64 ",\"unobserved_tail_ns\":%" PRIu64
@@ -363,11 +371,20 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       ",\"http_max_concurrency\":%" PRIu32
                       ",\"total_http_upload_bytes\":%" PRIu64
                       ",\"total_http_download_bytes\":%" PRIu64
-                      ",\"http_errors\":%" PRIu64 ",\"repeated_http_groups\":%" PRIu32,
+                      ",\"http_errors\":%" PRIu64 ",\"repeated_http_groups\":%" PRIu32
+                      ",\"total_errors\":%" PRIu64 ",\"exception_count\":%" PRIu64
+                      ",\"uncaught_count\":%" PRIu64 ",\"caught_count\":%" PRIu64
+                      ",\"php_error_count\":%" PRIu64 ",\"fatal_error_count\":%" PRIu64
+                      ",\"warning_count\":%" PRIu64 ",\"deprecation_count\":%" PRIu64
+                      ",\"notice_count\":%" PRIu64 ",\"suppressed_error_count\":%" PRIu64
+                      ",\"repeated_error_groups\":%" PRIu32,
+                      static_cast<unsigned>(trace.header.version),
+                      has_err_cap ? "true" : "false",
                       analysis.balanced ? "true" : "false",
                       analysis.incomplete ? "true" : "false",
                       analysis.queries_truncated ? "true" : "false",
                       analysis.http_truncated ? "true" : "false",
+                      analysis.errors_truncated ? "true" : "false",
                       analysis.has_memory ? "true" : "false",
                       analysis.has_total_net_memory ? "true" : "false",
                       analysis.unclosed_frames,
@@ -388,7 +405,18 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
                       analysis.http_analysis.total_upload_bytes,
                       analysis.http_analysis.total_download_bytes,
                       analysis.http_analysis.error_count,
-                      analysis.http_analysis.repeated_groups);
+                      analysis.http_analysis.repeated_groups,
+                      analysis.error_analysis.total_errors,
+                      analysis.error_analysis.exception_count,
+                      analysis.error_analysis.uncaught_count,
+                      analysis.error_analysis.caught_count,
+                      analysis.error_analysis.php_error_count,
+                      analysis.error_analysis.fatal_count,
+                      analysis.error_analysis.warning_count,
+                      analysis.error_analysis.deprecation_count,
+                      analysis.error_analysis.notice_count,
+                      analysis.error_analysis.suppressed_count,
+                      analysis.error_analysis.repeated_groups);
         out.append(buf);
         out.append(",\"total_net_memory_bytes\":");
         append_json_i64_or_null(out, analysis.has_total_net_memory, analysis.total_net_memory_bytes);
@@ -668,6 +696,97 @@ std::string build_trace_detail_json(const StoredTraceSummary& summary,
         out.push_back('}');
     }
 
+    out.append("],\"errors\":[");
+    for (size_t i = 0; i < trace.errors.size(); ++i) {
+        const auto& e = trace.errors[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"kind\":");
+        append_json_string(out, inspector::error_kind_str(e.kind));
+        out.append(",\"severity\":");
+        append_json_string(out, inspector::error_severity_str(e.severity));
+        out.append(",\"type\":");
+        append_json_string(out, e.type_name);
+        out.append(",\"message\":");
+        append_json_string(out, e.message);
+        out.append(",\"code\":");
+        out.append(std::to_string(e.code));
+        out.append(",\"file\":");
+        append_json_string(out, e.file);
+        out.append(",\"line\":");
+        out.append(std::to_string(e.line));
+        out.append(",\"origin_file\":");
+        append_json_string(out, e.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(e.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, e.origin_func);
+        out.append(",\"stack_trace\":");
+        append_json_string(out, e.stack_trace);
+        out.append(",\"timestamp_ns\":");
+        out.append(std::to_string(e.timestamp_ns));
+        out.append(",\"fiber_id\":");
+        out.append(std::to_string(e.fiber_id));
+        out.append(",\"rethrow_count\":");
+        out.append(std::to_string(e.rethrow_count));
+        out.append(",\"uncaught\":");
+        out.append((e.flags & static_cast<uint8_t>(inspector::ErrorFlags::Uncaught)) != 0 ? "true"
+                                                                                          : "false");
+        out.append(",\"suppressed\":");
+        out.append((e.flags & static_cast<uint8_t>(inspector::ErrorFlags::Suppressed)) != 0
+                       ? "true"
+                       : "false");
+        out.append(",\"in_vendor\":");
+        out.append((e.flags & static_cast<uint8_t>(inspector::ErrorFlags::InVendor)) != 0 ? "true"
+                                                                                          : "false");
+        out.push_back('}');
+    }
+
+    out.append("],\"error_groups\":[");
+    for (size_t i = 0; i < analysis.error_analysis.groups.size(); ++i) {
+        const auto& g = analysis.error_analysis.groups[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"kind\":");
+        append_json_string(out, inspector::error_kind_str(g.kind));
+        out.append(",\"severity\":");
+        append_json_string(out, inspector::error_severity_str(g.severity));
+        out.append(",\"type\":");
+        append_json_string(out, g.type_name);
+        out.append(",\"sample_message\":");
+        append_json_string(out, g.sample_message);
+        out.append(",\"file\":");
+        append_json_string(out, g.file);
+        out.append(",\"line\":");
+        out.append(std::to_string(g.line));
+        out.append(",\"origin_file\":");
+        append_json_string(out, g.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(g.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, g.origin_func);
+        out.append(",\"count\":");
+        out.append(std::to_string(g.count));
+        out.append(",\"uncaught_count\":");
+        out.append(std::to_string(g.uncaught_count));
+        out.append(",\"suppressed_count\":");
+        out.append(std::to_string(g.suppressed_count));
+        out.append(",\"first_timestamp_ns\":");
+        out.append(std::to_string(g.first_timestamp_ns));
+        out.append(",\"last_timestamp_ns\":");
+        out.append(std::to_string(g.last_timestamp_ns));
+        out.append(",\"is_repeated\":");
+        out.append(g.is_repeated ? "true" : "false");
+        out.append(",\"error_indices\":[");
+        for (size_t k = 0; k < g.error_indices.size(); ++k) {
+            if (k > 0) out.push_back(',');
+            out.append(std::to_string(g.error_indices[k]));
+        }
+        out.append("]}");
+    }
+
     out.append("]}");
     return out;
 }
@@ -831,6 +950,49 @@ std::string build_chrome_trace_json(const inspector::TraceData& trace,
         }
     }
 
+    if (!trace.errors.empty()) {
+        constexpr uint32_t kErrTid = 999997U;
+        emit_sep();
+        out.append("  {\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":");
+        out.append(std::to_string(trace.header.pid));
+        out.append(",\"tid\":");
+        out.append(std::to_string(kErrTid));
+        out.append(",\"args\":{\"name\":\"Errors & Exceptions\"}}");
+
+        for (const auto& e : trace.errors) {
+            emit_sep();
+            out.append("  {\"name\":");
+            append_json_string(out, e.type_name);
+            out.append(",\"cat\":\"error\",\"ph\":\"i\",\"s\":\"t\",\"ts\":");
+            append_json_double(out, static_cast<double>(e.timestamp_ns) / 1'000.0);
+            out.append(",\"pid\":");
+            out.append(std::to_string(trace.header.pid));
+            out.append(",\"tid\":");
+            out.append(std::to_string(kErrTid));
+            out.append(",\"args\":{\"kind\":");
+            append_json_string(out, inspector::error_kind_str(e.kind));
+            out.append(",\"severity\":");
+            append_json_string(out, inspector::error_severity_str(e.severity));
+            out.append(",\"message\":");
+            append_json_string(out, e.message);
+            out.append(",\"file\":");
+            append_json_string(out, !e.origin_file.empty() ? e.origin_file : e.file);
+            out.append(",\"line\":");
+            out.append(std::to_string(!e.origin_file.empty() ? e.origin_line : e.line));
+            out.append(",\"func\":");
+            append_json_string(out, e.origin_func);
+            out.append(",\"uncaught\":");
+            out.append((e.flags & static_cast<uint8_t>(inspector::ErrorFlags::Uncaught)) != 0
+                           ? "true"
+                           : "false");
+            out.append(",\"suppressed\":");
+            out.append((e.flags & static_cast<uint8_t>(inspector::ErrorFlags::Suppressed)) != 0
+                           ? "true"
+                           : "false");
+            out.append("}}");
+        }
+    }
+
     if (need_comma) {
         out.push_back('\n');
     }
@@ -861,6 +1023,16 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(cmp.base_http_truncated ? "true" : "false");
     out.append(",\"target_http_truncated\":");
     out.append(cmp.target_http_truncated ? "true" : "false");
+    out.append(",\"base_errors_truncated\":");
+    out.append(cmp.base_errors_truncated ? "true" : "false");
+    out.append(",\"target_errors_truncated\":");
+    out.append(cmp.target_errors_truncated ? "true" : "false");
+    out.append(",\"base_has_error_capture\":");
+    out.append(cmp.base_has_error_capture ? "true" : "false");
+    out.append(",\"target_has_error_capture\":");
+    out.append(cmp.target_has_error_capture ? "true" : "false");
+    out.append(",\"errors_comparable\":");
+    out.append(cmp.errors_comparable ? "true" : "false");
     out.append(",\"base_has_memory\":");
     out.append(cmp.base_has_memory ? "true" : "false");
     out.append(",\"target_has_memory\":");
@@ -884,7 +1056,9 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(",\"target_mode\":");
     append_json_string(out, mode_str(cmp.target_mode));
 
-    out.append("},\"deltas\":{\"duration_ns\":");
+    out.append("},\"errors_comparable\":");
+    out.append(cmp.errors_comparable ? "true" : "false");
+    out.append(",\"deltas\":{\"duration_ns\":");
     out.append(std::to_string(cmp.delta_duration_ns));
     out.append(",\"peak_memory_bytes\":");
     out.append(std::to_string(cmp.delta_peak_memory_bytes));
@@ -912,6 +1086,12 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(std::to_string(cmp.delta_http_errors));
     out.append(",\"repeated_http_groups\":");
     out.append(std::to_string(cmp.delta_repeated_http_groups));
+    out.append(",\"total_errors\":");
+    append_json_i64_or_null(out, cmp.errors_comparable, cmp.delta_total_errors);
+    out.append(",\"uncaught_errors\":");
+    append_json_i64_or_null(out, cmp.errors_comparable, cmp.delta_uncaught_errors);
+    out.append(",\"warnings\":");
+    append_json_i64_or_null(out, cmp.errors_comparable, cmp.delta_warnings);
 
     out.append("},\"counts\":{\"regressed_functions\":");
     out.append(std::to_string(cmp.regressed_functions));
@@ -935,6 +1115,12 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
     out.append(std::to_string(cmp.new_repeated_http));
     out.append(",\"incomplete_http\":");
     out.append(std::to_string(cmp.incomplete_http));
+    out.append(",\"fixed_errors\":");
+    out.append(std::to_string(cmp.fixed_errors));
+    out.append(",\"new_errors\":");
+    out.append(std::to_string(cmp.new_errors));
+    out.append(",\"incomplete_errors\":");
+    out.append(std::to_string(cmp.incomplete_errors));
 
     out.append("},\"functions\":[");
     for (size_t i = 0; i < cmp.functions.size(); ++i) {
@@ -1085,6 +1271,55 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
         out.push_back('}');
     }
 
+    out.append("],\"errors\":[");
+    for (size_t i = 0; i < cmp.errors.size(); ++i) {
+        const auto& e = cmp.errors[i];
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out.append("{\"kind\":");
+        append_json_string(out, e.kind);
+        out.append(",\"type\":");
+        append_json_string(out, e.type_name);
+        out.append(",\"severity\":");
+        append_json_string(out, e.severity);
+        out.append(",\"origin_file\":");
+        append_json_string(out, e.origin_file);
+        out.append(",\"origin_line\":");
+        out.append(std::to_string(e.origin_line));
+        out.append(",\"origin_func\":");
+        append_json_string(out, e.origin_func);
+        out.append(",\"base_count\":");
+        out.append(std::to_string(e.base_count));
+        out.append(",\"target_count\":");
+        out.append(std::to_string(e.target_count));
+        out.append(",\"delta_count\":");
+        out.append(std::to_string(e.delta_count));
+        out.append(",\"base_uncaught\":");
+        out.append(std::to_string(e.base_uncaught));
+        out.append(",\"target_uncaught\":");
+        out.append(std::to_string(e.target_uncaught));
+        out.append(",\"delta_uncaught\":");
+        out.append(std::to_string(e.delta_uncaught));
+        out.append(",\"base_suppressed\":");
+        out.append(std::to_string(e.base_suppressed));
+        out.append(",\"target_suppressed\":");
+        out.append(std::to_string(e.target_suppressed));
+        out.append(",\"base_active\":");
+        out.append(std::to_string(e.base_active));
+        out.append(",\"target_active\":");
+        out.append(std::to_string(e.target_active));
+        out.append(",\"delta_active\":");
+        out.append(std::to_string(e.delta_active));
+        out.append(",\"base_repeated\":");
+        out.append(e.base_repeated ? "true" : "false");
+        out.append(",\"target_repeated\":");
+        out.append(e.target_repeated ? "true" : "false");
+        out.append(",\"status\":");
+        append_json_string(out, inspector::diff_status_str(e.status));
+        out.push_back('}');
+    }
+
     auto append_u32_vec = [&](const std::vector<uint32_t>& vec) {
         out.push_back('[');
         for (size_t k = 0; k < vec.size(); ++k) {
@@ -1200,6 +1435,8 @@ std::string build_compare_json(const StoredTraceSummary& base_summary,
         append_u32_vec(item.target_related_http);
         out.append(",\"target_related_symbols\":");
         append_u32_vec(item.target_related_symbols);
+        out.append(",\"target_related_errors\":");
+        append_u32_vec(item.target_related_errors);
         out.push_back('}');
     }
 
@@ -1723,8 +1960,11 @@ void HttpServer::handle_http_client(int fd) {
         const std::string uri_filter = get_query_param(query, "uri");
         const std::string pinned_s = get_query_param(query, "pinned");
         const bool pinned_only = (pinned_s == "1" || pinned_s == "true");
+        const std::string errors_s = get_query_param(query, "errors");
+        const bool errors_only = (errors_s == "1" || errors_s == "true");
 
-        const auto traces = storage_.list_traces(limit, uri_filter, after_id, pinned_only);
+        const auto traces =
+            storage_.list_traces(limit, uri_filter, after_id, pinned_only, errors_only);
         std::string body = "{\"traces\":[";
         for (size_t i = 0; i < traces.size(); ++i) {
             if (i > 0) {

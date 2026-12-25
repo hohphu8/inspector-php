@@ -387,6 +387,8 @@ int main(int argc, char** argv) {
             summary.http_time_ns = analysis.http_analysis.total_http_ns;
             summary.http_errors = static_cast<uint32_t>(analysis.http_analysis.error_count);
             summary.http_repeated_count = analysis.http_analysis.repeated_groups;
+            summary.error_count = static_cast<uint32_t>(analysis.error_analysis.total_errors);
+            summary.uncaught_count = static_cast<uint32_t>(analysis.error_analysis.uncaught_count);
             summary.pinned = false;
             summary.created_at = static_cast<int64_t>(std::time(nullptr));
             http_server.notify_trace(summary);

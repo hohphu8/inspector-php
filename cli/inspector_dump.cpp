@@ -141,6 +141,79 @@ void print_summary(const inspector::TraceData& data, const inspector::AnalysisRe
                     analysis.http_analysis.total_upload_bytes,
                     analysis.http_analysis.total_download_bytes);
     }
+    if (analysis.error_analysis.total_errors > 0) {
+        const auto& ea = analysis.error_analysis;
+        std::printf("Errors:   %" PRIu64 " total (exceptions=%" PRIu64 ", uncaught=%" PRIu64
+                    ", php_errors=%" PRIu64 ", warnings=%" PRIu64 ", deprecations=%" PRIu64
+                    ", suppressed=%" PRIu64 ")\n",
+                    ea.total_errors,
+                    ea.exception_count,
+                    ea.uncaught_count,
+                    ea.php_error_count,
+                    ea.warning_count,
+                    ea.deprecation_count,
+                    ea.suppressed_count);
+    }
+}
+
+void print_errors(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
+    if (data.header.version > 0 && data.header.version < inspector::kTraceFormatVersion) {
+        std::printf("\nErrors: unavailable (trace v%u; error capture requires .itrace v%u+)\n",
+                    static_cast<unsigned>(data.header.version),
+                    static_cast<unsigned>(inspector::kTraceFormatVersion));
+        return;
+    }
+    const auto& ea = analysis.error_analysis;
+    std::printf("\nError Groups (total=%" PRIu64 ", exceptions=%" PRIu64 ", uncaught=%" PRIu64
+                ", php_errors=%" PRIu64 ", warnings=%" PRIu64 ", deprecations=%" PRIu64
+                ", suppressed=%" PRIu64 "):\n",
+                ea.total_errors,
+                ea.exception_count,
+                ea.uncaught_count,
+                ea.php_error_count,
+                ea.warning_count,
+                ea.deprecation_count,
+                ea.suppressed_count);
+    for (const auto& g : ea.groups) {
+        const std::string& eff_file = !g.origin_file.empty() ? g.origin_file : g.file;
+        const uint32_t eff_line = !g.origin_file.empty() ? g.origin_line : g.line;
+        std::printf("  [x%" PRIu64 "  %-11s%s%s%s] %s",
+                    g.count,
+                    inspector::error_severity_str(g.severity),
+                    g.uncaught_count > 0 ? "  UNCAUGHT" : "",
+                    g.is_repeated ? "  REPEATED" : "",
+                    g.suppressed_count == g.count ? "  SUPPRESSED" : "",
+                    g.type_name.c_str());
+        if (!g.sample_message.empty()) {
+            std::printf(": %s", g.sample_message.c_str());
+        }
+        std::printf("\n");
+        if (!eff_file.empty()) {
+            std::printf("    origin: %s:%" PRIu32, eff_file.c_str(), eff_line);
+            if (!g.origin_func.empty()) {
+                std::printf(" (%s)", g.origin_func.c_str());
+            }
+            std::printf("\n");
+        }
+    }
+    if (!data.errors.empty()) {
+        std::printf("\nError Timeline:\n");
+        std::printf("%-10s %-11s %-10s %-24s %s\n", "TIME(ms)", "SEVERITY", "KIND", "TYPE", "MESSAGE");
+        for (const auto& e : data.errors) {
+            const bool uncaught =
+                (e.flags & static_cast<uint8_t>(inspector::ErrorFlags::Uncaught)) != 0;
+            const bool suppressed =
+                (e.flags & static_cast<uint8_t>(inspector::ErrorFlags::Suppressed)) != 0;
+            std::printf("%-10.3f %-11s %-10s %-24s %s%s%s\n",
+                        static_cast<double>(e.timestamp_ns) / 1'000'000.0,
+                        inspector::error_severity_str(e.severity),
+                        inspector::error_kind_str(e.kind),
+                        e.type_name.c_str(),
+                        e.message.c_str(),
+                        uncaught ? " [UNCAUGHT]" : "",
+                        suppressed ? " [suppressed]" : "");
+        }
+    }
 }
 
 void print_http(const inspector::TraceData& data, const inspector::AnalysisResult& analysis) {
@@ -578,6 +651,46 @@ bool write_chrome_trace(const char* out_path,
         }
     }
 
+    if (!data.errors.empty()) {
+        constexpr uint32_t kErrTid = 999997U;
+        emit_sep();
+        std::fprintf(fp,
+                     "  {\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":%" PRIu32
+                     ",\"tid\":%" PRIu32 ",\"args\":{\"name\":\"Errors & Exceptions\"}}",
+                     data.header.pid,
+                     kErrTid);
+        for (const auto& e : data.errors) {
+            emit_sep();
+            const std::string ename = json_escape(e.type_name);
+            const std::string emsg = json_escape(e.message);
+            const std::string efile = json_escape(!e.origin_file.empty() ? e.origin_file : e.file);
+            const uint32_t eline = !e.origin_file.empty() ? e.origin_line : e.line;
+            const std::string efunc = json_escape(e.origin_func);
+            std::fprintf(fp,
+                         "  {\"name\":\"%s\",\"cat\":\"error\",\"ph\":\"i\",\"s\":\"t\",\"ts\":%.3f,"
+                         "\"pid\":%" PRIu32 ",\"tid\":%" PRIu32
+                         ",\"args\":{\"kind\":\"%s\",\"severity\":\"%s\",\"message\":\"%s\","
+                         "\"file\":\"%s\",\"line\":%" PRIu32 ",\"func\":\"%s\","
+                         "\"uncaught\":%s,\"suppressed\":%s}}",
+                         ename.c_str(),
+                         static_cast<double>(e.timestamp_ns) / 1'000.0,
+                         data.header.pid,
+                         kErrTid,
+                         inspector::error_kind_str(e.kind),
+                         inspector::error_severity_str(e.severity),
+                         emsg.c_str(),
+                         efile.c_str(),
+                         eline,
+                         efunc.c_str(),
+                         (e.flags & static_cast<uint8_t>(inspector::ErrorFlags::Uncaught)) != 0
+                             ? "true"
+                             : "false",
+                         (e.flags & static_cast<uint8_t>(inspector::ErrorFlags::Suppressed)) != 0
+                             ? "true"
+                             : "false");
+        }
+    }
+
     if (need_comma) {
         std::fprintf(fp, "\n");
     }
@@ -645,6 +758,23 @@ void print_compare(const inspector::TraceData& base_data,
                     cmp.delta_repeated_http_groups,
                     cmp.fixed_repeated_http,
                     cmp.new_repeated_http);
+    }
+    if (!cmp.errors.empty() || !cmp.errors_comparable || cmp.delta_total_errors != 0 ||
+        cmp.delta_uncaught_errors != 0) {
+        if (!cmp.errors_comparable) {
+            std::printf("Errors:   N/A (%s)\n",
+                        (!cmp.base_has_error_capture || !cmp.target_has_error_capture)
+                            ? "pre-v5 trace without error capture"
+                            : "error capture truncated");
+        } else {
+            std::printf("Errors:   %+" PRId64 " total (uncaught %+" PRId64 ", warnings %+" PRId64
+                        ", fixed=%" PRIu32 ", new=%" PRIu32 ")\n",
+                        cmp.delta_total_errors,
+                        cmp.delta_uncaught_errors,
+                        cmp.delta_warnings,
+                        cmp.fixed_errors,
+                        cmp.new_errors);
+        }
     }
     const auto& ins = cmp.insights;
     const char* base_bn = (cmp.base_incomplete &&
@@ -770,6 +900,29 @@ void print_compare(const inspector::TraceData& base_data,
                 std::printf(" @ %s:%" PRIu32, h.origin_file.c_str(), h.origin_line);
                 if (!h.origin_func.empty()) {
                     std::printf(" (%s)", h.origin_func.c_str());
+                }
+            }
+            std::printf("\n");
+        }
+    }
+
+    if (!cmp.errors.empty()) {
+        std::printf("\nError & Exception Diff:\n");
+        for (const auto& e : cmp.errors) {
+            std::printf("  [%-10s %-10s %-11s x%" PRIu64 "->x%" PRIu64
+                        " uncaught=%" PRIu64 "->%" PRIu64 "] %s",
+                        inspector::diff_status_str(e.status),
+                        e.kind.c_str(),
+                        e.severity.c_str(),
+                        e.base_count,
+                        e.target_count,
+                        e.base_uncaught,
+                        e.target_uncaught,
+                        e.type_name.c_str());
+            if (!e.origin_file.empty()) {
+                std::printf(" @ %s:%" PRIu32, e.origin_file.c_str(), e.origin_line);
+                if (!e.origin_func.empty()) {
+                    std::printf(" (%s)", e.origin_func.c_str());
                 }
             }
             std::printf("\n");
@@ -932,6 +1085,7 @@ void print_insights(const inspector::DiagnosisResult& diag, bool leading_newline
             emit_rel("queries", d.related_queries.size());
             emit_rel("http", d.related_http.size());
             emit_rel("symbols", d.related_symbols.size());
+            emit_rel("errors", d.related_errors.size());
             std::printf("\n");
         }
     }
@@ -940,14 +1094,14 @@ void print_insights(const inspector::DiagnosisResult& diag, bool leading_newline
 void print_usage(FILE* stream, const char* prog) {
     std::fprintf(
         stream,
-        "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
+        "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--errors] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
         prog);
 }
 
 bool is_known_option(std::string_view arg) noexcept {
     return arg == "--summary" || arg == "--tree" || arg == "--hotspots" || arg == "--sort-mem" ||
-           arg == "--queries" || arg == "--http" || arg == "--insights" || arg == "--json" ||
-           arg == "--events" || arg == "--chrome-trace" || arg == "--compare" ||
+           arg == "--queries" || arg == "--http" || arg == "--errors" || arg == "--insights" ||
+           arg == "--json" || arg == "--events" || arg == "--chrome-trace" || arg == "--compare" ||
            arg == "--help" || arg == "-h";
 }
 
@@ -971,6 +1125,7 @@ int main(int argc, char** argv) {
     bool sort_mem = false;
     bool show_queries = false;
     bool show_http = false;
+    bool show_errors = false;
     bool show_insights = false;
     bool json_output = false;
     bool show_events = false;
@@ -992,6 +1147,8 @@ int main(int argc, char** argv) {
             show_queries = true;
         } else if (arg == "--http") {
             show_http = true;
+        } else if (arg == "--errors") {
+            show_errors = true;
         } else if (arg == "--insights") {
             show_insights = true;
         } else if (arg == "--json") {
@@ -1022,14 +1179,15 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (show_summary || show_tree || show_hotspots || sort_mem || show_queries || show_http ||
-            show_events || chrome_trace_path != nullptr || compare_path != nullptr) {
+            show_errors || show_events || chrome_trace_path != nullptr || compare_path != nullptr) {
             std::fprintf(stderr, "Error: --json cannot be combined with other output options\n");
             return 1;
         }
     }
 
     if (!show_summary && !show_tree && !show_hotspots && !show_queries && !show_http &&
-        !show_insights && !show_events && chrome_trace_path == nullptr && compare_path == nullptr) {
+        !show_errors && !show_insights && !show_events && chrome_trace_path == nullptr &&
+        compare_path == nullptr) {
         show_summary = true;
     }
 
@@ -1087,6 +1245,10 @@ int main(int argc, char** argv) {
     }
     if (show_http) {
         print_http(data, analysis);
+        printed_any = true;
+    }
+    if (show_errors) {
+        print_errors(data, analysis);
         printed_any = true;
     }
     if (show_insights) {

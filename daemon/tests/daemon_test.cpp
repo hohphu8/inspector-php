@@ -1168,6 +1168,8 @@ void test_memory_v4_api_chrome_trace_and_compare() {
     int64_t id_v3_bit4 = 0;
     std::vector<uint8_t> raw_v3_bit4 = raw_nomem;
     {
+        CHECK(raw_v3_bit4.size() >= 4);
+        raw_v3_bit4.resize(raw_v3_bit4.size() - 4);  // drop v5 trailing uint32_t error_count=0
         inspector::TraceHeader h3{};
         std::memcpy(&h3, raw_v3_bit4.data(), sizeof(h3));
         h3.version = inspector::kTraceFormatVersionV3;
@@ -2014,7 +2016,7 @@ void test_retention_pin_vacuum_and_migration() {
         sqlite3_stmt* vs = nullptr;
         CHECK(sqlite3_prepare_v2(chk, "PRAGMA user_version;", -1, &vs, nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(vs) == SQLITE_ROW);
-        CHECK(sqlite3_column_int(vs, 0) == 5);
+        CHECK(sqlite3_column_int(vs, 0) == 6);
         sqlite3_finalize(vs);
         sqlite3_close(chk);
     }
@@ -2243,6 +2245,121 @@ void test_concurrent_ingest_cleanup_compare_and_sse() {
     remove_db_files(db_path);
 }
 
+void test_errors_v5_api_chrome_trace_and_compare() {
+    const std::string db_path =
+        "/tmp/inspectord_ck20_errors_" + std::to_string(::getpid()) + ".db";
+    remove_db_files(db_path);
+
+    auto make_err_trace = [](const char* uri, bool with_errors) {
+        inspector::Runtime rt;
+        CHECK(rt.init(32, false));
+        rt.on_request_begin(true, inspector::Mode::AlwaysOn);
+        const uint32_t s1 = rt.intern_symbol(0x910, "App\\Api", "fail", "/app/Api.php", 12, 0);
+        rt.on_func_begin(0xE1, s1, 0);
+        if (with_errors) {
+            CHECK(rt.on_error(inspector::ErrorKind::Exception,
+                              inspector::ErrorSeverity::Error,
+                              0,
+                              42,
+                              "RuntimeException",
+                              "Bad token https://a:b@host/x?secret=1",
+                              "/app/Api.php",
+                              20,
+                              "/app/Api.php",
+                              20,
+                              "App\\Api::fail",
+                              "#0 App\\Api::fail @ /app/Api.php:20\n") == 0);
+            rt.mark_error_uncaught(0);
+            CHECK(rt.on_error(inspector::ErrorKind::PhpError,
+                              inspector::ErrorSeverity::Deprecation,
+                              0,
+                              16384,
+                              "E_USER_DEPRECATED",
+                              "old method",
+                              "/app/Api.php",
+                              25,
+                              "/app/Api.php",
+                              25,
+                              "App\\Api::fail",
+                              "#0 App\\Api::fail @ /app/Api.php:25\n") == 1);
+        }
+        rt.on_func_end(0xE1, 0);
+        rt.on_request_end();
+
+        inspector::TraceHeader hdr{};
+        hdr.mode = static_cast<uint8_t>(inspector::Mode::AlwaysOn);
+        hdr.pid = 7201;
+        hdr.duration_ns = 12'000'000ULL;
+        std::vector<uint8_t> raw;
+        CHECK(inspector::serialize_trace(
+            hdr, "GET", uri, rt.symbols(), rt.buffer().view(), raw, {}, {}, {}, rt.errors()));
+        rt.shutdown();
+        return raw;
+    };
+
+    inspectord::Storage writer;
+    CHECK(writer.open(db_path));
+
+    const auto raw_err = make_err_trace("/err-fail", true);
+    const auto raw_ok = make_err_trace("/err-ok", false);
+    inspector::TraceData t_err;
+    inspector::TraceData t_ok;
+    CHECK(inspector::deserialize_trace(raw_err, t_err));
+    CHECK(inspector::deserialize_trace(raw_ok, t_ok));
+    CHECK(writer.insert_trace(t_err, inspector::analyze_trace(t_err), raw_err) == 1);
+    CHECK(writer.insert_trace(t_ok, inspector::analyze_trace(t_ok), raw_ok) == 2);
+
+    inspectord::HttpServer http;
+    CHECK(http.start("127.0.0.1", 0, db_path, ""));
+    const uint16_t port = http.bound_port();
+    std::atomic<bool> stop_flag{false};
+    std::thread http_thread([&]() { http.run(stop_flag); });
+
+    const std::string list_err = http_request_local(
+        port, "GET /api/traces?errors=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(list_err.find("200 OK") != std::string::npos);
+    CHECK(list_err.find("/err-fail") != std::string::npos);
+    CHECK(list_err.find("/err-ok") == std::string::npos);
+    CHECK(list_err.find("\"error_count\":2") != std::string::npos);
+    CHECK(list_err.find("\"uncaught_count\":1") != std::string::npos);
+
+    const std::string det =
+        http_request_local(port, "GET /api/traces/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(det.find("200 OK") != std::string::npos);
+    CHECK(det.find("\"errors\":[") != std::string::npos);
+    CHECK(det.find("\"error_groups\":[") != std::string::npos);
+    CHECK(det.find("RuntimeException") != std::string::npos);
+    CHECK(det.find("\"uncaught\":true") != std::string::npos);
+    CHECK(det.find("secret=1") == std::string::npos);
+
+    const std::string diag =
+        http_request_local(port, "GET /api/traces/1/diagnosis HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(diag.find("200 OK") != std::string::npos);
+    CHECK(diag.find("\"primary_bottleneck\":\"errors\"") != std::string::npos);
+    CHECK(diag.find("\"rule_id\":\"err.uncaught_exception\"") != std::string::npos);
+    CHECK(diag.find("\"related_errors\":[0]") != std::string::npos);
+
+    const std::string chrome = http_request_local(
+        port, "GET /api/traces/1/chrome-trace HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(chrome.find("Errors & Exceptions") != std::string::npos);
+    CHECK(chrome.find("RuntimeException") != std::string::npos);
+
+    const std::string cmp = http_request_local(
+        port, "GET /api/compare?base=1&target=2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(cmp.find("200 OK") != std::string::npos);
+    CHECK(cmp.find("\"total_errors\":-2") != std::string::npos);
+    CHECK(cmp.find("\"uncaught_errors\":-1") != std::string::npos);
+    CHECK(cmp.find("\"fixed_errors\":2") != std::string::npos);
+    CHECK(cmp.find("\"errors\":[") != std::string::npos);
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    http.wakeup();
+    http_thread.join();
+    http.stop();
+    writer.close();
+    remove_db_files(db_path);
+}
+
 }  // namespace
 
 int main() {
@@ -2262,6 +2379,7 @@ int main() {
     test_diagnosis_api_and_cli_parity();
     test_retention_pin_vacuum_and_migration();
     test_concurrent_ingest_cleanup_compare_and_sse();
+    test_errors_v5_api_chrome_trace_and_compare();
     std::puts("inspectord_test: all tests passed");
     return 0;
 }

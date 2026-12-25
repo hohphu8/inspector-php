@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS traces (
     http_time_ns      INTEGER NOT NULL DEFAULT 0,
     http_errors       INTEGER NOT NULL DEFAULT 0,
     http_repeated_count INTEGER NOT NULL DEFAULT 0,
+    error_count       INTEGER NOT NULL DEFAULT 0,
+    uncaught_count    INTEGER NOT NULL DEFAULT 0,
     top_symbol        TEXT    NOT NULL DEFAULT '',
     top_self_ns       INTEGER NOT NULL DEFAULT 0,
     pinned            INTEGER NOT NULL DEFAULT 0,
@@ -136,8 +138,9 @@ bool Storage::open(const std::string& db_path) {
     // Idempotent column check + versioned transactional backfill via PRAGMA user_version.
     // v4 adds outbound HTTP summary columns with raw_trace backfill.
     // v5 adds pinned column + idx_traces_pinned_created for CK19 retention and auto-cleanup.
+    // v6 adds error_count and uncaught_count for CK20 exception & PHP error instrumentation.
     constexpr int kQueryHttpBackfillVersion = 4;
-    constexpr int kCurrentSchemaVersion = 5;
+    constexpr int kCurrentSchemaVersion = 6;
 
     int user_version = 0;
     {
@@ -189,6 +192,10 @@ bool Storage::open(const std::string& db_path) {
             "ALTER TABLE traces ADD COLUMN http_repeated_count INTEGER NOT NULL DEFAULT 0;") ||
         !ensure_column("pinned",
                        "ALTER TABLE traces ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;") ||
+        !ensure_column("error_count",
+                       "ALTER TABLE traces ADD COLUMN error_count INTEGER NOT NULL DEFAULT 0;") ||
+        !ensure_column("uncaught_count",
+                       "ALTER TABLE traces ADD COLUMN uncaught_count INTEGER NOT NULL DEFAULT 0;") ||
         !exec_sql("CREATE INDEX IF NOT EXISTS idx_traces_pinned_created "
                   "ON traces(pinned, created_at, id);")) {
         close();
@@ -368,8 +375,8 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
         "symbol_count, event_count, dropped_events, total_calls, balanced, incomplete, "
         "fiber_switches, query_count, query_time_ns, n_plus_one_count, query_errors, "
         "http_count, http_time_ns, http_errors, http_repeated_count, "
-        "top_symbol, top_self_ns, raw_trace"
-        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26);";
+        "error_count, uncaught_count, top_symbol, top_self_ns, raw_trace"
+        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28);";
 
     constexpr const char* kInsertFnSql =
         "INSERT INTO trace_functions ("
@@ -445,9 +452,11 @@ std::vector<int64_t> Storage::insert_traces_batch(const std::vector<PendingTrace
         sqlite3_bind_int64(s, 21, static_cast<sqlite3_int64>(analysis.http_analysis.total_http_ns));
         sqlite3_bind_int64(s, 22, static_cast<sqlite3_int64>(analysis.http_analysis.error_count));
         sqlite3_bind_int64(s, 23, static_cast<sqlite3_int64>(analysis.http_analysis.repeated_groups));
-        sqlite3_bind_text(s, 24, top_symbol.data(), static_cast<int>(top_symbol.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(s, 25, static_cast<sqlite3_int64>(top_self_ns));
-        sqlite3_bind_blob(s, 26, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s, 24, static_cast<sqlite3_int64>(analysis.error_analysis.total_errors));
+        sqlite3_bind_int64(s, 25, static_cast<sqlite3_int64>(analysis.error_analysis.uncaught_count));
+        sqlite3_bind_text(s, 26, top_symbol.data(), static_cast<int>(top_symbol.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s, 27, static_cast<sqlite3_int64>(top_self_ns));
+        sqlite3_bind_blob(s, 28, raw_bytes.data(), static_cast<int>(raw_bytes.size()), SQLITE_TRANSIENT);
 
         if (sqlite3_step(s) != SQLITE_DONE) {
             (void)exec_sql("ROLLBACK;");
@@ -530,11 +539,13 @@ StoredTraceSummary read_summary_row(sqlite3_stmt* s) {
     row.http_time_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 21));
     row.http_errors = static_cast<uint32_t>(sqlite3_column_int64(s, 22));
     row.http_repeated_count = static_cast<uint32_t>(sqlite3_column_int64(s, 23));
-    const auto* top_sym = reinterpret_cast<const char*>(sqlite3_column_text(s, 24));
+    row.error_count = static_cast<uint32_t>(sqlite3_column_int64(s, 24));
+    row.uncaught_count = static_cast<uint32_t>(sqlite3_column_int64(s, 25));
+    const auto* top_sym = reinterpret_cast<const char*>(sqlite3_column_text(s, 26));
     row.top_symbol = top_sym != nullptr ? top_sym : "";
-    row.top_self_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 25));
-    row.pinned = sqlite3_column_int(s, 26) != 0;
-    row.created_at = sqlite3_column_int64(s, 27);
+    row.top_self_ns = static_cast<uint64_t>(sqlite3_column_int64(s, 27));
+    row.pinned = sqlite3_column_int(s, 28) != 0;
+    row.created_at = sqlite3_column_int64(s, 29);
     return row;
 }
 
@@ -554,7 +565,8 @@ uint64_t file_size_or_zero(const std::string& path) noexcept {
 std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
                                                      std::string_view uri_filter,
                                                      int64_t after_id,
-                                                     bool pinned_only) const {
+                                                     bool pinned_only,
+                                                     bool errors_only) const {
     std::vector<StoredTraceSummary> out;
     if (db_ == nullptr) {
         return out;
@@ -565,11 +577,12 @@ std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
         "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
         "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
         "query_errors, http_count, http_time_ns, http_errors, http_repeated_count, "
-        "top_symbol, top_self_ns, pinned, created_at "
+        "error_count, uncaught_count, top_symbol, top_self_ns, pinned, created_at "
         "FROM traces "
         "WHERE (?2 = '' OR instr(lower(uri), lower(?2)) > 0) "
         "  AND (?3 <= 0 OR id > ?3) "
         "  AND (?4 = 0 OR pinned != 0) "
+        "  AND (?5 = 0 OR error_count > 0) "
         "ORDER BY id DESC LIMIT ?1;";
 
     StmtGuard stmt;
@@ -586,6 +599,7 @@ std::vector<StoredTraceSummary> Storage::list_traces(size_t limit,
                       SQLITE_TRANSIENT);
     sqlite3_bind_int64(s, 3, after_id);
     sqlite3_bind_int(s, 4, pinned_only ? 1 : 0);
+    sqlite3_bind_int(s, 5, errors_only ? 1 : 0);
 
     while (sqlite3_step(s) == SQLITE_ROW) {
         out.push_back(read_summary_row(s));
@@ -604,7 +618,7 @@ bool Storage::get_trace_summary(int64_t trace_id, StoredTraceSummary& out) const
         "peak_memory_bytes, symbol_count, event_count, dropped_events, total_calls, "
         "balanced, incomplete, fiber_switches, query_count, query_time_ns, n_plus_one_count, "
         "query_errors, http_count, http_time_ns, http_errors, http_repeated_count, "
-        "top_symbol, top_self_ns, pinned, created_at "
+        "error_count, uncaught_count, top_symbol, top_self_ns, pinned, created_at "
         "FROM traces WHERE id = ?1;";
 
     StmtGuard stmt;
