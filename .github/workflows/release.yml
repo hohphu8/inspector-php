@@ -21,8 +21,8 @@ permissions:
 
 jobs:
   build-release:
-    name: Build Linux x86_64 Release Artifacts
-    runs-on: ubuntu-24.04
+    name: Build Linux x86_64 Release Artifacts (glibc 2.35 baseline)
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -90,11 +90,59 @@ jobs:
             )
           done
 
+      - name: Verify max GLIBC symbol version <= 2.35
+        run: |
+          python3 - <<'PY'
+          import glob, re, subprocess, sys
+          bins = [
+              "build/daemon/inspectord",
+              "build/cli/inspector-dump",
+              *sorted(glob.glob("stage-ext-*/inspector.so")),
+          ]
+          for b in bins:
+              out = subprocess.check_output(["objdump", "-T", b], text=True)
+              vers = sorted(
+                  {tuple(int(x) for x in m.groups()) for m in re.finditer(r"GLIBC_(\d+)\.(\d+)", out)}
+              )
+              max_v = vers[-1] if vers else (0, 0)
+              print(f"{b}: max GLIBC_{max_v[0]}.{max_v[1]}")
+              if max_v > (2, 35):
+                  print(f"ERROR: {b} requires GLIBC_{max_v[0]}.{max_v[1]} > 2.35", file=sys.stderr)
+                  sys.exit(1)
+          PY
+
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Smoke-test prebuilt release via install.sh on Debian 12 (bookworm) and Ubuntu 22.04
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          # Debian 12 bookworm (glibc 2.36) official PHP 8.4 CLI image
+          docker run --rm \
+            -v "$PWD/scripts/install.sh:/tmp/install.sh:ro" \
+            -v "$PWD/dist:/dist:ro" \
+            -e INSPECTORD_DOWNLOAD_BASE="file:///dist" \
+            php:8.4-cli-bookworm bash -euo pipefail -c "
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends libsqlite3-0 curl >/dev/null
+              cat /tmp/install.sh | bash -s -- --version '${TAG}' --prefix /usr/local
+              inspectord --help >/dev/null
+              inspector-dump --help >/dev/null
+              php -d extension=inspector.so -d inspector.enabled=1 -d inspector.socket= -r 'exit(is_array(inspector_status()) ? 0 : 1);'
+            "
+          # Ubuntu 22.04 (glibc 2.35) core binary smoke test
+          docker run --rm \
+            -v "$PWD/scripts/install.sh:/tmp/install.sh:ro" \
+            -v "$PWD/dist:/dist:ro" \
+            -e INSPECTORD_DOWNLOAD_BASE="file:///dist" \
+            ubuntu:22.04 bash -euo pipefail -c "
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends libsqlite3-0 libstdc++6 curl ca-certificates >/dev/null
+              cat /tmp/install.sh | bash -s -- --version '${TAG}' --prefix /usr/local --no-ext
+              inspectord --help >/dev/null
+              inspector-dump --help >/dev/null
+            "
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

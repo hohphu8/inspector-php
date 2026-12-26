@@ -7,6 +7,9 @@ set -euo pipefail
 REPO="${INSPECTORD_REPO:-hohphu8/inspectord}"
 VERSION="${INSPECTORD_VERSION:-latest}"
 PREFIX="${INSPECTORD_PREFIX:-/usr/local}"
+DOWNLOAD_BASE="${INSPECTORD_DOWNLOAD_BASE:-}"
+MIN_GLIBC_MAJOR=2
+MIN_GLIBC_MINOR=35
 PHP_BIN="${PHP:-}"
 FROM_SOURCE=0
 INSTALL_EXT=1
@@ -152,6 +155,35 @@ if [[ "$ARCH" != "x86_64" ]]; then
     exit 1
 fi
 
+check_glibc_compat() {
+    local glibc_ver=""
+    if command -v getconf >/dev/null 2>&1; then
+        glibc_ver="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
+    fi
+    if [[ -z "$glibc_ver" ]] && command -v ldd >/dev/null 2>&1; then
+        local ldd_out
+        ldd_out="$(ldd --version 2>&1 | head -n 1 || true)"
+        if [[ "$ldd_out" == *musl* ]]; then
+            echo "Error: prebuilt Linux x86_64 binaries require glibc >= ${MIN_GLIBC_MAJOR}.${MIN_GLIBC_MINOR} (detected musl / Alpine)." >&2
+            echo "Build from source instead: ./scripts/install.sh --from-source (or use docker compose)." >&2
+            return 1
+        fi
+        glibc_ver="$(printf '%s\n' "$ldd_out" | grep -oE '[0-9]+\.[0-9]+$' | head -n 1 || true)"
+    fi
+    if [[ "$glibc_ver" =~ ^([0-9]+)\.([0-9]+) ]]; then
+        local maj="${BASH_REMATCH[1]}"
+        local min="${BASH_REMATCH[2]}"
+        if (( maj < MIN_GLIBC_MAJOR || (maj == MIN_GLIBC_MAJOR && min < MIN_GLIBC_MINOR) )); then
+            echo "Error: prebuilt binaries require glibc >= ${MIN_GLIBC_MAJOR}.${MIN_GLIBC_MINOR} (detected glibc ${glibc_ver})." >&2
+            echo "Build from source instead: git clone https://github.com/${REPO}.git && cd inspectord && ./scripts/install.sh --from-source" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+check_glibc_compat
+
 for tool in curl tar sha256sum; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "Error: required tool '${tool}' not found." >&2
@@ -159,15 +191,22 @@ for tool in curl tar sha256sum; do
     fi
 done
 
-if [[ "$VERSION" == "latest" ]]; then
-    VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-    if [[ -z "$VERSION" ]]; then
-        echo "Error: could not resolve latest release tag from GitHub. Pass --version vX.Y.Z or --from-source." >&2
+if [[ -n "$DOWNLOAD_BASE" ]]; then
+    BASE_URL="${DOWNLOAD_BASE%/}"
+    if [[ "$VERSION" == "latest" ]]; then
+        echo "Error: pass --version TAG when INSPECTORD_DOWNLOAD_BASE is set." >&2
         exit 1
     fi
+else
+    if [[ "$VERSION" == "latest" ]]; then
+        VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        if [[ -z "$VERSION" ]]; then
+            echo "Error: could not resolve latest release tag from GitHub. Pass --version vX.Y.Z or --from-source." >&2
+            exit 1
+        fi
+    fi
+    BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
-
-BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 TMP_DIR="$(mktemp -d /tmp/inspectord-install.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 

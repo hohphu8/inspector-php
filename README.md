@@ -55,7 +55,9 @@ make demo
 
 Builds everything, pre-seeds the demo SQLite databases, starts `inspectord` plus `gateway`, `billing`, and `catalog`, seeds initial traffic, and prints the live URLs (`http://127.0.0.1:8080` and `http://127.0.0.1:9090`).
 
-### Option C: Install Release Binaries (Linux `x86_64`)
+### Option C: Install Release Binaries (Linux `x86_64`, glibc >= 2.35)
+
+Prebuilt Linux `x86_64` binaries (`inspectord`, `inspector-dump`, and PHP `8.2`-`8.5` NTS `inspector.so`) are built against a glibc `2.35` baseline (compatible with Ubuntu 22.04+, Debian 12 bookworm+, official `php:8.x-*-bookworm` Docker images, and Ubuntu 24.04+). On Alpine/musl, `arm64`, or older glibc systems, use `--from-source` below.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hohphu8/inspectord/main/scripts/install.sh | sudo bash

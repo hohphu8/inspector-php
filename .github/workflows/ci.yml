@@ -142,3 +142,75 @@ jobs:
       - name: Tear down Docker Compose stack
         if: always()
         run: docker compose down -v
+
+  release-install-compat:
+    name: Prebuilt Release Compatibility (Ubuntu 22.04 & Debian 12)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install toolchain and PHP 8.4 headers on Ubuntu 22.04 (glibc 2.35)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y software-properties-common
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build autoconf libsqlite3-dev \
+            php8.4-cli php8.4-dev
+
+      - name: Build release tarball and verify GLIBC <= 2.35
+        run: |
+          TAG="ci-test"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target inspectord inspector-dump inspector_core
+          mkdir -p dist "stage/inspectord-${TAG}-linux-x86_64/bin" "stage/inspectord-${TAG}-linux-x86_64/share/inspectord"
+          cp build/daemon/inspectord build/cli/inspector-dump bin/inspector-doctor "stage/inspectord-${TAG}-linux-x86_64/bin/"
+          chmod +x "stage/inspectord-${TAG}-linux-x86_64/bin/"*
+          cp -r ui "stage/inspectord-${TAG}-linux-x86_64/share/inspectord/ui"
+          tar -C stage -czf "dist/inspectord-${TAG}-linux-x86_64.tar.gz" "inspectord-${TAG}-linux-x86_64"
+          (
+            cd ext
+            phpize8.4
+            ./configure --enable-inspector --with-php-config=php-config8.4 --with-inspector-core-dir="$PWD/../build/core"
+            make -j"$(nproc)"
+            mkdir -p ../stage-ext
+            cp modules/inspector.so ../stage-ext/inspector.so
+            tar -C ../stage-ext -czf "../dist/inspector-php8.4-nts-linux-x86_64.tar.gz" inspector.so
+          )
+          python3 - <<'PY'
+          import re, subprocess, sys
+          for b in ["build/daemon/inspectord", "build/cli/inspector-dump", "stage-ext/inspector.so"]:
+              out = subprocess.check_output(["objdump", "-T", b], text=True)
+              vers = sorted({tuple(int(x) for x in m.groups()) for m in re.finditer(r"GLIBC_(\d+)\.(\d+)", out)})
+              max_v = vers[-1] if vers else (0, 0)
+              print(f"{b}: max GLIBC_{max_v[0]}.{max_v[1]}")
+              if max_v > (2, 35):
+                  sys.exit(1)
+          PY
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+
+      - name: Install via scripts/install.sh on Debian 12 bookworm (glibc 2.36) and Ubuntu 22.04 (glibc 2.35)
+        run: |
+          docker run --rm \
+            -v "$PWD/scripts/install.sh:/tmp/install.sh:ro" \
+            -v "$PWD/dist:/dist:ro" \
+            -e INSPECTORD_DOWNLOAD_BASE="file:///dist" \
+            php:8.4-cli-bookworm bash -euo pipefail -c "
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends libsqlite3-0 curl >/dev/null
+              cat /tmp/install.sh | bash -s -- --version ci-test --prefix /usr/local
+              inspectord --help >/dev/null
+              inspector-dump --help >/dev/null
+              php -d extension=inspector.so -d inspector.enabled=1 -d inspector.socket= -r 'exit(is_array(inspector_status()) ? 0 : 1);'
+            "
+          docker run --rm \
+            -v "$PWD/scripts/install.sh:/tmp/install.sh:ro" \
+            -v "$PWD/dist:/dist:ro" \
+            -e INSPECTORD_DOWNLOAD_BASE="file:///dist" \
+            ubuntu:22.04 bash -euo pipefail -c "
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends libsqlite3-0 libstdc++6 curl ca-certificates >/dev/null
+              cat /tmp/install.sh | bash -s -- --version ci-test --prefix /usr/local --no-ext
+              inspectord --help >/dev/null
+              inspector-dump --help >/dev/null
+            "
