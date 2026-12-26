@@ -1,0 +1,135 @@
+services:
+  inspectord:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:${INSPECTOR_UI_PORT:-9090}:9090"
+    volumes:
+      - inspector-sock:/var/run/inspectord
+      - inspector-data:/var/lib/inspectord
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /var/run/inspectord/inspector.sock"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  redis:
+    image: redis:7-alpine
+
+  catalog:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php
+      args:
+        PHP_VERSION: "${PHP_VERSION:-8.4}"
+    depends_on:
+      inspectord:
+        condition: service_healthy
+    volumes:
+      - inspector-sock:/var/run/inspectord
+    environment:
+      DEMO_DB_DIR: /tmp
+    command:
+      - sh
+      - -c
+      - >-
+        php -d inspector.enabled=0 /app/catalog/index.php --seed-db &&
+        exec php
+        -d extension=inspector.so
+        -d inspector.enabled=1
+        -d inspector.mode=always_on
+        -d inspector.memory_enabled=1
+        -d inspector.socket=/var/run/inspectord/inspector.sock
+        -d inspector.distributed_tracing=1
+        -d inspector.service_name=catalog
+        -S 0.0.0.0:8082 -t /app/catalog /app/catalog/index.php
+
+  billing:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php
+      args:
+        PHP_VERSION: "${PHP_VERSION:-8.4}"
+    depends_on:
+      inspectord:
+        condition: service_healthy
+      catalog:
+        condition: service_started
+    volumes:
+      - inspector-sock:/var/run/inspectord
+    environment:
+      CATALOG_URL: http://catalog:8082
+      DEMO_DB_DIR: /tmp
+    command:
+      - php
+      - -d
+      - extension=inspector.so
+      - -d
+      - inspector.enabled=1
+      - -d
+      - inspector.mode=always_on
+      - -d
+      - inspector.memory_enabled=1
+      - -d
+      - inspector.socket=/var/run/inspectord/inspector.sock
+      - -d
+      - inspector.distributed_tracing=1
+      - -d
+      - inspector.service_name=billing
+      - -d
+      - inspector.propagate_traceparent=1
+      - -d
+      - inspector.propagate_hosts=catalog,billing,gateway,127.0.0.1,localhost
+      - -S
+      - 0.0.0.0:8081
+      - -t
+      - /app/billing
+      - /app/billing/index.php
+
+  gateway:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php
+      args:
+        PHP_VERSION: "${PHP_VERSION:-8.4}"
+    depends_on:
+      inspectord:
+        condition: service_healthy
+      billing:
+        condition: service_started
+      catalog:
+        condition: service_started
+      redis:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${DEMO_GATEWAY_PORT:-8080}:8080"
+    volumes:
+      - inspector-sock:/var/run/inspectord
+    environment:
+      BILLING_URL: http://billing:8081
+      CATALOG_URL: http://catalog:8082
+      INSPECTOR_UI_URL: "http://127.0.0.1:${INSPECTOR_UI_PORT:-9090}"
+      DEMO_REDIS_HOST: redis
+      DEMO_REDIS_PORT: "6379"
+      DEMO_DB_DIR: /tmp
+    command:
+      - sh
+      - -c
+      - >-
+        php -d inspector.enabled=0 /app/gateway/index.php --seed-db &&
+        exec php
+        -d extension=inspector.so
+        -d inspector.enabled=1
+        -d inspector.mode=always_on
+        -d inspector.memory_enabled=1
+        -d inspector.socket=/var/run/inspectord/inspector.sock
+        -d inspector.distributed_tracing=1
+        -d inspector.service_name=gateway
+        -d inspector.propagate_traceparent=1
+        -d inspector.propagate_hosts=billing,catalog,gateway,127.0.0.1,localhost
+        -S 0.0.0.0:8080 -t /app/gateway /app/gateway/index.php
+
+volumes:
+  inspector-sock:
+  inspector-data:
