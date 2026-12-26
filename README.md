@@ -1,28 +1,110 @@
 # inspectord
 
 [![Release](https://img.shields.io/github/v/release/hohphu8/inspectord)](https://github.com/hohphu8/inspectord/releases)
-[![CI](https://github.com/hohphu8/inspectord/actions/workflows/ci.yml/badge.svg)](https://github.com/hohphu8/inspectord/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/hohphu8/inspectord/ci.yml?branch=main&label=CI)](https://github.com/hohphu8/inspectord/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![PHP 8.4](https://img.shields.io/badge/PHP-8.4%20NTS-777BB4.svg)](https://www.php.net/)
+[![PHP 8.2-8.5](https://img.shields.io/badge/PHP-8.2%20%7C%208.3%20%7C%208.4%20%7C%208.5%20NTS-777BB4.svg)](https://www.php.net/)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
 [![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)](#requirements)
 
-Low-overhead, local-first PHP 8.4 runtime profiler, C++20 epoll/SQLite daemon, CLI analyzer, and zero-dependency DevTools Web UI.
+Low-overhead, local-first PHP 8.2-8.5 runtime profiler, C++20 epoll/SQLite daemon, CLI analyzer, and zero-dependency DevTools Web UI.
 
-Built to stay enabled during daily local development without stalling PHP workers, while still giving full visibility into PHP execution, PDO/MySQLi SQL queries, Redis (`phpredis` + `Predis`) commands, sync/async outbound HTTP calls, opt-in per-span memory deltas, exceptions/PHP errors, automated bottleneck diagnosis, and before/after request diffs.
+Built to stay enabled during daily local development without stalling PHP workers, while giving end-to-end visibility into PHP execution, PDO/MySQLi SQL queries, Redis (`phpredis` + `Predis`), sync/async outbound HTTP calls, opt-in per-span memory deltas, exceptions/PHP errors, automated bottleneck diagnosis, before/after request diffs, performance trends, and W3C `traceparent` distributed tracing.
+
+## Screenshots
+
+### Timeline & Async HTTP / SQL Tracks
+![Timeline and Async HTTP Tracks](docs/assets/timeline-flame.png)
+
+### Cross-Service W3C Distributed Waterfall (`gateway -> billing -> catalog`)
+![W3C Distributed Waterfall](docs/assets/distributed-waterfall.png)
+
+### Automated Bottleneck Diagnosis (`Insights`)
+![Automated Insights Diagnosis](docs/assets/insights-diagnosis.png)
+
+### Before/After Request Compare (`N+1 FIXED`, 19 -> 5 SQL Queries)
+![Compare Diff View](docs/assets/compare-diff.png)
+
+### Memory Flame Graph (`Memory Released`)
+![Memory Released Flame Graph](docs/assets/memory-flame.png)
+
+### Request History & Performance Trends (`p50 / p95 / p99`)
+![Performance Trends Dashboard](docs/assets/trends-dashboard.png)
+
+## 2-Minute Quick Start
+
+### Option A: Docker Compose 3-Service Demo (Recommended)
+
+Run `inspectord` + Redis 7 + three instrumented PHP services (`gateway -> billing -> catalog`) with one command:
+
+```bash
+git clone https://github.com/hohphu8/inspectord.git
+cd inspectord
+docker compose up --build
+```
+
+- Demo app: `http://127.0.0.1:8080` (includes a one-click **Run All Scenarios** button plus individual routes for Distributed Checkout, SQL N+1 before/after, Slow SQL, Memory Growth & Release, HTTP Timeout, Exceptions, and Redis)
+- DevTools UI: `http://127.0.0.1:9090`
+- Select another PHP version with `PHP_VERSION=8.5 docker compose up --build` (supports `8.2`, `8.3`, `8.4`, `8.5`).
+
+### Option B: Zero-Docker Local Demo (Linux)
+
+```bash
+make demo
+```
+
+Builds everything, pre-seeds the demo SQLite databases, starts `inspectord` plus `gateway`, `billing`, and `catalog`, seeds initial traffic, and prints the live URLs (`http://127.0.0.1:8080` and `http://127.0.0.1:9090`).
+
+### Option C: Install Release Binaries (Linux `x86_64`)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hohphu8/inspectord/main/scripts/install.sh | sudo bash
+```
+
+Or build and install from a local checkout:
+
+```bash
+./scripts/install.sh --from-source --prefix /usr/local
+```
+
+After installing `inspector.so`, enable it in your PHP INI (for example `/etc/php/8.4/cli/conf.d/99-inspector.ini` or your PHP-FPM `php.ini`):
+
+```ini
+extension=inspector.so
+inspector.enabled=1
+inspector.mode=always_on
+inspector.socket=/tmp/php-inspector.sock
+```
+
+Start the installed daemon (automatically discovers `PREFIX/share/inspectord/ui`):
+
+```bash
+inspectord --socket /tmp/php-inspector.sock --db /tmp/inspector.db --http 127.0.0.1:9090
+```
+
+Verify your PHP ABI, extension loading, INI settings, daemon socket, and HTTP API anytime with:
+
+```bash
+# When installed on PATH:
+inspector-doctor
+# Or directly from a source checkout:
+./bin/inspector-doctor --php php8.4
+# Machine-readable JSON output:
+./bin/inspector-doctor --json
+```
 
 ## Architecture
 
 ```text
-PHP CLI / PHP-FPM Worker (ext/modules/inspector.so)
+PHP CLI / PHP-FPM Worker (ext/modules/inspector.so, PHP 8.2-8.5 NTS)
   |  Zend Observer hooks (userland calls, Fibers, PDO, MySQLi, Redis, cURL, Errors)
   |  Pre-allocated 16B EventBuffer + optional int64 memory side buffer
-  |  Head/tail trigger filters + non-blocking fail-open AF_UNIX send (or .itrace v7)
+  |  W3C traceparent + head/tail triggers + non-blocking fail-open AF_UNIX send (.itrace v8)
   v
-inspectord (C++20 epoll collector + SQLite WAL + HTTP/SSE API)
-  |  /api/traces, /api/traces/{id}, /api/traces/{id}/diagnosis, /api/compare, /api/trends, /api/events
+inspectord (C++20 epoll collector + SQLite WAL v10 + HTTP/SSE API)
+  |  /api/traces, /api/distributed/{trace_id}, /api/traces/{id}/diagnosis, /api/compare, /api/trends
   v
-DevTools Web UI (ui/, zero dependencies) + inspector-dump CLI
+DevTools Web UI (ui/, zero dependencies) + inspector-dump CLI + inspector-doctor
 ```
 
 ## Features
@@ -31,27 +113,34 @@ DevTools Web UI (ui/, zero dependencies) + inspector-dump CLI
 - **Zero-config SQL profiling (PDO + MySQLi)**: hooks PDO and MySQLi OOP/procedural APIs, resolves application call sites skipping `/vendor/`, fingerprints SQL, and flags duplicate, slow, failing, and N+1 queries.
 - **Zero-config Redis profiling (`phpredis` + `Predis`)**: hooks `Redis`/`RedisCluster` and `Predis\Client`/`Pipeline` (even under `/vendor/`) with privacy-safe key pattern normalization, `AUTH`/`ACL`/`HELLO` redaction, cache hit/miss rate, pipeline batching, and repeated/blocking command detection.
 - **Sync and async outbound HTTP (`curl_exec`, `curl_multi_*`)**: traces Guzzle `CurlHandler` / `CurlMultiHandler` and Laravel `Http::pool()` with privacy-first URL sanitization, `DNS / TCP / TLS / TTFB / Download` phase timings, merged union wall time, and peak concurrency.
-- **Opt-in memory delta profiling**: enable `inspector.memory_enabled=1` to record aligned `int64_t` Zend memory snapshots (introduced in `.itrace` v4) for Fiber-aware net/self memory hotspots and Memory Growth / Memory Released Flame Graphs.
+- **W3C `traceparent` Distributed Tracing**: parses/inherits incoming `traceparent`, exposes `inspector_traceparent()` and `inspector_trace_context()`, supports opt-in automatic cURL header propagation (`inspector.propagate_traceparent=1` with host allowlist and zero app error/header interference), and renders cross-service Gantt waterfalls (`G`).
+- **Opt-in memory delta profiling**: enable `inspector.memory_enabled=1` to record aligned `int64_t` Zend memory snapshots for Fiber-aware net/self memory hotspots and Memory Growth / Memory Released Flame Graphs.
 - **Automated bottleneck analysis and Compare Insights**: deterministic 24-rule C++20 diagnosis engine across PHP, Database, Network, Redis, Memory, Errors, and truncation, plus line-shift-resilient before/after request comparison (`fixed`, `new`, `regressed`, `improved`, `incomplete`).
-- **Request History & Performance Trends**: SQLite v8 endpoint normalization and aggregated `p50`/`p95`/`p99` latency, error rate, chronological regression trend, time-series chart, and top SQL/HTTP/Redis offenders across `15m` to `All` windows with zero PHP overhead.
-- **Trigger-based Profiling**: head-based on-demand triggers (HTTP header, query param, cookie with constant-time `trigger_token`), URI glob `include_uris`/`exclude_uris`, fork-safe probabilistic `sample_rate`, programmatic `inspector_trigger()`, and tail-based `trigger_slow_ms` / `trigger_memory_mb` / `trigger_on_error` / `trigger_on_n_plus_one` capture.
-- **Fail-open multi-worker PHP-FPM support**: fork-safe PID tracking, bounded non-blocking Unix domain socket writes so a stopped or stalled daemon never hangs PHP workers, and decoupled batched SQLite ingest.
-- **Zero-dependency DevTools Web UI**: realtime SSE stream, Performance Trends dashboard (`T`), Perfetto-style Timeline/Flame Graph (SQL, HTTP, Redis, and Error tracks, minimap, wheel zoom, range measurement, search, Perfetto JSON export), Database, Hotspots, virtualized Call Tree, Compare, Network Waterfall, Insights, Errors, and Redis tabs with deep linking.
+- **Request History & Performance Trends**: SQLite endpoint normalization and aggregated `p50`/`p95`/`p99` latency, error rate, chronological regression trend, time-series chart, and top SQL/HTTP/Redis offenders across `15m` to `All` windows with zero PHP overhead.
+- **Trigger-based Profiling**: head-based on-demand triggers (HTTP header, query param, cookie with constant-time `trigger_token`), URI glob `include_uris`/`exclude_uris`, fork-safe probabilistic `sample_rate`, programmatic `inspector_trigger()`, propagated `traceparent` sampling, and tail-based `trigger_slow_ms` / `trigger_memory_mb` / `trigger_on_error` / `trigger_on_n_plus_one` capture.
+- **Fail-open multi-worker PHP-FPM support**: fork-safe PID tracking, bounded non-blocking Unix domain socket writes so a stopped or stalled daemon never hangs PHP workers, and decoupled batched SQLite ingest with automatic retention cleanup.
 
-## Quick start
+## Building from Source
 
 ### Requirements
 
 - Linux (`x86_64` or `arm64`)
-- PHP 8.4 NTS with development headers (`php8.4-cli`, `php8.4-dev`, `php8.4-fpm`, `php8.4-sqlite3`, `php8.4-opcache`, `php8.4-curl`; optional `php8.4-mysql` for MySQLi tests)
+- PHP 8.2, 8.3, 8.4, or 8.5 NTS with development headers (`phpX.Y-cli`, `phpX.Y-dev`, `phpX.Y-fpm`, `phpX.Y-sqlite3`, `phpX.Y-curl`, plus `phpX.Y-opcache` on 8.2-8.4; optional `phpX.Y-mysql` / `phpX.Y-redis`)
 - C++20 compiler (`g++` >= 11 or `clang++` >= 14)
-- `cmake`, `ninja-build`, `make`, `autoconf`, `libsqlite3-dev`
+- `cmake`, `ninja-build`, `make`, `autoconf`, `libsqlite3-dev` (plus `sqlite3` CLI for `make test-fpm`)
 
 ### 1. Build and test
 
 ```bash
 make all
 make test
+make doctor
+```
+
+Target a specific PHP version by overriding `PHP`, `PHPIZE`, and `PHP_CONFIG`:
+
+```bash
+PHP=php8.5 PHPIZE=phpize8.5 PHP_CONFIG=php-config8.5 make ext-configure all test-ext test-fpm
 ```
 
 ### 2. Start `inspectord`
@@ -65,6 +154,8 @@ make test
 ```
 
 ### 3. Profile a CLI script
+
+Use the same PHP binary that `make all` built `ext/modules/inspector.so` against (default `php8.4` when present, or whichever `PHP=` you passed to `make`):
 
 ```bash
 php8.4 -d extension=ext/modules/inspector.so \
@@ -94,9 +185,13 @@ inspector.mode=always_on
 inspector.socket=/tmp/php-inspector.sock
 ; Optional: per-span Zend memory deltas for Memory Flame Graph
 inspector.memory_enabled=1
+; Optional: service name & outbound cURL traceparent propagation
+inspector.service_name=api
+inspector.propagate_traceparent=1
+inspector.propagate_hosts=127.0.0.1,localhost,*.internal
 ```
 
-Open `http://127.0.0.1:9090` to explore the Performance Trends dashboard (`T`) and all 9 DevTools tabs (keyboard shortcuts `1`-`9`, `?` for full shortcut list):
+Open `http://127.0.0.1:9090` to explore Performance Trends (`T`), Distributed Waterfall (`G`), and all 9 DevTools tabs (`1`-`9`, `?` for shortcuts):
 
 1. `Timeline / Flame Graph` (`1`): chronological Timeline, Left-Heavy Time / Memory Growth / Memory Released Flame Graphs, SQL, HTTP, Redis, and Error tracks, Perfetto JSON export.
 2. `Database` (`2`): PDO/MySQLi query timeline, N+1 and error alerts, SQL copy.
@@ -107,12 +202,16 @@ Open `http://127.0.0.1:9090` to explore the Performance Trends dashboard (`T`) a
 7. `Insights` (`7`): ranked bottleneck diagnostics (24 rules), wall-clock breakdown, and one-click deep links into other tabs.
 8. `Errors` (`8`): caught/uncaught exceptions, PHP warnings/deprecations, `@`-suppressed visibility, stack traces, and Timeline jump.
 9. `Redis` (`9`): `phpredis` and `Predis` command timeline, normalized key groups, cache hit/miss rate, pipeline batches, and repeated/blocking alerts.
+10. `Distributed` (`G`): cross-service W3C `traceparent` Gantt waterfall with span linkage and one-click trace switching.
 
-## CLI (`inspector-dump`)
+## CLI (`inspector-dump` & `inspector-doctor`)
 
-Inspect offline `.itrace` files (v1-v7 compatible) or run CI/scripted diagnosis:
+Inspect offline `.itrace` files (v1-v8 compatible) or verify your environment:
 
 ```bash
+# Check PHP ABI, extension load, INI settings, socket, and daemon health
+./bin/inspector-doctor
+
 # Summary, hotspots, SQL queries, HTTP calls, Redis commands, errors, and insights
 ./build/cli/inspector-dump request.itrace --summary --hotspots --queries --http --redis --errors --insights
 
@@ -150,7 +249,7 @@ Inspect offline `.itrace` files (v1-v7 compatible) or run CI/scripted diagnosis:
 
 ### Storage retention defaults
 
-Starting with CK19, `inspectord` automatically cleans up unpinned traces using `--max-traces 10000`, `--max-db-size 1G`, `--retention 24h`, and `--cleanup-interval 30s`. If you are upgrading from `v0.1.0` and want unbounded storage, pass `0` for any limit you want to disable (for example, `--max-traces 0 --max-db-size 0 --retention 0`) or pin important traces. See [docs/ck19.md](docs/ck19.md) for details.
+Starting with CK19, `inspectord` automatically cleans up unpinned traces using `--max-traces 10000`, `--max-db-size 1G`, `--retention 24h`, and `--cleanup-interval 30s`. Pass `0` for any limit you want to disable (for example, `--max-traces 0 --max-db-size 0 --retention 0`) or pin important traces. See [docs/ck19.md](docs/ck19.md) for details.
 
 ## INI directives
 
@@ -194,6 +293,8 @@ make test-fpm          # Run multi-worker PHP-FPM integrity and backpressure tes
 make test-mysqli       # Run real MariaDB/MySQL MySQLi verification harness
 make test-laravel      # Verify on a Laravel app with PHP-FPM + OPcache
 make test-laravel-http # Verify sync/async HTTP tracing on Laravel with PHP-FPM + OPcache
+make doctor            # Run inspector-doctor environment diagnostics
+make demo              # Launch local 3-service demo (gateway -> billing -> catalog)
 make bench             # Run C++ microbenchmarks and PHP overhead suite
 make bench-fpm         # Run PHP-FPM + OPcache multi-worker benchmarks
 make bench-laravel     # Run multi-round Laravel + PHP-FPM + OPcache benchmarks
@@ -204,12 +305,16 @@ make clean             # Remove build artifacts
 ## Layout
 
 - `core/`: Standalone C++20 runtime, W3C trace context & trigger engine, call-tree/memory/SQL/HTTP/Redis/error analyzers, 24-rule diagnosis engine, diff engine, `.itrace` v8 codec (v1-v8 compatible), and Unix socket transport (no Zend dependency).
-- `ext/`: Thin C Zend extension (`inspector.so`), `noexcept` `extern "C"` bridge (`ext/inspector_bridge.cpp`), and PHPT tests.
+- `ext/`: Thin C Zend extension (`inspector.so`, PHP 8.2-8.5 NTS), `noexcept` `extern "C"` bridge (`ext/inspector_bridge.cpp`), and PHPT tests.
 - `daemon/`: C++20 `inspectord` epoll collector, decoupled SQLite WAL ingest worker, and embedded HTTP/SSE server.
 - `cli/`: C++20 `inspector-dump` CLI tool.
+- `bin/`: Standalone `inspector-doctor` diagnostic CLI.
+- `scripts/`: ABI-verified release & source installer (`scripts/install.sh`).
+- `examples/demo/`: 3-service distributed PHP showcase (`gateway -> billing -> catalog`) with local and Docker Compose runners.
+- `docker/`: PHP 8.2-8.5 extension container definition (`docker/Dockerfile.php`).
 - `ui/`: Zero-dependency HTML/CSS/JS DevTools frontend.
 - `benchmarks/`: Core microbenchmarks, PHP/FPM overhead suites, and Laravel/MySQLi verification harnesses.
-- `docs/`: Detailed design notes and benchmark logs (`docs/ck01.md` through `docs/ck24.md`).
+- `docs/`: Detailed design notes, screenshots (`docs/assets/`), and checkpoint logs (`docs/ck01.md` through `docs/ck25.md`).
 
 ## Documentation, contributing, and security
 
