@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+### Added
+
+- **CK25 (PHP 8.2-8.5 Compatibility, Docker Demo, Release Installer, and `inspector-doctor`)**:
+  - Full PHP 8.2, 8.3, 8.4, and 8.5 NTS compatibility in `ext/inspector.c` (`#if PHP_VERSION_ID` guards for `zend_is_graceful_exit()`, `ZEND_OBSERVER_NONE_OBSERVED`, `zend_observer_fcall_op_array_extension`, and 2-arg/3-arg `zend_observer_remove_{begin,end}_handler()`), built-in OPcache support on PHP 8.5, and ABI-verified `Makefile` targets.
+  - Multi-stage `Dockerfile` (daemon + CLI + UI), `docker/Dockerfile.php` (`ARG PHP_VERSION=8.4`, supporting 8.2-8.5), and `docker-compose.yml` running `inspectord` + Redis 7 + 3 instrumented PHP services (`gateway -> billing -> catalog`) with pre-seeded SQLite DBs and configurable host ports.
+  - Zero-Docker local runner (`make demo` / `examples/demo/run-local.sh [--smoke]`) with a one-click `Run All Scenarios` dashboard covering distributed checkout, SQL N+1 before/after (`19 -> 5` queries), slow recursive CTE SQL, Memory Growth & Released (`-2.35 MiB`), outbound cURL timeout/retry, exceptions/errors, and isolated Redis cache workloads.
+  - Standalone `bin/inspector-doctor` CLI (`--php`, `--ext`, `--socket`, `--http`, `--no-daemon`, `--json`, `make doctor`) plus `/proc/self/exe` UI auto-discovery in `inspectord` for installed binaries.
+  - GitHub Actions PHP `8.2 / 8.3 / 8.4 / 8.5` matrix + live Docker Compose CI job (`.github/workflows/ci.yml`), automated Linux `x86_64` release workflow with prebuilt PHP 8.2-8.5 `.so` + `SHA256SUMS.txt` (`.github/workflows/release.yml`), and pipe-safe ABI-verified `scripts/install.sh`.
+  - Reproducible Playwright screenshot script (`scripts/capture-screenshots.mjs`), 6 live DevTools screenshots under `docs/assets/`, and refreshed 2-minute Quick Start in `README.md` (`docs/ck25.md`).
+- **CK24 (Distributed Tracing - W3C `traceparent`)**:
+  - W3C Trace Context Level 1 parser/generator (`core/include/inspector/trace_context.hpp`, `core/src/trace_context.cpp`) with `getrandom()` PRNG seeding, UTF-8-safe `service_name` truncation, `.itrace` v8 binary format (v1-v8 backward-compatible decode), and `TriggerReason::Propagated` (`inspector.trigger_on_traceparent`).
+  - PHP APIs `inspector_traceparent()` and `inspector_trace_context()`, inbound `HTTP_TRACEPARENT` extraction across FPM/CLI/`php -S`, and opt-in automatic outbound cURL header propagation (`inspector.propagate_traceparent=1`, `inspector.propagate_hosts`) preserving `curl_errno()`/`curl_error()`, `Stringable::__toString()` call count and lifetime, referenced headers, late `curl_multi` options, and failed `curl_setopt_array()` reuse semantics.
+  - SQLite v10 schema (`trace_id`, `span_id`, `parent_span_id`, `service_name`, `idx_traces_trace_id`), cycle-safe `GET /api/distributed/{trace_id}`, `GET /api/traces?trace_id=...`, `inspector-dump` trace/span IDs, and Web UI `Distributed` tab (`G`) with cross-service Gantt waterfall, live SSE updates, and one-click trace navigation (`docs/ck24.md`).
+- **CK23 (Trigger-based Profiling)**:
+  - `.itrace` v7 binary format (`trigger_flags`, full v1-v7 backward-compatible decode) and deterministic head/tail trigger engine (`core/include/inspector/trigger.hpp`, `core/src/trigger.cpp`).
+  - On-demand head triggers via HTTP header (`X-Inspector-Profile`), query param (auto-stripped from stored URIs), and cookie with constant-time `inspector.trigger_token`, URI glob `include_uris`/`exclude_uris`, fork-safe probabilistic `sample_rate`, programmatic `inspector_trigger()`, and tail-based `trigger_slow_ms`, `trigger_memory_mb`, `trigger_on_error`, and `trigger_on_n_plus_one` capture.
+  - SQLite v9 `trigger_flags` summary column, `GET /api/traces?triggered=1` filter, CLI trigger summary, and Web UI `Triggered` filter chip & trigger reason badges (`docs/ck23.md`).
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
@@ -89,6 +109,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - PHP 8.4 NTS extension (`inspector.so`) with `always_on`, `deep`, and `observer_only` modes.
   - `.itrace` codec, atomic file sink, `TraceAnalyzer` (`wall`, `active`, `suspended`, `observed_self`, `unobserved`), `inspector-dump` CLI, and overhead benchmarks.
 
-[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hohphu8/inspectord/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hohphu8/inspectord/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hohphu8/inspectord/releases/tag/v0.1.0
