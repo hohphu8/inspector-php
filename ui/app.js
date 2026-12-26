@@ -8903,11 +8903,11 @@
         </div>
       </div>
       <div class="net-summary">
-        <div class="kpi"><span class="kpi-label">Services</span><span class="kpi-value">${dist.service_count}</span></div>
-        <div class="kpi"><span class="kpi-label">Spans / Requests</span><span class="kpi-value">${dist.spans.length}</span></div>
-        <div class="kpi"><span class="kpi-label">Total Wall Time</span><span class="kpi-value">${fmtMs(dist.total_duration_ns)} ms</span></div>
-        <div class="kpi"><span class="kpi-label">Error Spans</span><span class="kpi-value ${dist.error_spans > 0 ? "err-text" : ""}">${dist.error_spans}</span></div>
-        <div class="kpi"><span class="kpi-label">SQL / HTTP / Redis</span><span class="kpi-value">${dist.total_queries} / ${dist.total_http} / ${dist.total_redis}</span></div>
+        <div class="kpi"><div class="kpi-label">Services</div><div class="kpi-value">${dist.service_count}</div></div>
+        <div class="kpi"><div class="kpi-label">Spans / Requests</div><div class="kpi-value">${dist.spans.length}</div></div>
+        <div class="kpi"><div class="kpi-label">Total Wall Time</div><div class="kpi-value">${fmtMs(dist.total_duration_ns)} ms</div></div>
+        <div class="kpi"><div class="kpi-label">Error Spans</div><div class="kpi-value ${dist.error_spans > 0 ? "err-text" : ""}">${dist.error_spans}</div></div>
+        <div class="kpi"><div class="kpi-label">SQL / HTTP / Redis</div><div class="kpi-value">${dist.total_queries} / ${dist.total_http} / ${dist.total_redis}</div></div>
       </div>
       ${noticeHtml}
       <div class="table-wrap">

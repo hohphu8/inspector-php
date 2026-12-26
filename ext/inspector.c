@@ -3,6 +3,9 @@
 #endif
 
 #include "php.h"
+#if PHP_VERSION_ID < 80200
+#error "inspector requires PHP 8.2 or newer (Zend Observer internal-function API)"
+#endif
 #include "SAPI.h"
 #include "ext/standard/info.h"
 #include "Zend/zend_exceptions.h"
@@ -1324,12 +1327,28 @@ static bool inspector_cstr_contains_vendor(const char *path, size_t len)
     return memmem(path, len, "/vendor/", 8) != NULL;
 }
 
+static inline bool inspector_is_exit_exception(zend_object *ex)
+{
+    if (ex == NULL) {
+        return false;
+    }
+    if (zend_is_unwind_exit(ex)) {
+        return true;
+    }
+#if PHP_VERSION_ID >= 80400
+    if (zend_is_graceful_exit(ex)) {
+        return true;
+    }
+#endif
+    return false;
+}
+
 static void inspector_on_throw_exception(zend_object *ex)
 {
     g_formatted_exception_idx = -1;
     if (ex != NULL && !UNEXPECTED(g_in_internal_probe) && INSPECTOR_G(enabled) &&
         inspector_bridge_is_request_active() &&
-        !zend_is_unwind_exit(ex) && !zend_is_graceful_exit(ex)) {
+        !inspector_is_exit_exception(ex)) {
         bool already_seen = false;
         if (g_seen_exceptions_init) {
             const zend_ulong wkey = zend_object_to_weakref_key(ex);
@@ -3971,23 +3990,27 @@ static void inspector_register_vendor_curl_cb_from_zval(zval *cb_val)
      * overhead on non-cURL /vendor/ functions. */
     if (ZEND_MAP_PTR(fn->common.run_time_cache) != NULL &&
         ZEND_MAP_PTR_GET(fn->common.run_time_cache) != NULL) {
+        /* Only user functions reach this point. Their observer slot uses the
+         * op-array extension index on all supported PHP releases. */
         zend_observer_fcall_begin_handler *slot =
             (zend_observer_fcall_begin_handler *)ZEND_MAP_PTR_GET(fn->common.run_time_cache) +
-            ZEND_OBSERVER_HANDLE(fn);
-        if (slot != NULL && *slot != NULL) {
-            if (*slot == ZEND_OBSERVER_NONE_OBSERVED) {
-                zend_observer_add_begin_handler(fn, inspector_on_vendor_curl_cb_begin);
-                zend_observer_add_end_handler(fn, inspector_on_vendor_curl_cb_end);
-            } else {
+            zend_observer_fcall_op_array_extension;
+        if (*slot != NULL) {
+#if PHP_VERSION_ID >= 80400
+            if (*slot != ZEND_OBSERVER_NONE_OBSERVED) {
                 zend_observer_fcall_begin_handler next_begin = NULL;
                 zend_observer_fcall_end_handler next_end = NULL;
                 zend_observer_remove_begin_handler(
                     fn, inspector_on_vendor_curl_cb_begin, &next_begin);
-                zend_observer_add_begin_handler(fn, inspector_on_vendor_curl_cb_begin);
                 zend_observer_remove_end_handler(
                     fn, inspector_on_vendor_curl_cb_end, &next_end);
-                zend_observer_add_end_handler(fn, inspector_on_vendor_curl_cb_end);
             }
+#else
+            zend_observer_remove_begin_handler(fn, inspector_on_vendor_curl_cb_begin);
+            zend_observer_remove_end_handler(fn, inspector_on_vendor_curl_cb_end);
+#endif
+            zend_observer_add_begin_handler(fn, inspector_on_vendor_curl_cb_begin);
+            zend_observer_add_end_handler(fn, inspector_on_vendor_curl_cb_end);
         }
     }
 }
@@ -7609,7 +7632,7 @@ PHP_RSHUTDOWN_FUNCTION(inspector)
         return SUCCESS;
     }
     if (EG(exception) != NULL && g_seen_exceptions_init &&
-        !zend_is_unwind_exit(EG(exception)) && !zend_is_graceful_exit(EG(exception))) {
+        !inspector_is_exit_exception(EG(exception))) {
         const zend_ulong wkey = zend_object_to_weakref_key(EG(exception));
         zval *existing = zend_hash_index_find(&g_seen_exceptions, wkey);
         if (existing != NULL && Z_TYPE_P(existing) == IS_LONG && Z_LVAL_P(existing) >= 0) {

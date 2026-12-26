@@ -7,7 +7,7 @@
 declare(strict_types=1);
 
 $root = realpath(__DIR__ . '/..');
-$php = getenv('PHP_BIN') ?: 'php8.4';
+$php = getenv('PHP_BIN') ?: PHP_BINARY;
 $ext = $root . '/ext/modules/inspector.so';
 $warmup = (int) (getenv('BENCH_WARMUP') ?: 2);
 $runs = (int) (getenv('BENCH_RUNS') ?: 9);

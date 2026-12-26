@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -184,6 +185,14 @@ bool dir_exists(const std::string& path) {
 }
 
 std::string resolve_default_ui_dir(const char* argv0) {
+    std::error_code ec;
+    const auto executable = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec) {
+        const auto installed = executable.parent_path().parent_path() / "share/inspectord/ui";
+        if (std::filesystem::is_regular_file(installed / "index.html", ec)) {
+            return installed.string();
+        }
+    }
     if (dir_exists("ui")) {
         return "ui";
     }

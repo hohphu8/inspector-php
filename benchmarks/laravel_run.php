@@ -12,7 +12,8 @@
 declare(strict_types=1);
 
 $root = realpath(__DIR__ . '/..');
-$fpmBin = getenv('PHP_FPM_BIN') ?: '/usr/sbin/php-fpm8.4';
+$phpMinor = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
+$fpmBin = getenv('PHP_FPM_BIN') ?: "/usr/sbin/php-fpm{$phpMinor}";
 $extPath = $root . '/ext/modules/inspector.so';
 $daemonBin = $root . '/build/daemon/inspectord';
 $loadBin = $root . '/build/benchmarks/inspector_fpm_load';

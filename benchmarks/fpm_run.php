@@ -9,12 +9,25 @@
 declare(strict_types=1);
 
 $root = realpath(__DIR__ . '/..');
-$fpmBin = getenv('PHP_FPM_BIN') ?: '/usr/sbin/php-fpm8.4';
-$extPath = $root . '/ext/modules/inspector.so';
+$phpMinor = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
+$fpmBin = getenv('PHP_FPM_BIN') ?: '';
+if ($fpmBin === '') {
+    foreach (["/usr/sbin/php-fpm{$phpMinor}", "/usr/local/sbin/php-fpm", '/usr/sbin/php-fpm'] as $cand) {
+        if (is_file($cand)) {
+            $fpmBin = $cand;
+            break;
+        }
+    }
+    if ($fpmBin === '') {
+        $fpmBin = "/usr/sbin/php-fpm{$phpMinor}";
+    }
+}
+$extPath = getenv('INSPECTOR_EXT') ?: ($root . '/ext/modules/inspector.so');
 $daemonBin = $root . '/build/daemon/inspectord';
 $loadBin = $root . '/build/benchmarks/inspector_fpm_load';
 $scriptPath = __DIR__ . '/workloads/fpm_app.php';
-$opcachePath = trim((string) shell_exec('php-config8.4 --extension-dir')) . '/opcache.so';
+$extDir = ini_get('extension_dir') ?: '';
+$opcachePath = ($extDir !== '' && is_file($extDir . '/opcache.so')) ? ($extDir . '/opcache.so') : '';
 
 foreach ([$fpmBin, $extPath, $daemonBin, $loadBin, $scriptPath] as $reqFile) {
     if (!is_file($reqFile)) {
@@ -189,11 +202,16 @@ CONF;
         '-n',
         '-F',
         '-y', $conf,
-        '-d', "zend_extension={$opcachePath}",
+    ];
+    if ($opcachePath !== '' && is_file($opcachePath)) {
+        $argv[] = '-d';
+        $argv[] = "zend_extension={$opcachePath}";
+    }
+    $argv = array_merge($argv, [
         '-d', 'opcache.enable=1',
         '-d', 'opcache.validate_timestamps=0',
         '-d', 'opcache.memory_consumption=64',
-    ];
+    ]);
     foreach ($iniArgs as $a) {
         $argv[] = $a;
     }
