@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "inspector/analyzer.hpp"
+#include "inspector/assert_engine.hpp"
 #include "inspector/compare.hpp"
 #include "inspector/diagnosis.hpp"
 #include "inspector/event.hpp"
@@ -1296,7 +1297,7 @@ void print_redis(const inspector::TraceData& data, const inspector::AnalysisResu
 void print_usage(FILE* stream, const char* prog) {
     std::fprintf(
         stream,
-        "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>]\n",
+        "Usage: %s <trace.itrace> [--summary] [--tree] [--hotspots] [--sort-mem] [--queries] [--http] [--errors] [--redis] [--insights] [--json] [--events] [--chrome-trace <out.json>] [--compare <target.itrace>] [--assert <expr>]... [--format text|json|markdown] [--allow-inconclusive]\n",
         prog);
 }
 
@@ -1304,7 +1305,16 @@ bool is_known_option(std::string_view arg) noexcept {
     return arg == "--summary" || arg == "--tree" || arg == "--hotspots" || arg == "--sort-mem" ||
            arg == "--queries" || arg == "--http" || arg == "--errors" || arg == "--redis" ||
            arg == "--insights" || arg == "--json" || arg == "--events" || arg == "--chrome-trace" ||
-           arg == "--compare" || arg == "--help" || arg == "-h";
+           arg == "--compare" || arg == "--assert" || arg == "--format" ||
+           arg == "--allow-inconclusive" || arg == "--help" || arg == "-h";
+}
+
+bool write_all_stdout(std::string_view text, bool trailing_newline) {
+    const bool wrote_body =
+        text.empty() || std::fwrite(text.data(), 1, text.size(), stdout) == text.size();
+    const bool wrote_nl =
+        wrote_body && (!trailing_newline || std::fputc('\n', stdout) != EOF);
+    return wrote_nl && (std::fflush(stdout) == 0) && !std::ferror(stdout);
 }
 
 }  // namespace
@@ -1321,6 +1331,24 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Pre-scan to detect whether --assert is present anywhere on the command line so that
+    // parse/CLI/I/O errors in assertion mode consistently return exit code 3.
+    bool has_assert_flag = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--assert") {
+            has_assert_flag = true;
+            break;
+        }
+    }
+    const int cli_err_code = has_assert_flag ? 3 : 1;
+
+    if (is_known_option(path)) {
+        std::fprintf(stderr, "Error: first argument must be a trace file path, got option '%s'\n",
+                     argv[1]);
+        print_usage(stderr, argv[0]);
+        return cli_err_code;
+    }
+
     bool show_summary = false;
     bool show_tree = false;
     bool show_hotspots = false;
@@ -1332,8 +1360,11 @@ int main(int argc, char** argv) {
     bool show_insights = false;
     bool json_output = false;
     bool show_events = false;
+    bool allow_inconclusive = false;
     const char* chrome_trace_path = nullptr;
     const char* compare_path = nullptr;
+    std::string_view format_opt;
+    std::vector<std::string> assert_exprs;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -1360,27 +1391,140 @@ int main(int argc, char** argv) {
             json_output = true;
         } else if (arg == "--events") {
             show_events = true;
+        } else if (arg == "--allow-inconclusive") {
+            allow_inconclusive = true;
         } else if (arg == "--chrome-trace") {
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
                 std::fprintf(stderr, "Error: --chrome-trace requires an output file path\n");
-                return 1;
+                return cli_err_code;
             }
             chrome_trace_path = argv[++i];
         } else if (arg == "--compare") {
+            if (compare_path != nullptr) {
+                std::fprintf(stderr, "Error: --compare may only be specified once\n");
+                return cli_err_code;
+            }
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
                 std::fprintf(stderr, "Error: --compare requires a target trace file path\n");
-                return 1;
+                return cli_err_code;
             }
             compare_path = argv[++i];
+        } else if (arg == "--assert") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: --assert requires an assertion expression\n");
+                return 3;
+            }
+            assert_exprs.emplace_back(argv[++i]);
+        } else if (arg == "--format") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || is_known_option(argv[i + 1])) {
+                std::fprintf(stderr, "Error: --format requires one of: text, json, markdown\n");
+                return cli_err_code;
+            }
+            format_opt = argv[++i];
+            if (format_opt != "text" && format_opt != "json" && format_opt != "markdown") {
+                std::fprintf(stderr,
+                             "Error: unknown --format '%.*s' (expected text, json, or markdown)\n",
+                             static_cast<int>(format_opt.size()),
+                             format_opt.data());
+                return cli_err_code;
+            }
         } else {
             std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
-            return 1;
+            return cli_err_code;
         }
+    }
+
+    const bool has_assertions = !assert_exprs.empty();
+
+    if (!format_opt.empty() && !has_assertions) {
+        std::fprintf(stderr, "Error: --format is currently supported only with --assert\n");
+        return 1;
+    }
+    if (allow_inconclusive && !has_assertions) {
+        std::fprintf(stderr, "Error: --allow-inconclusive requires at least one --assert rule\n");
+        return 1;
+    }
+    if (json_output && !format_opt.empty() && format_opt != "json") {
+        std::fprintf(stderr, "Error: --json conflicts with --format %.*s\n",
+                     static_cast<int>(format_opt.size()), format_opt.data());
+        return cli_err_code;
+    }
+
+    if (has_assertions) {
+        if (show_summary || show_tree || show_hotspots || sort_mem || show_queries || show_http ||
+            show_errors || show_redis || show_insights || show_events ||
+            chrome_trace_path != nullptr) {
+            std::fprintf(stderr,
+                         "Error: --assert cannot be combined with display/export flags (only --compare, --format, --json, --allow-inconclusive)\n");
+            return 3;
+        }
+
+        std::vector<inspector::AssertionRule> rules;
+        rules.reserve(assert_exprs.size());
+        for (const auto& expr : assert_exprs) {
+            inspector::AssertionRule rule;
+            std::string parse_err;
+            if (!inspector::parse_assertion_rule(expr, rule, parse_err)) {
+                std::fprintf(stderr, "Error: invalid assertion '%s': %s\n",
+                             expr.c_str(), parse_err.c_str());
+                return 3;
+            }
+            rules.push_back(std::move(rule));
+        }
+
+        inspector::TraceData data;
+        if (!inspector::read_trace_file(path, data)) {
+            std::fprintf(stderr, "Failed to read trace file: %s\n", argv[1]);
+            return 3;
+        }
+        const inspector::AnalysisResult analysis = inspector::analyze_trace(data);
+
+        inspector::AssertionReport report;
+        if (compare_path != nullptr) {
+            inspector::TraceData target_data;
+            if (!inspector::read_trace_file(compare_path, target_data)) {
+                std::fprintf(stderr, "Failed to read target trace file: %s\n", compare_path);
+                return 3;
+            }
+            const inspector::AnalysisResult target_analysis = inspector::analyze_trace(target_data);
+            const inspector::DiagnosisResult target_diag =
+                inspector::diagnose_trace(target_data, target_analysis);
+            const inspector::CompareResult cmp =
+                inspector::compare_traces(data, analysis, target_data, target_analysis);
+            report = inspector::evaluate_assertions_compare(
+                data, analysis, target_data, target_analysis, target_diag, cmp, rules, path,
+                compare_path);
+        } else {
+            const inspector::DiagnosisResult diag = inspector::diagnose_trace(data, analysis);
+            report = inspector::evaluate_assertions_single(data, analysis, diag, rules, path);
+        }
+
+        const bool out_json = json_output || format_opt == "json";
+        const bool out_md = format_opt == "markdown";
+        std::string rendered;
+        bool need_nl = false;
+        if (out_json) {
+            rendered = inspector::assertion_report_to_json(report, true);
+            need_nl = true;
+        } else if (out_md) {
+            rendered = inspector::format_assertion_report_markdown(report);
+            need_nl = false;
+        } else {
+            rendered = inspector::format_assertion_report_text(report);
+            need_nl = false;
+        }
+
+        if (!write_all_stdout(rendered, need_nl)) {
+            std::fprintf(stderr, "Error: failed to write assertion report to stdout\n");
+            return 3;
+        }
+        return report.exit_code(allow_inconclusive);
     }
 
     if (json_output) {
         if (!show_insights) {
-            std::fprintf(stderr, "Error: --json is currently supported only with --insights\n");
+            std::fprintf(stderr,
+                         "Error: --json is currently supported only with --insights or --assert\n");
             return 1;
         }
         if (show_summary || show_tree || show_hotspots || sort_mem || show_queries || show_http ||
@@ -1408,11 +1552,7 @@ int main(int argc, char** argv) {
     if (show_insights && json_output) {
         const inspector::DiagnosisResult diag = inspector::diagnose_trace(data, analysis);
         const std::string json = inspector::diagnosis_to_json(diag, true);
-        const bool wrote_body =
-            json.empty() || std::fwrite(json.data(), 1, json.size(), stdout) == json.size();
-        const bool wrote_nl = wrote_body && (std::fputc('\n', stdout) != EOF);
-        const bool flushed = wrote_nl && (std::fflush(stdout) == 0) && !std::ferror(stdout);
-        if (!flushed) {
+        if (!write_all_stdout(json, true)) {
             std::fprintf(stderr, "Error: failed to write diagnosis JSON to stdout\n");
             return 1;
         }
