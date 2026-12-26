@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-26
+
+### Fixed
+
+- **Prebuilt Linux release compatibility (glibc 2.35 baseline)**: switched `.github/workflows/release.yml` to build on `ubuntu-22.04` (max `GLIBC_2.34` / `GLIBCXX_3.4.30`) so prebuilt `inspectord`, `inspector-dump`, and PHP `8.2-8.5` `inspector.so` binaries run out of the box on Ubuntu 22.04+, Debian 12 (`bookworm`, including official `php:8.x-*-bookworm` Docker images), and Ubuntu 24.04+. Added automated `GLIBC <= 2.35` symbol checks, `install.sh` early glibc/musl detection with `--from-source` guidance, and live Debian 12 + Ubuntu 22.04 CI/release install smoke tests.
+- **Insights fast-request noise**: added absolute wall-time thresholds (`redis_repeated_warn_min_ns = 2 ms`, `fast_request_max_ns = 5 ms`) so sub-millisecond requests with tiny Redis overhead (e.g. `0.46 ms` total, `0.16 ms` Redis) emit `Info` optimization hints with `BottleneckKind::None` instead of high-confidence `Redis bottleneck` warnings.
+- **Compiler warnings**: zero-initialized local mysqli/Redis observer pop frames in `ext/inspector.c` to eliminate GCC 13+ `-Wmaybe-uninitialized` warnings when building from source.
+- **Web UI dark-mode contrast**: styled distributed waterfall ID links (`#18`, `#19`, ...) with high-contrast `#7dd3fc` on dark surfaces and refreshed README screenshots.
+- **Changelog accuracy**: corrected the CK21 Redis rule list in `CHANGELOG.md` (`redis.low_hit_rate`).
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
@@ -109,7 +119,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - PHP 8.4 NTS extension (`inspector.so`) with `always_on`, `deep`, and `observer_only` modes.
   - `.itrace` codec, atomic file sink, `TraceAnalyzer` (`wall`, `active`, `suspended`, `observed_self`, `unobserved`), `inspector-dump` CLI, and overhead benchmarks.
 
-[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/hohphu8/inspectord/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/hohphu8/inspectord/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/hohphu8/inspectord/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hohphu8/inspectord/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hohphu8/inspectord/releases/tag/v0.1.0
