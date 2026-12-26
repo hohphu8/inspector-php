@@ -10,6 +10,7 @@
 #include <string>
 
 #include "inspector/analyzer.hpp"
+#include "inspector/assert_engine.hpp"
 #include "inspector/clock.hpp"
 #include "inspector/compare.hpp"
 #include "inspector/diagnosis.hpp"
@@ -4882,6 +4883,530 @@ void test_distributed_tracing_w3c_and_v8_codec() {
     }
 }
 
+void test_ck26_assertion_engine() {
+    using namespace inspector;
+
+    // 1. Parser tests: valid expressions, units, aliases, min_delta, invalid syntax
+    {
+        AssertionRule r;
+        std::string err;
+
+        CHECK(parse_assertion_rule("duration <= 250ms", r, err));
+        CHECK(r.metric == "duration" && r.op == AssertOp::Le && r.unit == AssertUnit::TimeNs);
+        CHECK(r.threshold == 250'000'000.0 && !r.requires_compare && !r.has_min_delta);
+
+        CHECK(parse_assertion_rule("duration < 1.5s", r, err));
+        CHECK(r.op == AssertOp::Lt && r.threshold == 1'500'000'000.0);
+
+        CHECK(parse_assertion_rule("sql_time <= 500us", r, err));
+        CHECK(r.threshold == 500'000.0);
+
+        CHECK(parse_assertion_rule("http_time <= 100\xC2\xB5s", r, err));
+        CHECK(r.metric == "http_wall" && r.threshold == 100'000.0);
+
+        CHECK(parse_assertion_rule("http_time.delta <= 0", r, err));
+        CHECK(r.metric == "http_wall.delta" && r.threshold == 0.0 && r.requires_compare);
+
+        CHECK(parse_assertion_rule("peak_memory.delta <= 5MiB", r, err));
+        CHECK(r.metric == "peak_memory.delta" && r.unit == AssertUnit::Bytes);
+        CHECK(r.threshold == 5.0 * 1024.0 * 1024.0 && r.requires_compare);
+
+        CHECK(parse_assertion_rule("peak_memory <= 64MB", r, err));
+        CHECK(r.threshold == 64.0 * 1000.0 * 1000.0);
+
+        CHECK(parse_assertion_rule("net_memory.delta <= -2KiB", r, err));
+        CHECK(r.threshold == -2048.0);
+
+        CHECK(parse_assertion_rule("duration.regression_pct <= 10%, min_delta=5ms", r, err));
+        CHECK(r.metric == "duration.regression_pct" && r.unit == AssertUnit::Percent);
+        CHECK(r.threshold == 10.0 && r.has_min_delta && r.min_delta == 5'000'000.0);
+
+        CHECK(parse_assertion_rule("peak_memory.regression_pct <= 15, min_delta=512KiB", r, err));
+        CHECK(r.threshold == 15.0 && r.has_min_delta && r.min_delta == 512.0 * 1024.0);
+
+        CHECK(parse_assertion_rule("new_n_plus_one == 0", r, err));
+        CHECK(r.metric == "new_n_plus_one" && r.op == AssertOp::Eq && r.threshold == 0.0);
+
+        CHECK(parse_assertion_rule("redis_hit_rate >= 80%", r, err));
+        CHECK(r.op == AssertOp::Ge && r.unit == AssertUnit::Percent && r.threshold == 80.0);
+
+        CHECK(parse_assertion_rule("queries != 0", r, err));
+        CHECK(r.op == AssertOp::Ne && r.unit == AssertUnit::Count);
+
+        // Invalid expressions must fail with clear diagnostics
+        CHECK(!parse_assertion_rule("", r, err) && !err.empty());
+        CHECK(!parse_assertion_rule("unknown_metric <= 10", r, err));
+        CHECK(!parse_assertion_rule("duration = 10ms", r, err));        // single '='
+        CHECK(!parse_assertion_rule("duration <= 10", r, err));         // missing time unit
+        CHECK(!parse_assertion_rule("peak_memory <= 10", r, err));      // missing byte unit
+        CHECK(!parse_assertion_rule("duration <= 10MiB", r, err));      // wrong unit class
+        CHECK(!parse_assertion_rule("queries <= 10ms", r, err));        // count with unit
+        CHECK(!parse_assertion_rule("duration <= NaNms", r, err));      // NaN
+        CHECK(!parse_assertion_rule("duration <= 0x10ms", r, err));     // hex float/garbage
+        CHECK(!parse_assertion_rule("queries <= 5, min_delta=1ms", r, err));  // min_delta unsupported
+        CHECK(!parse_assertion_rule("duration.regression_pct >= 5, min_delta=5ms", r, err));  // non upper-bound
+        CHECK(!parse_assertion_rule("duration.regression_pct <= -5, min_delta=5ms", r, err)); // negative threshold
+        CHECK(!parse_assertion_rule("duration.regression_pct <= 10, min_delta=-1ms", r, err));
+        CHECK(!parse_assertion_rule("duration.regression_pct <= 10, bogus=5ms", r, err));
+        CHECK(!parse_assertion_rule("duration <= 10ms,", r, err));
+    }
+
+    auto make_rule = [](std::string_view expr) {
+        AssertionRule r;
+        std::string err;
+        CHECK(parse_assertion_rule(expr, r, err));
+        return r;
+    };
+
+    // Helper to synthesize a clean trace with optional SQL/HTTP/Redis/errors/memory
+    auto make_base_trace = [](uint64_t duration_ns, uint64_t peak_mem, int64_t net_mem,
+                              bool with_mem, uint32_t ver = kTraceFormatVersion) {
+        TraceData tr;
+        tr.header.version = ver;
+        tr.header.duration_ns = duration_ns;
+        tr.header.peak_memory_bytes = peak_mem;
+        if (with_mem) {
+            tr.header.flags |= static_cast<uint8_t>(TraceFlags::HasMemory);
+        }
+        tr.method = "GET";
+        tr.uri = "/orders";
+        tr.symbols.push_back(Symbol{1, 10, 0, "handleOrders", "/app/Orders.php"});
+
+        Event e0{};
+        e0.timestamp_ns = 0;
+        e0.type = EventType::RequestBegin;
+        Event e1{};
+        e1.timestamp_ns = 1'000;
+        e1.type = EventType::FuncBegin;
+        e1.symbol_id = 1;
+        Event e2{};
+        e2.timestamp_ns = duration_ns - 1'000;
+        e2.type = EventType::FuncEnd;
+        e2.symbol_id = 1;
+        Event e3{};
+        e3.timestamp_ns = duration_ns;
+        e3.type = EventType::RequestEnd;
+        tr.events = {e0, e1, e2, e3};
+        tr.header.event_count = static_cast<uint32_t>(tr.events.size());
+        if (with_mem) {
+            const int64_t base_m = 4 * 1024 * 1024;
+            tr.memory_samples = {base_m, base_m, base_m + net_mem, base_m + net_mem};
+        }
+        return tr;
+    };
+
+    // 2. Single-trace evaluation: PASS, FAIL, INCONCLUSIVE (memory off, legacy v1, compare-only)
+    {
+        TraceData tr = make_base_trace(120'000'000, 12 * 1024 * 1024, 0, false);
+        // Add 2 queries (1 error) + 1 Redis hit + 1 miss -> 50% hit rate
+        QueryRecord q1{};
+        q1.start_ns = 10'000;
+        q1.duration_ns = 5'000'000;
+        q1.sql = "SELECT * FROM orders WHERE id = 1";
+        q1.origin_file = "/app/Orders.php";
+        q1.origin_line = 20;
+        QueryRecord q2 = q1;
+        q2.start_ns = 6'000'000;
+        q2.duration_ns = 2'000'000;
+        q2.flags = static_cast<uint8_t>(QueryFlags::Error);
+        tr.queries = {q1, q2};
+
+        RedisRecord r1{};
+        r1.start_ns = 9'000'000;
+        r1.duration_ns = 500'000;
+        r1.command = "GET";
+        r1.key_pattern = "order:?";
+        r1.flags = static_cast<uint8_t>(RedisFlags::Read) | static_cast<uint8_t>(RedisFlags::Hit);
+        RedisRecord r2 = r1;
+        r2.start_ns = 10'000'000;
+        r2.flags = static_cast<uint8_t>(RedisFlags::Read) | static_cast<uint8_t>(RedisFlags::Miss);
+        tr.redis_commands = {r1, r2};
+
+        const AnalysisResult an = analyze_trace(tr);
+        const DiagnosisResult dg = diagnose_trace(tr, an);
+
+        std::vector<AssertionRule> rules = {
+            make_rule("duration <= 200ms"),
+            make_rule("queries <= 5"),
+            make_rule("sql_errors == 0"),           // FAIL (1 error)
+            make_rule("redis_hit_rate >= 50%"),     // PASS (50%)
+            make_rule("net_memory <= 1MiB"),        // INCONCLUSIVE (memory disabled)
+            make_rule("duration.regression_pct <= 10"),  // INCONCLUSIVE (requires --compare)
+        };
+
+        const AssertionReport rep = evaluate_assertions_single(tr, an, dg, rules, "sample.itrace");
+        CHECK(!rep.is_compare);
+        CHECK(rep.passed == 3);
+        CHECK(rep.failed == 1);
+        CHECK(rep.inconclusive == 2);
+        CHECK(rep.overall_status() == AssertionStatus::Fail);
+        CHECK(rep.exit_code(false) == 1);
+        CHECK(rep.exit_code(true) == 1);  // FAIL always wins over allow_inconclusive
+        CHECK(rep.results[2].status == AssertionStatus::Fail);
+        CHECK(rep.results[4].status == AssertionStatus::Inconclusive);
+        CHECK(rep.results[5].status == AssertionStatus::Inconclusive);
+
+        // Legacy v1 trace -> SQL/HTTP/Redis/error metrics are INCONCLUSIVE
+        TraceData v1 = make_base_trace(50'000'000, 8 * 1024 * 1024, 0, false, kTraceFormatVersionV1);
+        const AnalysisResult v1_an = analyze_trace(v1);
+        const DiagnosisResult v1_dg = diagnose_trace(v1, v1_an);
+        const AssertionReport v1_rep = evaluate_assertions_single(
+            v1, v1_an, v1_dg, {make_rule("queries == 0"), make_rule("http_errors == 0"),
+                               make_rule("redis_commands == 0"), make_rule("errors == 0")}, "v1.itrace");
+        CHECK(v1_rep.passed == 0 && v1_rep.failed == 0 && v1_rep.inconclusive == 4);
+        CHECK(v1_rep.overall_status() == AssertionStatus::Inconclusive);
+        CHECK(v1_rep.exit_code(false) == 2);
+        CHECK(v1_rep.exit_code(true) == 0);
+    }
+
+    // 3. Compare mode: duration.regression_pct + min_delta, new_n_plus_one, new_sql_errors
+    //    (including fixed error at site A + new error at site B => delta_query_errors=0 but new_sql_errors=1!)
+    {
+        TraceData base = make_base_trace(10'000'000, 8 * 1024 * 1024, 1 * 1024 * 1024, true);
+        QueryRecord err_a{};
+        err_a.start_ns = 1'000'000;
+        err_a.duration_ns = 500'000;
+        err_a.sql = "SELECT * FROM legacy_a";
+        err_a.origin_file = "/app/A.php";
+        err_a.origin_line = 12;
+        err_a.flags = static_cast<uint8_t>(QueryFlags::Error);
+        base.queries.push_back(err_a);
+
+        // Target: +2ms (+20% on 10ms base), +8MiB peak, +2MiB net, fixed err_a, added err_b + 5x N+1
+        TraceData target = make_base_trace(12'000'000, 16 * 1024 * 1024, 3 * 1024 * 1024, true);
+        QueryRecord err_b{};
+        err_b.start_ns = 1'000'000;
+        err_b.duration_ns = 400'000;
+        err_b.sql = "SELECT * FROM broken_b";
+        err_b.origin_file = "/app/B.php";
+        err_b.origin_line = 34;
+        err_b.flags = static_cast<uint8_t>(QueryFlags::Error);
+        target.queries.push_back(err_b);
+
+        for (int i = 0; i < 5; ++i) {
+            QueryRecord n1{};
+            n1.start_ns = static_cast<uint64_t>(2'000'000 + i * 200'000);
+            n1.duration_ns = 150'000;
+            n1.sql = "SELECT * FROM items WHERE order_id = " + std::to_string(i + 1);
+            n1.origin_file = "/app/Orders.php";
+            n1.origin_line = 55;
+            target.queries.push_back(n1);
+        }
+
+        const AnalysisResult base_an = analyze_trace(base);
+        const AnalysisResult target_an = analyze_trace(target);
+        const DiagnosisResult target_dg = diagnose_trace(target, target_an);
+        const CompareResult cmp = compare_traces(base, base_an, target, target_an);
+        CHECK(cmp.delta_query_errors == 0);  // net 0 (-1 + 1)
+
+        std::vector<AssertionRule> rules = {
+            make_rule("duration.regression_pct <= 10"),                  // FAIL (+20%)
+            make_rule("duration.regression_pct <= 10, min_delta=5ms"),   // PASS (delta=+2ms < 5ms)
+            make_rule("new_n_plus_one == 0"),                            // FAIL (1)
+            make_rule("sql_errors.delta <= 0"),                          // PASS (net 0)
+            make_rule("new_sql_errors == 0"),                            // FAIL (1 at site B!)
+            make_rule("peak_memory.delta <= 5MiB"),                      // FAIL (+8 MiB)
+            make_rule("net_memory.delta <= 3MiB"),                       // PASS (+2 MiB)
+        };
+
+        const AssertionReport rep = evaluate_assertions_compare(
+            base, base_an, target, target_an, target_dg, cmp, rules, "base.itrace", "target.itrace");
+        CHECK(rep.is_compare);
+        CHECK(rep.passed == 3);
+        CHECK(rep.failed == 4);
+        CHECK(rep.inconclusive == 0);
+        CHECK(rep.results[0].status == AssertionStatus::Fail);
+        CHECK(rep.results[1].status == AssertionStatus::Pass);
+        CHECK(rep.results[1].reason.find("min_delta") != std::string::npos);
+        CHECK(rep.results[2].status == AssertionStatus::Fail && rep.results[2].actual == 1.0);
+        CHECK(rep.results[3].status == AssertionStatus::Pass);
+        CHECK(rep.results[4].status == AssertionStatus::Fail && rep.results[4].actual == 1.0);
+        CHECK(rep.results[5].status == AssertionStatus::Fail);
+        CHECK(rep.results[6].status == AssertionStatus::Pass);
+
+        // Text, Markdown, and JSON formatting checks
+        const std::string text = format_assertion_report_text(rep);
+        CHECK(text.find("Performance Regression Report") != std::string::npos);
+        CHECK(text.find("3 passed, 4 failed") != std::string::npos);
+
+        const std::string md = format_assertion_report_markdown(rep);
+        CHECK(md.find("## Performance Regression Report") != std::string::npos);
+        CHECK(md.find("| **FAIL** |") != std::string::npos);
+        CHECK(md.find("| **PASS** |") != std::string::npos);
+
+        const std::string js = assertion_report_to_json(rep, true);
+        CHECK(js.find("\"mode\": \"compare\"") != std::string::npos);
+        CHECK(js.find("\"status\": \"fail\"") != std::string::npos);
+        CHECK(js.find("\"failed\": 4") != std::string::npos);
+        CHECK(js.find("\"metric\": \"new_sql_errors\"") != std::string::npos);
+    }
+
+    // 4. Truncation semantics:
+    //    - Target-truncated with 0 observed violations => INCONCLUSIVE (cannot prove PASS)
+    //    - Target-truncated with 1 observed violation on upper bound => confirmed FAIL
+    //    - Base-truncated with 1 observed new_n_plus_one => INCONCLUSIVE (base may have dropped it!)
+    {
+        TraceData base_clean = make_base_trace(50'000'000, 8 * 1024 * 1024, 0, false);
+        TraceData target_trunc_0 = make_base_trace(50'000'000, 8 * 1024 * 1024, 0, false);
+        target_trunc_0.header.flags |= static_cast<uint8_t>(TraceFlags::QueriesTruncated);
+
+        const AnalysisResult b_an = analyze_trace(base_clean);
+        const AnalysisResult t0_an = analyze_trace(target_trunc_0);
+        const DiagnosisResult t0_dg = diagnose_trace(target_trunc_0, t0_an);
+        const CompareResult cmp0 = compare_traces(base_clean, b_an, target_trunc_0, t0_an);
+
+        const AssertionReport rep_incon = evaluate_assertions_compare(
+            base_clean, b_an, target_trunc_0, t0_an, t0_dg, cmp0,
+            {make_rule("new_n_plus_one == 0"), make_rule("queries.delta <= 5")}, "b", "t0");
+        CHECK(rep_incon.inconclusive == 2 && rep_incon.failed == 0 && rep_incon.passed == 0);
+        CHECK(rep_incon.exit_code(false) == 2);
+        CHECK(rep_incon.exit_code(true) == 0);
+
+        // Now target is truncated AND already has a confirmed N+1 -> FAIL (not hidden by INCONCLUSIVE)
+        TraceData target_trunc_n1 = target_trunc_0;
+        for (int i = 0; i < 4; ++i) {
+            QueryRecord q{};
+            q.start_ns = static_cast<uint64_t>(1'000'000 + i * 100'000);
+            q.duration_ns = 50'000;
+            q.sql = "SELECT * FROM users WHERE id = " + std::to_string(i);
+            q.origin_file = "/app/U.php";
+            q.origin_line = 9;
+            target_trunc_n1.queries.push_back(q);
+        }
+        const AnalysisResult tn1_an = analyze_trace(target_trunc_n1);
+        const DiagnosisResult tn1_dg = diagnose_trace(target_trunc_n1, tn1_an);
+        const CompareResult cmp_n1 = compare_traces(base_clean, b_an, target_trunc_n1, tn1_an);
+
+        const AssertionReport rep_fail = evaluate_assertions_compare(
+            base_clean, b_an, target_trunc_n1, tn1_an, tn1_dg, cmp_n1,
+            {make_rule("new_n_plus_one == 0")}, "b", "tn1");
+        CHECK(rep_fail.failed == 1 && rep_fail.inconclusive == 0);
+        CHECK(rep_fail.exit_code(false) == 1);
+
+        // Now BASE is truncated, target is complete with N+1 -> INCONCLUSIVE (base could have had same N+1)
+        TraceData base_trunc = base_clean;
+        base_trunc.header.flags |= static_cast<uint8_t>(TraceFlags::QueriesTruncated);
+        TraceData target_complete_n1 = target_trunc_n1;
+        target_complete_n1.header.flags &= ~static_cast<uint8_t>(TraceFlags::QueriesTruncated);
+        const AnalysisResult bt_an = analyze_trace(base_trunc);
+        const AnalysisResult tcn1_an = analyze_trace(target_complete_n1);
+        const DiagnosisResult tcn1_dg = diagnose_trace(target_complete_n1, tcn1_an);
+        const CompareResult cmp_bt = compare_traces(base_trunc, bt_an, target_complete_n1, tcn1_an);
+
+        const AssertionReport rep_bt = evaluate_assertions_compare(
+            base_trunc, bt_an, target_complete_n1, tcn1_an, tcn1_dg, cmp_bt,
+            {make_rule("new_n_plus_one == 0")}, "bt", "tcn1");
+        CHECK(rep_bt.inconclusive == 1 && rep_bt.failed == 0);
+        CHECK(rep_bt.exit_code(false) == 2);
+    }
+
+    // 5. Follow-up regression coverage (A-I):
+    //    A: observer_only -> INCONCLUSIVE on hook-backed metrics, PASS on duration/peak_memory
+    //    B: peak_memory_bytes == 0 (USE_ZEND_ALLOC=0) -> INCONCLUSIVE on peak_memory/delta/pct
+    //    C: PHP fatal errors (E_USER_ERROR) counted in uncaught_errors/new_uncaught_errors without double-counting exceptions
+    //    D: active vs @-suppressed errors in errors.delta and new_errors
+    //    E: confirmed FAIL under target-only truncation for queries == 1, queries.delta <= 5, new_http_repeated, new_redis_n_plus_one, new_errors
+    //    F: calls / calls.delta stay valid when only SQL/HTTP/Redis/Errors truncated
+    //    G: exact rational unit conversion (1.068s == 1068ms == 1068000000ns, min_delta=1.068s)
+    //    H: JSON round-trip precision for tiny non-zero regression_pct (0.000001%, 0.0001%)
+    //    I: reject double signs (+-1, -+1, ++1, --1)
+    {
+        // I: double signs rejected
+        AssertionRule r_bad;
+        std::string err_bad;
+        CHECK(!parse_assertion_rule("queries >= +-1", r_bad, err_bad));
+        CHECK(!parse_assertion_rule("queries >= -+1", r_bad, err_bad));
+        CHECK(!parse_assertion_rule("queries >= ++1", r_bad, err_bad));
+        CHECK(!parse_assertion_rule("queries >= --1", r_bad, err_bad));
+
+        // A: observer_only
+        TraceData base_ok = make_base_trace(100'000'000, 8 * 1024 * 1024, 0, false);
+        TraceData obs = make_base_trace(100'000'000, 8 * 1024 * 1024, 0, false);
+        obs.header.mode = static_cast<uint8_t>(Mode::ObserverOnly);
+        const AnalysisResult obs_an = analyze_trace(obs);
+        const DiagnosisResult obs_dg = diagnose_trace(obs, obs_an);
+        const AssertionReport obs_rep = evaluate_assertions_single(
+            obs, obs_an, obs_dg,
+            {make_rule("duration <= 200ms"), make_rule("peak_memory <= 16MiB"),
+             make_rule("calls == 0"), make_rule("queries == 0"), make_rule("errors == 0"),
+             make_rule("critical_insights == 0")},
+            "obs.itrace");
+        CHECK(obs_rep.passed == 2 && obs_rep.failed == 0 && obs_rep.inconclusive == 4);
+
+        const AnalysisResult bok_an = analyze_trace(base_ok);
+        const CompareResult cmp_obs = compare_traces(base_ok, bok_an, obs, obs_an);
+        const AssertionReport cmp_obs_rep = evaluate_assertions_compare(
+            base_ok, bok_an, obs, obs_an, obs_dg, cmp_obs,
+            {make_rule("new_n_plus_one == 0"), make_rule("new_errors == 0")}, "base", "obs");
+        CHECK(cmp_obs_rep.inconclusive == 2 && cmp_obs_rep.failed == 0);
+
+        // B: USE_ZEND_ALLOC=0 -> peak_memory_bytes == 0
+        TraceData nomm = make_base_trace(100'000'000, 0, 0, false);
+        const AnalysisResult nomm_an = analyze_trace(nomm);
+        const DiagnosisResult nomm_dg = diagnose_trace(nomm, nomm_an);
+        const AssertionReport nomm_rep = evaluate_assertions_single(
+            nomm, nomm_an, nomm_dg, {make_rule("peak_memory <= 1MiB")}, "nomm.itrace");
+        CHECK(nomm_rep.inconclusive == 1 && nomm_rep.exit_code(false) == 2);
+        const CompareResult cmp_nomm = compare_traces(base_ok, bok_an, nomm, nomm_an);
+        const AssertionReport cmp_nomm_rep = evaluate_assertions_compare(
+            base_ok, bok_an, nomm, nomm_an, nomm_dg, cmp_nomm,
+            {make_rule("peak_memory.delta <= 0"), make_rule("peak_memory.regression_pct <= 0")},
+            "base", "nomm");
+        CHECK(cmp_nomm_rep.inconclusive == 2 && cmp_nomm_rep.failed == 0);
+
+        // C: PHP fatal error vs uncaught exception (both count as 1, never 2)
+        TraceData fatal_tr = make_base_trace(50'000'000, 8 * 1024 * 1024, 0, false);
+        ErrorRecord fe{};
+        fe.timestamp_ns = 1'000;
+        fe.kind = ErrorKind::PhpError;
+        fe.severity = ErrorSeverity::Fatal;
+        fe.type_name = "E_USER_ERROR";
+        fe.message = "boom";
+        fe.file = "/app/F.php";
+        fe.line = 10;
+        fatal_tr.errors.push_back(fe);
+        const AnalysisResult f_an = analyze_trace(fatal_tr);
+        const DiagnosisResult f_dg = diagnose_trace(fatal_tr, f_an);
+        const CompareResult cmp_f = compare_traces(base_ok, bok_an, fatal_tr, f_an);
+        const AssertionReport f_rep = evaluate_assertions_compare(
+            base_ok, bok_an, fatal_tr, f_an, f_dg, cmp_f,
+            {make_rule("uncaught_errors == 0"), make_rule("new_uncaught_errors == 0")},
+            "base", "fatal");
+        CHECK(f_rep.failed == 2 && f_rep.results[0].actual == 1.0 && f_rep.results[1].actual == 1.0);
+
+        TraceData exc_tr = make_base_trace(50'000'000, 8 * 1024 * 1024, 0, false);
+        ErrorRecord ex{};
+        ex.timestamp_ns = 1'000;
+        ex.kind = ErrorKind::Exception;
+        ex.severity = ErrorSeverity::Fatal;
+        ex.flags = static_cast<uint8_t>(ErrorFlags::Uncaught);
+        ex.type_name = "RuntimeException";
+        ex.message = "uncaught";
+        ex.file = "/app/E.php";
+        ex.line = 12;
+        exc_tr.errors.push_back(ex);
+        const AnalysisResult ex_an = analyze_trace(exc_tr);
+        const DiagnosisResult ex_dg = diagnose_trace(exc_tr, ex_an);
+        const CompareResult cmp_ex = compare_traces(base_ok, bok_an, exc_tr, ex_an);
+        const AssertionReport ex_rep = evaluate_assertions_compare(
+            base_ok, bok_an, exc_tr, ex_an, ex_dg, cmp_ex,
+            {make_rule("uncaught_errors == 1"), make_rule("new_uncaught_errors == 1")},
+            "base", "exc");
+        CHECK(ex_rep.passed == 2 && ex_rep.failed == 0);
+
+        // D: suppressed vs active errors
+        TraceData silent_tr = make_base_trace(50'000'000, 8 * 1024 * 1024, 0, false);
+        ErrorRecord sw{};
+        sw.timestamp_ns = 1'000;
+        sw.kind = ErrorKind::PhpError;
+        sw.severity = ErrorSeverity::Warning;
+        sw.flags = static_cast<uint8_t>(ErrorFlags::Suppressed);
+        sw.type_name = "E_USER_WARNING";
+        sw.message = "muted";
+        sw.file = "/app/W.php";
+        sw.line = 5;
+        silent_tr.errors.push_back(sw);
+
+        TraceData warn_tr = silent_tr;
+        warn_tr.errors[0].flags = 0;  // Remove @ suppression at same file/line
+
+        const AnalysisResult sil_an = analyze_trace(silent_tr);
+        const DiagnosisResult sil_dg = diagnose_trace(silent_tr, sil_an);
+        const AnalysisResult wrn_an = analyze_trace(warn_tr);
+        const DiagnosisResult wrn_dg = diagnose_trace(warn_tr, wrn_an);
+
+        const CompareResult cmp_b_sil = compare_traces(base_ok, bok_an, silent_tr, sil_an);
+        const AssertionReport r_bs = evaluate_assertions_compare(
+            base_ok, bok_an, silent_tr, sil_an, sil_dg, cmp_b_sil,
+            {make_rule("errors.delta == 0"), make_rule("new_errors == 0")}, "base", "silent");
+        CHECK(r_bs.passed == 2);
+
+        const CompareResult cmp_sil_wrn = compare_traces(silent_tr, sil_an, warn_tr, wrn_an);
+        const AssertionReport r_sw = evaluate_assertions_compare(
+            silent_tr, sil_an, warn_tr, wrn_an, wrn_dg, cmp_sil_wrn,
+            {make_rule("errors.delta == 1"), make_rule("new_errors == 1")}, "silent", "warn");
+        CHECK(r_sw.passed == 2);
+
+        const CompareResult cmp_wrn_sil = compare_traces(warn_tr, wrn_an, silent_tr, sil_an);
+        const AssertionReport r_ws = evaluate_assertions_compare(
+            warn_tr, wrn_an, silent_tr, sil_an, sil_dg, cmp_wrn_sil,
+            {make_rule("errors.delta == -1"), make_rule("new_errors == 0")}, "warn", "silent");
+        CHECK(r_ws.passed == 2);
+
+        // E + F: target truncated with confirmed violations + calls unaffected by SQL/HTTP truncation
+        TraceData sql_tr = make_base_trace(50'000'000, 8 * 1024 * 1024, 0, false);
+        sql_tr.header.flags |= static_cast<uint8_t>(TraceFlags::QueriesTruncated);
+        for (int i = 0; i < 10; ++i) {
+            QueryRecord q{};
+            q.start_ns = static_cast<uint64_t>(1000 + i * 100);
+            q.duration_ns = 50;
+            q.sql = "SELECT * FROM t WHERE id = " + std::to_string(i);
+            q.origin_file = "/app/Q.php";
+            q.origin_line = 7;
+            sql_tr.queries.push_back(q);
+        }
+        const AnalysisResult sq_an = analyze_trace(sql_tr);
+        const DiagnosisResult sq_dg = diagnose_trace(sql_tr, sq_an);
+        const CompareResult cmp_sq = compare_traces(base_ok, bok_an, sql_tr, sq_an);
+        const AssertionReport r_ef = evaluate_assertions_compare(
+            base_ok, bok_an, sql_tr, sq_an, sq_dg, cmp_sq,
+            {make_rule("calls == 1"), make_rule("calls.delta == 0"),
+             make_rule("queries == 1"), make_rule("queries.delta <= 5")},
+            "base", "sql");
+        CHECK(r_ef.results[0].status == AssertionStatus::Pass);  // F
+        CHECK(r_ef.results[1].status == AssertionStatus::Pass);  // F
+        CHECK(r_ef.results[2].status == AssertionStatus::Fail);  // E (10 > 1)
+        CHECK(r_ef.results[3].status == AssertionStatus::Fail);  // E (10 > 5)
+
+        // G: Exact 1.068s == 1068ms == 1068000000ns and min_delta=1.068s
+        TraceData exact_tr = make_base_trace(1'068'000'000, 8 * 1024 * 1024, 0, false);
+        const AnalysisResult ex_t_an = analyze_trace(exact_tr);
+        const DiagnosisResult ex_t_dg = diagnose_trace(exact_tr, ex_t_an);
+        const AssertionReport r_g1 = evaluate_assertions_single(
+            exact_tr, ex_t_an, ex_t_dg,
+            {make_rule("duration < 1.068s"), make_rule("duration == 1.068s"),
+             make_rule("duration < 1068ms"), make_rule("duration == 1068ms")},
+            "exact");
+        CHECK(r_g1.results[0].status == AssertionStatus::Fail);
+        CHECK(r_g1.results[1].status == AssertionStatus::Pass);
+        CHECK(r_g1.results[2].status == AssertionStatus::Fail);
+        CHECK(r_g1.results[3].status == AssertionStatus::Pass);
+
+        TraceData d1_tr = make_base_trace(100'000'000, 8 * 1024 * 1024, 0, false);
+        TraceData guard_tr = make_base_trace(1'168'000'000, 8 * 1024 * 1024, 0, false);
+        const AnalysisResult d1_an = analyze_trace(d1_tr);
+        const AnalysisResult g_an = analyze_trace(guard_tr);
+        const DiagnosisResult g_dg = diagnose_trace(guard_tr, g_an);
+        const CompareResult cmp_g = compare_traces(d1_tr, d1_an, guard_tr, g_an);
+        const AssertionReport r_g2 = evaluate_assertions_compare(
+            d1_tr, d1_an, guard_tr, g_an, g_dg, cmp_g,
+            {make_rule("duration.regression_pct <= 0%, min_delta=1.068s"),
+             make_rule("duration.regression_pct <= 0%, min_delta=1068ms")},
+            "d1", "guard");
+        CHECK(r_g2.results[0].status == AssertionStatus::Fail);
+        CHECK(r_g2.results[1].status == AssertionStatus::Fail);
+
+        // H: JSON precision for tiny non-zero regression_pct (100_000_000 -> 100_000_001 = 1e-6%)
+        TraceData d2_tr = make_base_trace(100'000'001, 8 * 1024 * 1024, 0, false);
+        const AnalysisResult d2_an = analyze_trace(d2_tr);
+        const DiagnosisResult d2_dg = diagnose_trace(d2_tr, d2_an);
+        const CompareResult cmp_h = compare_traces(d1_tr, d1_an, d2_tr, d2_an);
+        const AssertionReport r_h = evaluate_assertions_compare(
+            d1_tr, d1_an, d2_tr, d2_an, d2_dg, cmp_h,
+            {make_rule("duration.regression_pct <= 0%"),
+             make_rule("duration.regression_pct <= 0.0001%")},
+            "d1", "d2");
+        CHECK(r_h.results[0].status == AssertionStatus::Fail);
+        CHECK(r_h.results[1].status == AssertionStatus::Pass);
+        const std::string h_json = assertion_report_to_json(r_h, false);
+        CHECK(h_json.find("\"actual\":0,") == std::string::npos);
+        CHECK(h_json.find("\"threshold\":0.0001,") != std::string::npos ||
+              h_json.find("\"threshold\":1e-04,") != std::string::npos);
+        CHECK(r_h.results[1].rule.threshold_display == "0.0001%");
+        CHECK(r_h.results[0].actual_display == "+0.000001%");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4911,6 +5436,7 @@ int main() {
     test_redis_v6_codec_analyzer_diagnosis_and_compare();
     test_trigger_policy_and_v7_codec();
     test_distributed_tracing_w3c_and_v8_codec();
+    test_ck26_assertion_engine();
     std::puts("inspector_core_test: all tests passed");
     return 0;
 }
