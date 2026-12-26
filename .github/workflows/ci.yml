@@ -11,32 +11,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
+  core-and-daemon:
+    name: C++20 Core, Daemon & Sanitizers
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install build dependencies and PHP 8.4
+      - name: Install C++20 build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y software-properties-common
-          sudo add-apt-repository -y ppa:ondrej/php
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            cmake \
-            ninja-build \
-            autoconf \
-            libsqlite3-dev \
-            php8.4-cli \
-            php8.4-dev \
-            php8.4-fpm \
-            php8.4-sqlite3 \
-            php8.4-opcache
+          sudo apt-get install -y build-essential cmake ninja-build libsqlite3-dev
 
-      - name: Build all targets
-        run: make all
+      - name: Build core, daemon, CLI, and benchmarks
+        run: make core
 
       - name: Run C++ core and daemon unit tests (RelWithDebInfo)
         run: make test-core
@@ -44,13 +32,113 @@ jobs:
       - name: Run C++ core and daemon unit tests (ASan + UBSan + LSan)
         run: make test-core-asan
 
-      - name: Run PHP extension PHPT tests
-        run: make test-ext
-
-      - name: Run multi-worker PHP-FPM integrity and backpressure tests
-        run: make test-fpm
-
-      - name: Check Web UI JavaScript syntax and diff hygiene
+      - name: Check Web UI JS syntax, shell scripts, and diff hygiene
         run: |
           node --check ui/app.js
+          bash -n bin/inspector-doctor
+          bash -n scripts/install.sh
+          bash -n examples/demo/run-local.sh
           git diff --check
+
+  php-matrix:
+    name: PHP ${{ matrix.php }} NTS (PHPT, FPM, Doctor, Demo)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies and PHP ${{ matrix.php }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y software-properties-common
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update
+          PKGS="build-essential cmake ninja-build autoconf libsqlite3-dev sqlite3 \
+            php${{ matrix.php }}-cli \
+            php${{ matrix.php }}-dev \
+            php${{ matrix.php }}-fpm \
+            php${{ matrix.php }}-sqlite3 \
+            php${{ matrix.php }}-curl \
+            php${{ matrix.php }}-mysql"
+          if [ "${{ matrix.php }}" != "8.5" ]; then
+            PKGS="$PKGS php${{ matrix.php }}-opcache"
+          fi
+          sudo apt-get install -y $PKGS
+
+      - name: Build all targets for PHP ${{ matrix.php }}
+        run: |
+          PHP=php${{ matrix.php }} \
+          PHPIZE=phpize${{ matrix.php }} \
+          PHP_CONFIG=php-config${{ matrix.php }} \
+          make all
+
+      - name: Run PHPT extension test suite
+        run: |
+          PHP=php${{ matrix.php }} \
+          PHPIZE=phpize${{ matrix.php }} \
+          PHP_CONFIG=php-config${{ matrix.php }} \
+          make test-ext
+
+      - name: Run multi-worker PHP-FPM integrity and backpressure tests
+        run: |
+          PHP=php${{ matrix.php }} \
+          PHP_FPM_BIN=/usr/sbin/php-fpm${{ matrix.php }} \
+          make test-fpm
+
+      - name: Run inspector-doctor and 3-service demo smoke test
+        run: |
+          ./bin/inspector-doctor --php php${{ matrix.php }} --no-daemon
+          ./bin/inspector-doctor --php php${{ matrix.php }} --no-daemon --json
+          PHP=php${{ matrix.php }} ./examples/demo/run-local.sh --smoke
+
+  docker-demo:
+    name: Docker Compose 3-Service Demo
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Validate docker-compose.yml
+        run: docker compose config -q
+
+      - name: Build and smoke-test Docker Compose stack
+        run: |
+          docker compose up -d --build
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9090/api/health >/dev/null 2>&1 \
+               && curl -fsS http://127.0.0.1:8080/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          CHECKOUT_JSON="$(curl -fsS 'http://127.0.0.1:8080/checkout?nplus1=1')"
+          curl -fsS 'http://127.0.0.1:8080/orders' >/dev/null
+          curl -fsS 'http://127.0.0.1:8080/orders?optimized=1' >/dev/null
+          curl -fsS 'http://127.0.0.1:8080/memory' >/dev/null
+          curl -fsS 'http://127.0.0.1:8080/slow-api' >/dev/null
+          curl -fsS 'http://127.0.0.1:8080/errors' >/dev/null
+          CACHE_JSON="$(curl -fsS 'http://127.0.0.1:8080/cache')"
+          sleep 1
+          python3 - "$CHECKOUT_JSON" "$CACHE_JSON" <<'PY'
+          import json, re, sys, urllib.request
+          checkout = json.loads(sys.argv[1])
+          cache = json.loads(sys.argv[2])
+          assert cache.get("redis_available") is True, f"Redis missing in Docker demo: {cache}"
+          m = re.match(r"^00-([0-9a-f]{32})-", checkout.get("traceparent", ""))
+          assert m, f"Missing traceparent: {checkout}"
+          tid = m.group(1)
+          dist = json.loads(urllib.request.urlopen(f"http://127.0.0.1:9090/api/distributed/{tid}").read())
+          spans = dist.get("spans", [])
+          assert len(spans) >= 5, f"Expected >=5 distributed spans, got {len(spans)}"
+          print(f"Docker demo OK: trace_id={tid}, spans={len(spans)}, redis_hits={cache.get('hits')}")
+          PY
+        env:
+          PHP_VERSION: '8.4'
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: docker compose down -v

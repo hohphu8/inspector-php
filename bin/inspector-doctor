@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# inspector-doctor: Diagnose PHP ABI, extension loading, INI settings,
+# inspectord daemon reachability, Unix socket permissions, and storage health.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+PHP_BIN="${PHP:-}"
+EXT_PATH=""
+DAEMON_BIN=""
+DUMP_BIN=""
+SOCKET_PATH=""
+HTTP_URL="http://127.0.0.1:9090"
+CHECK_DAEMON=1
+JSON_MODE=0
+
+usage() {
+    cat <<'EOF'
+Usage: inspector-doctor [options]
+
+Options:
+  --php PATH         PHP CLI binary to inspect (default: auto-detect php8.4/php)
+  --ext PATH         Path to inspector.so (default: auto-detect loaded or repo build)
+  --daemon-bin PATH  Path to inspectord binary (default: ./build/daemon/inspectord or PATH)
+  --dump-bin PATH    Path to inspector-dump binary (default: ./build/cli/inspector-dump or PATH)
+  --socket PATH      Unix domain socket path (default: PHP INI inspector.socket or /tmp/php-inspector.sock)
+  --http URL         inspectord HTTP base URL (default: http://127.0.0.1:9090)
+  --no-daemon        Skip live daemon socket and HTTP API checks
+  --json             Emit machine-readable JSON diagnostics
+  -h, --help         Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --php) PHP_BIN="${2:-}"; shift 2 ;;
+        --ext) EXT_PATH="${2:-}"; shift 2 ;;
+        --daemon-bin) DAEMON_BIN="${2:-}"; shift 2 ;;
+        --dump-bin) DUMP_BIN="${2:-}"; shift 2 ;;
+        --socket) SOCKET_PATH="${2:-}"; shift 2 ;;
+        --http) HTTP_URL="${2:-}"; shift 2 ;;
+        --no-daemon) CHECK_DAEMON=0; shift ;;
+        --json) JSON_MODE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+if [[ -z "$PHP_BIN" ]]; then
+    for cand in php php8.4 php8.5 php8.3 php8.2; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            PHP_BIN="$(command -v "$cand")"
+            break
+        fi
+    done
+elif [[ "$PHP_BIN" != */* ]] && command -v "$PHP_BIN" >/dev/null 2>&1; then
+    PHP_BIN="$(command -v "$PHP_BIN")"
+fi
+
+if [[ -z "$PHP_BIN" || ! -x "$PHP_BIN" ]]; then
+    if [[ "$JSON_MODE" -eq 1 ]]; then
+        printf '{"ok":false,"checks":[{"name":"php_binary","status":"fail","detail":"No PHP binary found (tried php8.5, php8.4, php8.3, php8.2, php)","hint":"Install PHP 8.2-8.5 CLI or pass --php /path/to/php"}]}\n'
+    else
+        echo "[FAIL] php_binary: No PHP binary found (tried php8.5, php8.4, php8.3, php8.2, php)"
+        echo "       Hint: Install PHP 8.2-8.5 CLI or pass --php /path/to/php"
+    fi
+    exit 1
+fi
+
+if [[ -z "$EXT_PATH" ]]; then
+    if [[ -f "${REPO_ROOT}/ext/modules/inspector.so" ]]; then
+        EXT_PATH="${REPO_ROOT}/ext/modules/inspector.so"
+    fi
+fi
+
+if [[ -z "$DAEMON_BIN" ]]; then
+    if [[ -x "${SCRIPT_DIR}/inspectord" ]]; then
+        DAEMON_BIN="${SCRIPT_DIR}/inspectord"
+    elif [[ -x "${REPO_ROOT}/build/daemon/inspectord" ]]; then
+        DAEMON_BIN="${REPO_ROOT}/build/daemon/inspectord"
+    elif command -v inspectord >/dev/null 2>&1; then
+        DAEMON_BIN="$(command -v inspectord)"
+    fi
+fi
+
+if [[ -z "$DUMP_BIN" ]]; then
+    if [[ -x "${SCRIPT_DIR}/inspector-dump" ]]; then
+        DUMP_BIN="${SCRIPT_DIR}/inspector-dump"
+    elif [[ -x "${REPO_ROOT}/build/cli/inspector-dump" ]]; then
+        DUMP_BIN="${REPO_ROOT}/build/cli/inspector-dump"
+    elif command -v inspector-dump >/dev/null 2>&1; then
+        DUMP_BIN="$(command -v inspector-dump)"
+    fi
+fi
+
+export INSPECTOR_DOCTOR_PHP="$PHP_BIN"
+export INSPECTOR_DOCTOR_EXT="$EXT_PATH"
+export INSPECTOR_DOCTOR_DAEMON="$DAEMON_BIN"
+export INSPECTOR_DOCTOR_DUMP="$DUMP_BIN"
+export INSPECTOR_DOCTOR_SOCKET="$SOCKET_PATH"
+export INSPECTOR_DOCTOR_HTTP="$HTTP_URL"
+export INSPECTOR_DOCTOR_CHECK_DAEMON="$CHECK_DAEMON"
+export INSPECTOR_DOCTOR_JSON="$JSON_MODE"
+
+exec "$PHP_BIN" -r '
+$phpBin = getenv("INSPECTOR_DOCTOR_PHP") ?: PHP_BINARY;
+$extPath = getenv("INSPECTOR_DOCTOR_EXT") ?: "";
+$daemonBin = getenv("INSPECTOR_DOCTOR_DAEMON") ?: "";
+$dumpBin = getenv("INSPECTOR_DOCTOR_DUMP") ?: "";
+$socketOverride = getenv("INSPECTOR_DOCTOR_SOCKET") ?: "";
+$httpUrl = rtrim(getenv("INSPECTOR_DOCTOR_HTTP") ?: "http://127.0.0.1:9090", "/");
+$checkDaemon = (getenv("INSPECTOR_DOCTOR_CHECK_DAEMON") !== "0");
+$jsonMode = (getenv("INSPECTOR_DOCTOR_JSON") === "1");
+
+$checks = [];
+$add = function (string $name, string $status, string $detail, string $hint = "") use (&$checks): void {
+    $entry = ["name" => $name, "status" => $status, "detail" => $detail];
+    if ($hint !== "") {
+        $entry["hint"] = $hint;
+    }
+    $checks[] = $entry;
+};
+
+// 1. OS & architecture
+$os = PHP_OS_FAMILY;
+$arch = php_uname("m");
+if ($os === "Linux") {
+    $add("platform", "pass", "{$os} {$arch}");
+} else {
+    $add("platform", "fail", "{$os} {$arch} (inspectord requires Linux epoll/AF_UNIX)", "Run on Linux or inside the provided Docker Compose stack.");
+}
+
+// 2. PHP version & ABI
+$ver = PHP_VERSION;
+$verId = PHP_VERSION_ID;
+$zts = PHP_ZTS ? "ZTS" : "NTS";
+$dbg = PHP_DEBUG ? "debug" : "release";
+$extDir = (string) ini_get("extension_dir");
+$iniFile = php_ini_loaded_file() ?: "(none)";
+if ($verId >= 80200 && $verId < 80600) {
+    $add("php_version", "pass", "PHP {$ver} ({$zts}, {$dbg}), binary={$phpBin}, ini={$iniFile}");
+} elseif ($verId >= 80600) {
+    $add("php_version", "warn", "PHP {$ver} ({$zts}, {$dbg}) is newer than tested 8.2-8.5 matrix");
+} else {
+    $add("php_version", "fail", "PHP {$ver} is unsupported (requires PHP 8.2-8.5)", "Install PHP 8.2, 8.3, 8.4, or 8.5.");
+}
+
+if (PHP_ZTS) {
+    $add("php_thread_safety", "warn", "ZTS build detected; NTS is the primary tested build in v0.3", "Use PHP NTS (CLI/FPM) for lowest risk.");
+} else {
+    $add("php_thread_safety", "pass", "NTS build");
+}
+
+// 3. USE_ZEND_ALLOC check
+$useZendAlloc = getenv("USE_ZEND_ALLOC");
+if ($useZendAlloc === "0") {
+    $add("zend_alloc", "warn", "USE_ZEND_ALLOC=0 disables Zend MM memory delta capture", "Unset USE_ZEND_ALLOC when using inspector.memory_enabled=1.");
+} else {
+    $add("zend_alloc", "pass", "Zend MM allocator active");
+}
+
+// 4. Extension presence & load self-test
+$loaded = extension_loaded("inspector");
+$resolvedExt = $extPath;
+if (!$loaded && $resolvedExt === "" && $extDir !== "" && is_file($extDir . "/inspector.so")) {
+    $resolvedExt = $extDir . "/inspector.so";
+}
+
+$probeLoaded = $loaded;
+$probeInfo = null;
+if ($loaded) {
+    $extVer = phpversion("inspector") ?: "unknown";
+    $add("extension_loaded", "pass", "inspector {$extVer} already loaded via PHP INI");
+    $probeInfo = [
+        "version" => $extVer,
+        "status" => function_exists("inspector_status") ? inspector_status() : null,
+        "traceparent" => function_exists("inspector_traceparent") ? inspector_traceparent() : "",
+    ];
+} elseif ($resolvedExt !== "" && is_file($resolvedExt)) {
+    $cmd = [
+        $phpBin,
+        "-d", "extension={$resolvedExt}",
+        "-d", "inspector.enabled=1",
+        "-d", "inspector.mode=always_on",
+        "-d", "inspector.socket=",
+        "-r",
+        "echo json_encode([\"version\"=>phpversion(\"inspector\"),\"status\"=>inspector_status(),\"traceparent\"=>inspector_traceparent()]);"
+    ];
+    $proc = proc_open($cmd, [0 => ["pipe", "r"], 1 => ["pipe", "w"], 2 => ["pipe", "w"]], $pipes);
+    $out = "";
+    $err = "";
+    $code = 1;
+    if (is_resource($proc)) {
+        fclose($pipes[0]);
+        $out = stream_get_contents($pipes[1]);
+        $err = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $code = proc_close($proc);
+    }
+    $decoded = json_decode(trim((string) $out), true);
+    if ($code === 0 && is_array($decoded) && !empty($decoded["version"])) {
+        $probeLoaded = true;
+        $probeInfo = $decoded;
+        $loadedVer = (string) $decoded["version"];
+        $add(
+            "extension_loaded",
+            "pass",
+            "inspector {$loadedVer} loadable from {$resolvedExt} (not yet enabled in default php.ini)",
+            "Add `extension={$resolvedExt}` and `inspector.enabled=1` to {$iniFile}."
+        );
+    } else {
+        $errLine = trim((string) $err) ?: "exit code {$code}";
+        $add(
+            "extension_loaded",
+            "fail",
+            "Failed to load {$resolvedExt}: {$errLine}",
+            "Rebuild inspector.so for PHP {$ver} with `PHP={$phpBin} make ext-configure ext`."
+        );
+    }
+} else {
+    $add(
+        "extension_loaded",
+        "fail",
+        "inspector.so not loaded and not found in repo or {$extDir}",
+        "Run `make all` or install with scripts/install.sh, or pass --ext /path/to/inspector.so."
+    );
+}
+
+// 5. Companion PHP extensions
+$companions = [];
+foreach (["curl", "PDO", "pdo_sqlite", "pdo_mysql", "mysqli", "redis", "Zend OPcache"] as $c) {
+    $companions[$c] = extension_loaded($c);
+}
+$loadedList = array_keys(array_filter($companions));
+$missingCore = array_values(array_diff(["curl", "PDO"], $loadedList));
+if (empty($missingCore)) {
+    $add("companion_extensions", "pass", "Loaded: " . implode(", ", $loadedList));
+} else {
+    $add("companion_extensions", "warn", "Loaded: " . implode(", ", $loadedList) . "; missing optional: " . implode(", ", $missingCore));
+}
+
+// 6. Effective INI & self-test
+if ($probeLoaded && is_array($probeInfo) && is_array($probeInfo["status"] ?? null)) {
+    $st = $probeInfo["status"];
+    $mode = (string) ($st["mode"] ?? "unknown");
+    $tp = (string) ($probeInfo["traceparent"] ?? "");
+    $tpOk = (bool) preg_match("/^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$/", $tp);
+    $add(
+        "runtime_selftest",
+        $tpOk ? "pass" : "warn",
+        "mode={$mode}, event_size=" . ($st["event_size"] ?? "?") . "B, buffer_capacity=" . ($st["buffer_capacity"] ?? "?") . ", traceparent=" . ($tpOk ? "valid" : "disabled")
+    );
+}
+
+// 7. Daemon & CLI binaries
+if ($daemonBin !== "" && is_executable($daemonBin)) {
+    $add("daemon_binary", "pass", $daemonBin);
+} else {
+    $add("daemon_binary", "fail", "inspectord binary not found", "Run `make core` or pass --daemon-bin /path/to/inspectord.");
+}
+
+if ($dumpBin !== "" && is_executable($dumpBin)) {
+    $add("cli_binary", "pass", $dumpBin);
+} else {
+    $add("cli_binary", "warn", "inspector-dump binary not found", "Run `make core` or pass --dump-bin /path/to/inspector-dump.");
+}
+
+// 8. Live daemon checks (socket + HTTP API)
+$effectiveSocket = $socketOverride;
+if ($effectiveSocket === "") {
+    $iniSock = $loaded ? (string) ini_get("inspector.socket") : "";
+    $effectiveSocket = ($iniSock !== "") ? $iniSock : "/tmp/php-inspector.sock";
+}
+
+if ($checkDaemon) {
+    if ($effectiveSocket !== "" && file_exists($effectiveSocket)) {
+        $perms = substr(sprintf("%o", @fileperms($effectiveSocket)), -4);
+        $sock = @stream_socket_client("unix://{$effectiveSocket}", $errno, $errstr, 1.0);
+        if (is_resource($sock)) {
+            fclose($sock);
+            $add("daemon_socket", "pass", "{$effectiveSocket} reachable (mode {$perms})");
+        } else {
+            $add("daemon_socket", "fail", "{$effectiveSocket} exists (mode {$perms}) but connect failed: {$errstr} ({$errno})", "Restart inspectord or check socket permissions.");
+        }
+    } else {
+        $add("daemon_socket", "warn", "{$effectiveSocket} not found (inspectord not running?)", "Start inspectord with `--socket {$effectiveSocket}` or pass --no-daemon.");
+    }
+
+    $ctx = stream_context_create(["http" => ["timeout" => 1.5, "ignore_errors" => true]]);
+    $healthRaw = @file_get_contents("{$httpUrl}/api/health", false, $ctx);
+    $health = is_string($healthRaw) ? json_decode($healthRaw, true) : null;
+    if (is_array($health) && !empty($health["status"])) {
+        $traceCount = $health["traces"] ?? $health["trace_count"] ?? 0;
+        $add("daemon_http", "pass", "{$httpUrl}/api/health ok (traces={$traceCount})");
+
+        $storageRaw = @file_get_contents("{$httpUrl}/api/storage", false, $ctx);
+        $storage = is_string($storageRaw) ? json_decode($storageRaw, true) : null;
+        $metrics = $storage["metrics"] ?? null;
+        if (isset($metrics["disk_bytes"], $metrics["pinned_count"])) {
+            $mb = round((int) $metrics["disk_bytes"] / 1048576, 2);
+            $pinned = (int) $metrics["pinned_count"];
+            $add("daemon_storage", "pass", "disk={$mb} MiB, pinned={$pinned}");
+        } else {
+            $add("daemon_storage", "warn", "{$httpUrl}/api/storage did not return storage metrics");
+        }
+    } else {
+        $add("daemon_http", "warn", "{$httpUrl}/api/health unreachable", "Start inspectord with `--http 127.0.0.1:9090 --ui-dir ./ui` or pass --http URL.");
+    }
+}
+
+$failed = 0;
+$warned = 0;
+foreach ($checks as $c) {
+    if ($c["status"] === "fail") $failed++;
+    if ($c["status"] === "warn") $warned++;
+}
+
+if ($jsonMode) {
+    echo json_encode([
+        "ok" => ($failed === 0),
+        "failed" => $failed,
+        "warned" => $warned,
+        "checks" => $checks,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+} else {
+    echo "inspectord doctor\n";
+    echo str_repeat("-", 56) . "\n";
+    foreach ($checks as $c) {
+        $tag = strtoupper($c["status"]);
+        printf("[%-4s] %-22s %s\n", $tag, $c["name"], $c["detail"]);
+        if (!empty($c["hint"])) {
+            printf("       Hint: %s\n", $c["hint"]);
+        }
+    }
+    echo str_repeat("-", 56) . "\n";
+    printf("Summary: %d passed, %d warning(s), %d failed\n", count($checks) - $warned - $failed, $warned, $failed);
+}
+
+exit($failed === 0 ? 0 : 1);
+'

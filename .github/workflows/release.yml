@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build (leave empty to dry-run build current branch as dev artifact)'
+        required: false
+        default: ''
+      publish:
+        description: 'Publish GitHub Release (requires a v* tag)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build Linux x86_64 Release Artifacts
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+            if [ -z "$TAG" ]; then
+              TAG="dev-${GITHUB_SHA::7}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install toolchain and PHP 8.2-8.5 headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y software-properties-common
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build autoconf libsqlite3-dev \
+            php8.2-cli php8.2-dev \
+            php8.3-cli php8.3-dev \
+            php8.4-cli php8.4-dev \
+            php8.5-cli php8.5-dev
+
+      - name: Build inspectord, inspector-dump, and inspector_core
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target inspectord inspector-dump inspector_core
+
+      - name: Package core daemon, CLI, UI, and inspector-doctor
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist "stage/inspectord-${TAG}-linux-x86_64/bin" "stage/inspectord-${TAG}-linux-x86_64/share/inspectord"
+          cp build/daemon/inspectord "stage/inspectord-${TAG}-linux-x86_64/bin/"
+          cp build/cli/inspector-dump "stage/inspectord-${TAG}-linux-x86_64/bin/"
+          cp bin/inspector-doctor "stage/inspectord-${TAG}-linux-x86_64/bin/"
+          chmod +x "stage/inspectord-${TAG}-linux-x86_64/bin/"*
+          cp -r ui "stage/inspectord-${TAG}-linux-x86_64/share/inspectord/ui"
+          cp LICENSE README.md "stage/inspectord-${TAG}-linux-x86_64/"
+          tar -C stage -czf "dist/inspectord-${TAG}-linux-x86_64.tar.gz" "inspectord-${TAG}-linux-x86_64"
+
+      - name: Build and package inspector.so for PHP 8.2-8.5 NTS
+        run: |
+          for ver in 8.2 8.3 8.4 8.5; do
+            rm -rf "ext-build-${ver}"
+            cp -a ext "ext-build-${ver}"
+            (
+              cd "ext-build-${ver}"
+              phpize${ver} --clean >/dev/null 2>&1 || true
+              phpize${ver}
+              ./configure --enable-inspector --with-php-config=php-config${ver} --with-inspector-core-dir="$PWD/../build/core"
+              make -j"$(nproc)"
+              php${ver} -n -d extension="$PWD/modules/inspector.so" -r 'exit(extension_loaded("inspector") ? 0 : 1);'
+              mkdir -p "../stage-ext-${ver}"
+              cp modules/inspector.so "../stage-ext-${ver}/inspector.so"
+              tar -C "../stage-ext-${ver}" -czf "../dist/inspector-php${ver}-nts-linux-x86_64.tar.gz" inspector.so
+            )
+          done
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: inspectord-${{ steps.meta.outputs.tag }}-linux-x86_64
+          path: dist/
+
+      - name: Publish GitHub Release
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish && startsWith(steps.meta.outputs.tag, 'v'))
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
