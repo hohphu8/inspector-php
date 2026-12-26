@@ -2614,16 +2614,23 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         if (g.is_repeated && g.count >= config.redis_repeated_min_count) {
             const bool is_crit = (g.count >= config.redis_repeated_critical_count) ||
                                  (g.total_ns >= config.slow_redis_critical_ns);
+            const bool is_minor_fast = !is_crit &&
+                                       g.total_ns < config.redis_repeated_warn_min_ns &&
+                                       trace.header.duration_ns < config.fast_request_max_ns;
             Diagnostic d;
             d.rule_id = "redis.n_plus_one";
             d.group_key = "redis.n_plus_one:" + subject + "\x1f" + g.origin_file + "\x1f" +
                           std::to_string(g.origin_line);
-            d.severity = is_crit ? DiagnosticSeverity::Critical : DiagnosticSeverity::Warning;
+            d.severity = is_crit ? DiagnosticSeverity::Critical
+                                 : (is_minor_fast ? DiagnosticSeverity::Info
+                                                  : DiagnosticSeverity::Warning);
             d.category = DiagnosticCategory::Redis;
-            d.confidence = DiagnosticConfidence::High;
-            d.impact_score = clamp_score(
-                54.0 + std::min<double>(26.0, static_cast<double>(g.count) * 1.5) +
-                share_of(g.total_ns) * 25.0);
+            d.confidence = is_minor_fast ? DiagnosticConfidence::Medium : DiagnosticConfidence::High;
+            d.impact_score = is_minor_fast
+                                 ? clamp_score(16.0 + std::min<double>(12.0, static_cast<double>(g.count)))
+                                 : clamp_score(
+                                       54.0 + std::min<double>(26.0, static_cast<double>(g.count) * 1.5) +
+                                       share_of(g.total_ns) * 25.0);
             d.title = "Repeated Redis " + subject + " (" + std::to_string(g.count) + "x)";
             d.origin_file = g.origin_file;
             d.origin_line = g.origin_line;
@@ -2915,6 +2922,15 @@ DiagnosisResult diagnose_trace(const TraceData& trace,
         sum.headline = any_truncated
                            ? "Trace was truncated; no bottlenecks detected in observed data"
                            : "No significant bottlenecks detected";
+        append_overlap_note(sum.headline);
+    } else if (sum.critical_count == 0 && sum.warning_count == 0 &&
+               trace.header.duration_ns < config.fast_request_max_ns) {
+        sum.primary_bottleneck = BottleneckKind::None;
+        if (sum.confidence == DiagnosticConfidence::High) {
+            sum.confidence = DiagnosticConfidence::Medium;
+        }
+        sum.headline = "Fast request (" + fmt_ms(trace.header.duration_ns) +
+                       "); minor optimization hints only";
         append_overlap_note(sum.headline);
     } else if (has_err_fatal) {
         sum.primary_bottleneck = BottleneckKind::Errors;

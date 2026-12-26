@@ -2167,7 +2167,7 @@ static void inspector_on_mysqli_direct_end(zend_execute_data *ex, zval *retval)
     if (UNEXPECTED(!g_req_active)) {
         return;
     }
-    inspector_mysqli_direct_frame_t frame;
+    inspector_mysqli_direct_frame_t frame = {0};
     const bool have_frame = inspector_mysqli_direct_pop(ex, &frame);
 
     bool is_error = (EG(exception) != NULL);
@@ -2396,7 +2396,7 @@ static void inspector_mysqli_prepare_end_common(zend_execute_data *ex,
     if (UNEXPECTED(!g_req_active)) {
         return;
     }
-    inspector_mysqli_prep_frame_t frame;
+    inspector_mysqli_prep_frame_t frame = {0};
     const bool had_prep = inspector_mysqli_prepare_pop(ex, &frame);
 
     if (had_prep) {
@@ -2634,7 +2634,7 @@ static void inspector_mysqli_next_result_end_common(zend_execute_data *ex, zval 
     if (UNEXPECTED(!g_req_active || g_in_internal_probe)) {
         return;
     }
-    inspector_mysqli_next_res_frame_t frame;
+    inspector_mysqli_next_res_frame_t frame = {0};
     if (inspector_mysqli_next_res_pop(ex, &frame)) {
         bool returned_false = false;
         if (retval != NULL) {
@@ -5549,7 +5549,7 @@ static void inspector_phpredis_queued_end(zend_execute_data *ex, zval *retval)
 static void inspector_on_phpredis_cmd_end(zend_execute_data *ex, zval *retval)
 {
     if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    inspector_redis_frame_t frame;
+    inspector_redis_frame_t frame = {0};
     if (inspector_redis_frame_pop(ex, &frame)) {
         uint8_t result_flags = INSPECTOR_REDIS_FLAG_NONE;
         inspector_redis_conn_t *conn =
@@ -6003,7 +6003,7 @@ static void inspector_on_predis_execute_raw_begin(zend_execute_data *ex)
 static void inspector_on_predis_cmd_end(zend_execute_data *ex, zval *retval)
 {
     if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    inspector_redis_frame_t frame;
+    inspector_redis_frame_t frame = {0};
     if (inspector_redis_frame_pop(ex, &frame)) {
         uint8_t result_flags = INSPECTOR_REDIS_FLAG_NONE;
         bool is_err = (EG(exception) != NULL);
@@ -6236,7 +6236,7 @@ static void inspector_on_predis_pipeline_begin(zend_execute_data *ex)
 static void inspector_on_predis_pipeline_end(zend_execute_data *ex, zval *retval)
 {
     if (UNEXPECTED(!g_req_active || g_in_internal_probe)) return;
-    inspector_redis_frame_t frame;
+    inspector_redis_frame_t frame = {0};
     if (inspector_redis_frame_pop(ex, &frame)) {
         const bool is_err = (EG(exception) != NULL) ||
                             inspector_predis_array_has_error_response(retval);

@@ -8868,7 +8868,7 @@
 
         return `
           <tr class="${isCurrent ? "dist-row-current" : ""}">
-            <td class="num"><a href="#" data-dist-open-id="${sum.id}">#${sum.id}</a></td>
+            <td class="num"><a href="#" class="dist-id-link" data-dist-open-id="${sum.id}">#${sum.id}</a></td>
             <td>
               <div class="dist-indent" style="padding-left:${padPx}px">
                 ${guide}

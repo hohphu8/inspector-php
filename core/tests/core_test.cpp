@@ -4307,6 +4307,46 @@ void test_redis_v6_codec_analyzer_diagnosis_and_compare() {
     CHECK(saw_slow);
     CHECK(saw_low_hit);
 
+    // 3b. Sub-millisecond request (0.46 ms total, 0.16 ms Redis 6x GET) must NOT
+    // cry wolf as a high-confidence "Redis bottleneck"; emits Info hint with BottleneckKind::None.
+    {
+        TraceData fast_tr;
+        fast_tr.header.version = kTraceFormatVersion;
+        fast_tr.header.duration_ns = 460'000ULL;
+        for (int i = 0; i < 6; ++i) {
+            RedisRecord r;
+            r.client = RedisClient::PhpRedis;
+            r.command = "GET";
+            r.key_pattern = "demo:user:<id>";
+            r.host = "127.0.0.1:6379";
+            r.origin_file = "/app/CacheController.php";
+            r.origin_line = 42;
+            r.origin_func = "CacheController::show";
+            r.key_count = 1;
+            r.batch_size = 1;
+            r.start_ns = 50'000ULL + static_cast<uint64_t>(i) * 30'000ULL;
+            r.duration_ns = 26'000ULL;  // ~0.156 ms total across 6 GETs
+            r.flags = static_cast<uint8_t>(static_cast<uint8_t>(RedisFlags::Read) |
+                                           static_cast<uint8_t>(RedisFlags::Hit));
+            fast_tr.redis_commands.push_back(std::move(r));
+        }
+        const AnalysisResult fast_an = analyze_trace(fast_tr);
+        const DiagnosisResult fast_dg = diagnose_trace(fast_tr, fast_an);
+        CHECK(fast_dg.summary.primary_bottleneck == BottleneckKind::None);
+        CHECK(fast_dg.summary.confidence != DiagnosticConfidence::High);
+        CHECK(fast_dg.summary.warning_count == 0);
+        CHECK(fast_dg.summary.critical_count == 0);
+        bool saw_info_n1 = false;
+        for (const auto& d : fast_dg.diagnostics) {
+            if (d.rule_id == "redis.n_plus_one") {
+                CHECK(d.severity == DiagnosticSeverity::Info);
+                CHECK(d.confidence != DiagnosticConfidence::High);
+                saw_info_n1 = true;
+            }
+        }
+        CHECK(saw_info_n1);
+    }
+
     // 4. Compare (v6 vs optimized v6, plus pre-v6 v5 compatibility).
     TraceData target;
     target.header.version = kTraceFormatVersion;

@@ -2297,6 +2297,25 @@ input[type="search"]:focus {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+a {
+  color: #7dd3fc;
+}
+
+a:hover {
+  color: #bae6fd;
+}
+
+.dist-id-link {
+  color: #7dd3fc;
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.dist-id-link:hover {
+  color: #bae6fd;
+  text-decoration: underline;
+}
+
 .dist-indent {
   display: inline-flex;
   align-items: center;

@@ -160,10 +160,12 @@ struct DiagnosisConfig {
     // Redis thresholds (CK21)
     uint64_t redis_repeated_min_count = 3;
     uint64_t redis_repeated_critical_count = 15;
+    uint64_t redis_repeated_warn_min_ns = 2'000'000ULL;     // 2 ms (below this on fast requests -> Info)
     uint64_t slow_redis_warn_ns = 10'000'000ULL;            // 10 ms
     uint64_t slow_redis_critical_ns = 50'000'000ULL;        // 50 ms
     uint64_t redis_low_hit_rate_min_lookups = 5;
     double redis_low_hit_rate_warn_pct = 50.0;
+    uint64_t fast_request_max_ns = 5'000'000ULL;            // 5 ms (Info-only requests stay BottleneckKind::None)
 
     // Output caps to prevent noisy reports
     size_t max_php_hotspots = 5;
